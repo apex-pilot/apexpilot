@@ -23,7 +23,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from .errors import ExpiredTokenError, InvalidTokenError
 
-__all__ = ("Claims", "HmacTokenVerifier", "TokenVerifier")
+__all__ = ("Claims", "HmacTokenVerifier", "TokenVerifier", "sign_token")
 
 
 @dataclass(frozen=True)
@@ -188,3 +188,54 @@ def _ago(seconds: float) -> str:
     if seconds < 3600:
         return f"{seconds / 60:.0f} 分钟"
     return f"{seconds / 3600:.1f} 小时"
+
+
+def sign_token(
+    secret: str | bytes,
+    *,
+    subject: str,
+    tenant: str | None = None,
+    scopes: frozenset[str] | tuple[str, ...] | list[str] = (),
+    expires_in: float | None = 3600.0,
+    issued_at: float | None = None,
+    extra: Mapping[str, Any] | None = None,
+    clock: Callable[[], float] | None = None,
+) -> str:
+    """签发一个 HS256 令牌。
+
+    **生产环境不该用这个**：真实系统的令牌由 IDP 签发，SDK 只负责验。
+    它存在的理由是让演示与本地联调不必自己写一遍 JWT 编码——那类手写实现
+    十有八九会漏掉 ``alg`` 或时间字段。
+
+    :param expires_in: 有效期（秒）。``None`` 表示不带 ``exp``（永不自动过期）——
+        只在测试里用得到，生产必须设。
+    """
+    if isinstance(secret, str):
+        secret = secret.encode("utf-8")
+    if not secret:
+        raise ValueError("secret 不能为空")
+
+    now = (clock if clock is not None else time.time)()
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload: dict[str, Any] = {"sub": subject, "iat": int(now)}
+    if tenant:
+        payload["tenant"] = tenant
+    scope_list = [str(item) for item in scopes if str(item).strip()]
+    if scope_list:
+        payload["scope"] = " ".join(scope_list)
+    if expires_in is not None:
+        payload["exp"] = int(now + float(expires_in))
+    if issued_at is not None:
+        payload["iat"] = int(issued_at)
+    if extra:
+        payload.update(extra)
+
+    head = _b64encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    body = _b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signature = hmac.new(secret, f"{head}.{body}".encode("ascii"), hashlib.sha256).digest()
+    return f"{head}.{body}.{_b64encode(signature)}"
+
+
+def _b64encode(raw: bytes) -> str:
+    """base64url 无填充编码。JWT 规范要求去掉 ``=``。"""
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")

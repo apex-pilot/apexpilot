@@ -22,7 +22,7 @@ from .errors import (
 )
 from .ratelimit import RateLimit, RateLimiter
 from .service import AuthGateway
-from .token import Claims, HmacTokenVerifier, TokenVerifier
+from .token import Claims, HmacTokenVerifier, TokenVerifier, sign_token
 
 __all__ = (
     "AuthError",
@@ -37,4 +37,5 @@ __all__ = (
     "RateLimitedError",
     "RateLimiter",
     "TokenVerifier",
+    "sign_token",
 )

@@ -9,7 +9,7 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # 未做 editable install 时也能直接跑测试
-pythonpath = ["apexpilot-framework/src"]
+pythonpath = ["apexpilot-framework/src", "examples"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
@@ -18,7 +18,7 @@ line-length = 100
 target-version = "py311"
 # 包在子目录里，必须显式告诉 ruff 哪里是源码根，否则 `apexpilot` 会被当成
 # 第三方包，import 分组与 isort 规则全部走偏
-src = ["apexpilot-framework/src", "tests"]
+src = ["apexpilot-framework/src", "tests", "examples"]
 exclude = [".venv", "apexpilot-framework/.venv", "apexpilot-framework/build", "apexpilot-framework/dist"]
 
 [tool.ruff.lint]
@@ -32,3 +32,5 @@ known-first-party = ["apexpilot"]
 # 命令行脚本的产物就是人读的输出，print 在这里是正当用途。
 # T20 守的是库代码 —— 库往 stdout 写东西会污染调用方的输出。
 "scripts/*" = ["T20"]
+# demo 应用同样是「给人看的命令行产物」，不是被 import 的库代码。
+"examples/*" = ["T20"]
