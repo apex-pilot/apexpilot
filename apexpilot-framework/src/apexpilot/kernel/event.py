@@ -21,10 +21,18 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
-__all__ = ("Event", "EventStore", "DeadLetter", "EventBus")
+__all__ = (
+    "Event",
+    "EventBus",
+    "EventKind",
+    "EventStore",
+    "DeadLetter",
+    "RedeliveryReport",
+)
 
 #: 通配订阅的主题名（只用于 ``subscribe``，不会作为真实事件主题出现）。
 WILDCARD = "*"
@@ -42,6 +50,23 @@ def _require_text(value: object, field_name: str) -> str:
     return value.strip()
 
 
+class EventKind(StrEnum):
+    """事件的投递类别。**只有两类**，因为投递策略只有两种。
+
+    不按「命令类 / 控制类」再细分：多出来的枚举值没有对应的行为分支，就是
+    「声明了但没人读」的翻版（见 ``docs/实施/P3-事件网关增强规格.md`` 判断点 2）。
+
+    ``None`` 不等于某个默认值——它表示「发布方没声明」，此时投递策略退回按主题
+    前缀判定（:func:`gateway.event.models.default_policy_of`）。这条兜底是必须的：
+    已有代码不写 ``kind`` 也能照旧跑。
+    """
+
+    #: 观测数据：丢了无所谓，队列满时丢最旧。
+    TELEMETRY = "telemetry"
+    #: 领域事件：丢不起，队列满时断开订阅者，让它带 ``Last-Event-ID`` 回来补课。
+    DOMAIN = "domain"
+
+
 @dataclass(frozen=True)
 class Event:
     """一条事件。
@@ -53,6 +78,9 @@ class Event:
 
     type: str
     payload: Mapping[str, Any]
+    #: 投递类别。``None`` = 没声明，退回按主题前缀判定。**显式声明优先**，两套规则
+    #: 不投票——否则丢弃发生时没人能说清是哪条规则决定的。
+    kind: Optional[EventKind] = None
     version: int = 1
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     timestamp: float = field(default_factory=time.time)
@@ -68,6 +96,11 @@ class Event:
         if not isinstance(self.payload, Mapping):
             raise TypeError(f"payload 必须是 Mapping，当前为 {type(self.payload).__name__}")
         object.__setattr__(self, "payload", MappingProxyType(dict(self.payload)))
+        if self.kind is not None and not isinstance(self.kind, EventKind):
+            raise TypeError(
+                f"kind 必须是 EventKind 或 None，当前为 {type(self.kind).__name__}；"
+                f"传字符串不会自动转换（允许：{[k.value for k in EventKind]}）"
+            )
         if self.version < 1:
             raise ValueError(f"version 必须 >= 1，当前为 {self.version!r}")
         if self.offset < 0:
@@ -100,6 +133,25 @@ class DeadLetter:
     event: Event
     handler_name: str
     error: str
+    #: 已被重投几次（成功一次即出列，所以只统计失败次数）
+    attempts: int = 0
+    #: 达到重投上限，或目标 handler 已不存在。**不再被 redeliver 选中**
+    exhausted: bool = False
+
+
+@dataclass(frozen=True)
+class RedeliveryReport:
+    """一次显式重投的结果。"""
+
+    attempted: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    #: handler 已不存在，无法重投（已被 unsubscribe 或名字变了）
+    skipped: int = 0
+    #: 本次因达到 ``max_attempts`` 而被标记 exhausted 的条数
+    exhausted: int = 0
+    #: 重投之后仍留在死信列表里的条数
+    remaining: int = 0
 
 
 def _handler_name(handler: Any) -> str:
@@ -190,12 +242,21 @@ class EventBus:
                 self._handlers.pop(name, None)
 
     # ------------------------------------------------------------------ 发布与重放
-    def publish(self, event_type: str, payload: Mapping[str, Any]) -> Event:
+    def publish(
+        self,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        kind: Optional[EventKind] = None,
+    ) -> Event:
         """发布事件：有 store 时先落库再投递，返回构造好的事件本体。
 
         永不向上抛业务异常：单个 handler 失败、存储读写失败都只记死信。
+
+        :param kind: 显式声明投递类别。``None``（默认）表示不声明，投递策略退回
+            按主题前缀判定——**已有调用一行都不用改**。
         """
-        event = Event(type=event_type, payload=payload, app_id=self._app_id)
+        event = Event(type=event_type, payload=payload, kind=kind, app_id=self._app_id)
         offset = self._append(event)
         if offset is not None:
             # 必须在投递前把 offset 填进去：handler 看到的事件要与流里发出去的一致
@@ -241,6 +302,65 @@ class EventBus:
         with self._lock:
             return tuple(self._dead_letters)
 
+    def redeliver(self, *, limit: int = 100, max_attempts: int = 3) -> RedeliveryReport:
+        """把死信重投给**它原来的 handler**。
+
+        **显式调用，不做自动重试**：多久重试一次、高峰期要不要暂停，只有宿主的流量
+        与 SLO 知道。SDK 起个后台线程自动重试，等于把「一个坏 handler 拖垮整个进程」
+        写成默认行为（见 ``docs/实施/P3-事件网关增强规格.md`` 判断点 3）。
+
+        两条上限（判断点 4）：``limit`` 管本次处理多少条，``max_attempts`` 管单条累计
+        几次。成功一次即出列——留着会让下次再跑一遍，而它已经成功过了。
+
+        与 :meth:`publish` 同口径：重投失败也不上抛，只更新死信里的尝试次数与错误。
+        """
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValueError(f"limit 必须是正整数，当前 {limit!r}")
+        if not isinstance(max_attempts, int) or isinstance(max_attempts, bool) or max_attempts < 1:
+            raise ValueError(f"max_attempts 必须是正整数，当前 {max_attempts!r}")
+
+        with self._lock:
+            # 快照：重投期间 publish 仍会往 _dead_letters 里加新条目，别边遍历边改
+            eligible = [
+                entry
+                for entry in self._dead_letters
+                if not entry.exhausted and entry.attempts < max_attempts
+            ][:limit]
+
+        succeeded = failed = skipped = exhausted = 0
+        for entry in eligible:
+            handler = self._lookup_handler(entry.event.type, entry.handler_name)
+            if handler is None:
+                # handler 已注销：标 exhausted，别让它永远赖在列表里被反复选中
+                self._mark_dead_letter(entry, exhausted=True)
+                skipped += 1
+                continue
+            try:
+                handler(entry.event)
+            except Exception as exc:  # noqa: BLE001 - 与 publish 同口径，失败不外抛
+                attempts = entry.attempts + 1
+                reached = attempts >= max_attempts
+                self._mark_dead_letter(
+                    entry,
+                    attempts=attempts,
+                    error=str(exc) or type(exc).__name__,
+                    exhausted=reached,
+                )
+                failed += 1
+                exhausted += 1 if reached else 0
+            else:
+                self._drop_dead_letter(entry)
+                succeeded += 1
+
+        return RedeliveryReport(
+            attempted=len(eligible),
+            succeeded=succeeded,
+            failed=failed,
+            skipped=skipped,
+            exhausted=exhausted,
+            remaining=len(self.dead_letters()),
+        )
+
     def clear(self) -> None:
         """释放本实例持有的全部事件侧状态：订阅与死信。"""
         with self._lock:
@@ -273,6 +393,35 @@ class EventBus:
         except Exception as exc:  # noqa: BLE001 - 存储故障不拖垮发布方
             self._record_dead_letter(event, _STORE_HANDLER_NAME, exc)
             return None
+
+    def _lookup_handler(self, event_type: str, name: str) -> Optional[Handler]:
+        """按名字找回原 handler。找不到返回 ``None``（多半是已被 unsubscribe）。
+
+        靠名字而不是持有引用：死信要能序列化 / 跨重启留存，存 handler 对象就做不到。
+        代价是同名 handler 会被认成同一个——所以 :func:`_handler_name` 优先取
+        ``__qualname__``，它在同一模块内是唯一的。
+        """
+        for handler in self._targets(event_type):
+            if _handler_name(handler) == name:
+                return handler
+        return None
+
+    def _mark_dead_letter(self, target: DeadLetter, **changes: Any) -> None:
+        """按**对象身份**就地更新一条死信（frozen dataclass 只能 replace）。
+
+        用 ``is`` 而不是值比较：同一个 handler 对同一条事件可能留下多条死信，
+        值比较会改错那一条。
+        """
+        with self._lock:
+            for index, entry in enumerate(self._dead_letters):
+                if entry is target:
+                    self._dead_letters[index] = replace(entry, **changes)
+                    return
+
+    def _drop_dead_letter(self, target: DeadLetter) -> None:
+        """重投成功后出列。"""
+        with self._lock:
+            self._dead_letters[:] = [e for e in self._dead_letters if e is not target]
 
     def _record_dead_letter(self, event: Event, handler_name: str, exc: BaseException) -> None:
         entry = DeadLetter(

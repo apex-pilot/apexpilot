@@ -73,6 +73,10 @@ class EventStats:
     dropped: int = 0
     overflowed: int = 0
     rejected: int = 0
+    #: ``dropped`` 里按事件显式声明的 ``kind`` 判定丢弃的条数
+    dropped_by_kind: int = 0
+    #: ``dropped`` 里按主题前缀兜底判定丢弃的条数
+    dropped_by_topic: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -81,6 +85,8 @@ class EventStats:
             "dropped": self.dropped,
             "overflowed": self.overflowed,
             "rejected": self.rejected,
+            "dropped_by_kind": self.dropped_by_kind,
+            "dropped_by_topic": self.dropped_by_topic,
         }
 
 

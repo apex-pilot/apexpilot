@@ -115,7 +115,7 @@ from apexpilot.kernel import (
     Principal,
     Settings,
 )
-from apexpilot.kernel.event import Event, EventBus
+from apexpilot.kernel.event import Event, EventBus, EventKind
 from apexpilot.kernel.policy_rules import DenyAnonymous, RequireScope, TenantMatch
 from apexpilot.modules.chat import ChatService
 from apexpilot.modules.connector import (
@@ -667,11 +667,22 @@ def build(
         tenant = request.principal.tenant_id
         if tenant and "tenant" not in body and "tenant_id" not in body:
             body = {**body, "tenant": tenant}
-        event = events.publish(topic, dict(body))
+        # kind 可选：显式声明投递类别，不填就沿用主题前缀规则
+        kind_raw = payload.get("kind")
+        kind = None
+        if kind_raw is not None:
+            try:
+                kind = EventKind(str(kind_raw))
+            except ValueError as exc:
+                raise _BadRequest(
+                    f"kind 只能是 {[k.value for k in EventKind]} 之一，收到 {kind_raw!r}"
+                ) from exc
+        event = events.publish(topic, dict(body), kind=kind)
         _record(meter, request, ok=True)
         return Response.json(
             {
                 "type": event.type,
+                "kind": event.kind.value if event.kind is not None else None,
                 "event_id": event.event_id,
                 "offset": event.offset,
                 "replay": "offset" if events.replay_available else "none",

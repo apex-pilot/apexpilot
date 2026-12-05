@@ -24,6 +24,12 @@ from .agent import (
     MemoryPolicy,
 )
 from .compress import SUMMARY_PREFIX, CompressionResult, SummaryCache, compress_history
+from .idempotency import (
+    DEFAULT_TTL_SECONDS,
+    IdempotencyStore,
+    MemoryIdempotencyStore,
+    idempotent,
+)
 from .message import (
     MESSAGE_SCHEMA_VERSION,
     BlockKind,
@@ -140,6 +146,10 @@ __all__ = (
     "validate_arguments",
     # 上下文压缩（超窗口时把早期对话压成摘要）
     "compress_history",
+    "DEFAULT_TTL_SECONDS",
+    "IdempotencyStore",
+    "MemoryIdempotencyStore",
+    "idempotent",
     "CompressionResult",
     "SummaryCache",
     "SUMMARY_PREFIX",

@@ -1586,3 +1586,49 @@ def test_chat_needs_chat_scope() -> None:
     status, _, _ = client.request("GET", "/chat/conversations", headers=_auth(other))
 
     assert status == 403
+
+
+# ---------------------------------------------------------------- 事件的显式 kind
+def test_events_publish_accepts_an_explicit_kind() -> None:
+    """声明成 telemetry 的 domain 主题：走「最多一次」，而不是靠命名约定。"""
+    client, _ = make_client()
+    token = login(client, scopes=["event:publish"])
+
+    status, _, payload = client.request(
+        "POST",
+        "/events/publish",
+        headers={"authorization": f"Bearer {token}"},
+        body={"topic": "domain.order", "payload": {"id": "o-1"}, "kind": "telemetry"},
+    )
+
+    assert status == 200
+    assert payload["kind"] == "telemetry"
+
+
+def test_events_publish_without_kind_stays_undeclared() -> None:
+    client, _ = make_client()
+    token = login(client, scopes=["event:publish"])
+
+    status, _, payload = client.request(
+        "POST",
+        "/events/publish",
+        headers={"authorization": f"Bearer {token}"},
+        body={"topic": "domain.order", "payload": {}},
+    )
+
+    assert status == 200
+    assert payload["kind"] is None, "不声明就该是 null，让前缀规则接管"
+
+
+def test_events_publish_rejects_an_unknown_kind() -> None:
+    client, _ = make_client()
+    token = login(client, scopes=["event:publish"])
+
+    status, _, _ = client.request(
+        "POST",
+        "/events/publish",
+        headers={"authorization": f"Bearer {token}"},
+        body={"topic": "domain.order", "payload": {}, "kind": "urgent"},
+    )
+
+    assert status == 400

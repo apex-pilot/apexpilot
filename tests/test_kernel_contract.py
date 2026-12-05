@@ -12,10 +12,12 @@ from typing import Any
 
 import pytest
 
-from apexpilot.kernel import Settings, create_app
+from apexpilot.kernel import SUPPORTED_ABI, Settings, create_app
 from apexpilot.kernel.errors import AppStateError, SettingsError
 from apexpilot.kernel.logging import APP_ID_ATTR, TRACE_ID_ATTR, get_logger
 
+# 从代码常量派生：抬 ABI minor 时不必回来改测试
+_HOST_ABI = f"{SUPPORTED_ABI[0]}.{SUPPORTED_ABI[1]}"
 
 def _settings(app_name: str = "contract", **overrides: Any) -> Settings:
     kwargs: dict[str, Any] = {
@@ -23,7 +25,7 @@ def _settings(app_name: str = "contract", **overrides: Any) -> Settings:
         "env": "test",
         "debug": False,
         "log_level": "INFO",
-        "abi_version": "1.0",
+        "abi_version": _HOST_ABI,
     }
     kwargs.update(overrides)
     return Settings(**kwargs)

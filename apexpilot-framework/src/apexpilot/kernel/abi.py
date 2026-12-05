@@ -44,7 +44,7 @@ __all__ = (
 )
 
 #: 宿主当前 ABI，``(major, minor)``。
-SUPPORTED_ABI: tuple[int, int] = (1, 0)
+SUPPORTED_ABI: tuple[int, int] = (1, 1)
 
 #: 宿主同时支持的 major，**连续递减**，首位必为当前 major。
 #: 每发布一个新 major 就往左加一个、按保留期裁掉最右一个。

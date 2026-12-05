@@ -78,7 +78,7 @@ from .errors import (
     UnknownModuleError,
     UnreachableNodeError,
 )
-from .event import DeadLetter, Event, EventBus, EventStore
+from .event import DeadLetter, Event, EventBus, EventKind, EventStore, RedeliveryReport
 from .graph import (
     SUPPORTED_SCHEMA_VERSION,
     EdgeSpec,
@@ -186,6 +186,8 @@ __all__ = (
     # 上下文与容器
     "AppContext",
     "EventBus",
+    "EventKind",
+    "RedeliveryReport",
     "ToolRegistry",
     "Policy",
     "TaskQueue",

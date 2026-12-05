@@ -16,7 +16,7 @@ import threading
 from collections import deque
 from typing import Any, Optional
 
-from apexpilot.kernel.event import Event
+from apexpilot.kernel.event import Event, EventKind
 
 from .models import DeliveryPolicy, EventStats, PolicyOf, default_policy_of, matches_topic
 
@@ -51,6 +51,8 @@ class EventFanout:
     __slots__ = (
         "_delivered",
         "_dropped",
+        "_dropped_by_kind",
+        "_dropped_by_topic",
         "_lock",
         "_overflowed",
         "_policy_of",
@@ -72,6 +74,8 @@ class EventFanout:
         self._lock = threading.Lock()
         self._delivered = 0
         self._dropped = 0
+        self._dropped_by_kind = 0
+        self._dropped_by_topic = 0
         self._overflowed = 0
 
     # ------------------------------------------------------------------ 登记
@@ -90,12 +94,27 @@ class EventFanout:
         return sub.closed
 
     # ------------------------------------------------------------------ 分发
+    def policy_for(self, event: Event) -> tuple[DeliveryPolicy, str]:
+        """返回 ``(投递策略, 依据)``。依据是 ``"kind"`` 或 ``"topic"``。
+
+        **显式 kind 优先，前缀兜底，两者不投票**：两套规则同时生效时，一旦发生丢弃
+        没人能说清是哪条规则决定的，而那正是排查最需要的信息（规格判断点 1）。
+        """
+        if event.kind is not None:
+            policy = (
+                DeliveryPolicy.AT_MOST_ONCE
+                if event.kind is EventKind.TELEMETRY
+                else DeliveryPolicy.AT_LEAST_ONCE
+            )
+            return policy, "kind"
+        return self._policy_of(event.type), "topic"
+
     def deliver(self, event: Event) -> None:
         """``EventBus`` 的 handler：**只入队，不等待任何人**。"""
         with self._lock:
             subs = tuple(self._subs.values())
 
-        policy = self._policy_of(event.type)
+        policy, basis = self.policy_for(event)
         queued = 0
         for sub in subs:
             if not matches_topic(sub.topics, event.type):
@@ -109,6 +128,11 @@ class EventFanout:
                         sub.dropped += 1
                         with self._lock:
                             self._dropped += 1
+                            # 记下「按谁判的」：出问题时先看这个，才知道该改 kind 还是改主题名
+                            if basis == "kind":
+                                self._dropped_by_kind += 1
+                            else:
+                                self._dropped_by_topic += 1
                     else:
                         # 至少一次：断开比「悄悄丢几条」诚实——客户端会带 Last-Event-ID 回来
                         sub.closed = True
@@ -143,6 +167,8 @@ class EventFanout:
                 delivered=self._delivered,
                 dropped=self._dropped,
                 overflowed=self._overflowed,
+                dropped_by_kind=self._dropped_by_kind,
+                dropped_by_topic=self._dropped_by_topic,
             )
 
     def snapshot(self) -> dict[str, Any]:  # pragma: no cover - 调试用

@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from apexpilot.kernel import Settings, create_app
+from apexpilot.kernel import SUPPORTED_ABI, Settings, create_app
 from apexpilot.kernel import app as kernel_app
 from apexpilot.kernel import context as kernel_context
 from apexpilot.kernel import errors as kernel_errors
@@ -37,6 +37,10 @@ from apexpilot.kernel import policy as kernel_policy
 from apexpilot.kernel import settings as kernel_settings
 from apexpilot.kernel import storage as kernel_storage
 from apexpilot.kernel import trace as kernel_trace
+
+# 从代码常量派生：抬 ABI minor 时不必回来改测试（注意：**不要**把它写进下面那些
+# 子进程代码字符串里——子进程没有这个变量，会直接 NameError）
+_HOST_ABI = f"{SUPPORTED_ABI[0]}.{SUPPORTED_ABI[1]}"
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "apexpilot-framework" / "src"
 KERNEL_DIR = SRC_DIR / "apexpilot" / "kernel"
@@ -226,7 +230,7 @@ def _settings(app_name: str, **overrides: object) -> Settings:
         "env": "test",
         "debug": False,
         "log_level": "INFO",
-        "abi_version": "1.0",
+        "abi_version": _HOST_ABI,
     }
     kwargs.update(overrides)
     return Settings(**kwargs)  # type: ignore[arg-type]

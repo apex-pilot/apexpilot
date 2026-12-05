@@ -27,7 +27,11 @@ if str(SRC_DIR) not in sys.path:
 @pytest.fixture()
 def make_settings() -> Callable[..., Any]:
     """构造一份合法的 Settings（测试要变异哪个字段就传哪个）。"""
-    from apexpilot.kernel import Settings
+    from apexpilot.kernel import SUPPORTED_ABI, Settings
+
+    # 从常量派生而不是写死 "1.0"：抬 ABI minor 时 fixture 若还停在旧值，
+    # 一堆与 ABI 无关的测试会集体挂在「配置与常量不一致」上，看不出真实原因
+    host_abi = f"{SUPPORTED_ABI[0]}.{SUPPORTED_ABI[1]}"
 
     def _make(app_name: str = "app-a", **overrides: Any) -> Any:
         kwargs: dict[str, Any] = {
@@ -35,7 +39,7 @@ def make_settings() -> Callable[..., Any]:
             "env": "test",
             "debug": False,
             "log_level": "INFO",
-            "abi_version": "1.0",
+            "abi_version": host_abi,
         }
         kwargs.update(overrides)
         return Settings(**kwargs)

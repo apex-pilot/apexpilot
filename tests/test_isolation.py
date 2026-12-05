@@ -15,12 +15,21 @@ from __future__ import annotations
 
 import pytest
 
-from apexpilot.kernel import Action, Principal, Settings, create_app
+from apexpilot.kernel import SUPPORTED_ABI, Action, Principal, Settings, create_app
 from apexpilot.kernel.errors import AppStateError, DuplicateToolError, ToolNotFoundError
+
+#: 宿主 ABI 从代码常量派生：抬 minor 时不必回来改每一处测试
+_HOST_ABI = f"{SUPPORTED_ABI[0]}.{SUPPORTED_ABI[1]}"
 
 
 def _settings(app_name: str) -> Settings:
-    return Settings(app_name=app_name, env="test", debug=False, log_level="INFO", abi_version="1.0")
+    return Settings(
+        app_name=app_name,
+        env="test",
+        debug=False,
+        log_level="INFO",
+        abi_version=_HOST_ABI,
+    )
 
 
 # ------------------------------------------------------------------ 双 app 隔离总用例

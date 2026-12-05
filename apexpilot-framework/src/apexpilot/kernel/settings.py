@@ -20,7 +20,14 @@ import os
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
+from .abi import SUPPORTED_ABI
 from .errors import SettingsError
+
+#: 宿主实际实现的 ABI 文本，**从代码常量派生**而不是写死。
+#:
+#: 写死过一次的教训：``SUPPORTED_ABI`` 抬 minor 后默认配置还停在 ``"1.0"``，启动期
+#: 「配置与常量必须一致」的校验直接把所有应用拒了。派生之后抬版只需改常量一处。
+_HOST_ABI_TEXT = f"{SUPPORTED_ABI[0]}.{SUPPORTED_ABI[1]}"
 
 __all__ = ("Settings", "SettingsError", "VALID_ENVS", "ENV_PREFIX")
 
@@ -93,7 +100,7 @@ class Settings:
     env: str = "dev"
     debug: bool = False
     log_level: str = "INFO"
-    abi_version: str = "1.0"
+    abi_version: str = _HOST_ABI_TEXT
     db_url: Optional[str] = None
     #: 租户拓扑：``isolated``（默认）或 ``shared``（Q-12）
     isolation: str = "isolated"
@@ -207,7 +214,7 @@ class Settings:
             env=source.get(prefix + "ENV", "dev"),
             debug=_parse_bool(source.get(prefix + "DEBUG"), default=False, key=prefix + "DEBUG"),
             log_level=source.get(prefix + "LOG_LEVEL", "INFO"),
-            abi_version=source.get(prefix + "ABI_VERSION", "1.0"),
+            abi_version=source.get(prefix + "ABI_VERSION", _HOST_ABI_TEXT),
             db_url=source.get(prefix + "DB_URL"),
         ).validate()
 

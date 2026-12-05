@@ -13,7 +13,7 @@ import asyncio
 import json
 from typing import Any, AsyncIterator, Mapping, Optional
 
-from apexpilot.kernel.event import WILDCARD, Event, EventBus
+from apexpilot.kernel.event import WILDCARD, Event, EventBus, EventKind
 
 from .errors import InvalidLastEventIdError, TopicNotAllowedError
 from .fanout import EventFanout, Subscriber
@@ -182,10 +182,20 @@ class EventGateway:
             self._fanout.detach(sub)
 
     # ------------------------------------------------------------------ 发布
-    def publish(self, topic: str, payload: Mapping[str, Any]) -> Event:
-        """透传到总线。主题同样过白名单：不允许用它往内部频道写事件。"""
+    def publish(
+        self,
+        topic: str,
+        payload: Mapping[str, Any],
+        *,
+        kind: Optional[EventKind] = None,
+    ) -> Event:
+        """透传到总线。主题同样过白名单：不允许用它往内部频道写事件。
+
+        ``kind`` 一并透传：发布方在这里显式声明「它只是打点」，就不用靠主题命名约定
+        去表达投递语义（改名不会静默改掉保证）。
+        """
         names = self.validate_topics(topic)
-        return self._bus.publish(names[0], payload)
+        return self._bus.publish(names[0], payload, kind=kind)
 
     # ------------------------------------------------------------------ 观测
     def stats(self) -> dict[str, Any]:
