@@ -193,7 +193,10 @@ class PluginLoader:
         # 4. ABI 兼容（check_compat 只做判定，不改状态——这正是我们要的时序）
         compat = check_compat(manifest.abi)
         if not compat.ok:
-            return fail(PluginStage.ABI, compat.reason, compat.remedy, manifest.id)
+            # 用 message 而不是 reason：message 是四要素完整文本（插件要求 / 宿主 /
+            # 原因 / 修复）。这里只取 reason 的话，「谁声明的 ABI」那半句就丢了——
+            # 而装载报错正是用户唯一能看到它的地方。remedy 仍单独给，界面要拿它做建议。
+            return fail(PluginStage.ABI, compat.message, compat.remedy, manifest.id)
 
         # 5. 重复登记
         registered_ids = {item.id for item in ctx.modules.all_manifests()}

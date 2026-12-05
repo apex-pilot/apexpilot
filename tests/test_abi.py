@@ -68,7 +68,8 @@ def test_too_old_major_is_rejected() -> None:
 def test_future_major_is_rejected() -> None:
     compat = check_compat("9.0")
     assert not compat.ok
-    assert "才提供的接口" in compat.reason
+    assert "更高" in compat.reason or "高于" in compat.reason
+    assert "宿主还没有的接口" in compat.reason
 
 
 def test_rejection_message_carries_all_four_parts() -> None:

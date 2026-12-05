@@ -139,7 +139,12 @@ def check_compat(
     if plugin_major not in supported_majors:
         newest = max(supported_majors) if supported_majors else host_major
         if plugin_major > newest:
-            reason = f"插件使用了宿主 {plugin_major}.x 才提供的接口"
+            # 主客必须写清：原稿是「插件使用了宿主 99.x 才提供的接口」，读起来像宿主是 99.x，
+            # 用户会去升级到一个不存在的版本。装载报错是唯一能看到这句话的地方。
+            reason = (
+                f"插件的 ABI major {plugin_major} 高于宿主 {host_major}"
+                f"（插件用了宿主还没有的接口）"
+            )
             remedy = f"升级宿主到 ABI {plugin_major}.x，或安装该插件面向 ABI {newest}.x 的版本"
         else:
             oldest = min(supported_majors) if supported_majors else host_major
