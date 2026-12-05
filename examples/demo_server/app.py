@@ -1864,7 +1864,18 @@ def build(
                     for item in result.tool_results
                 ],
                 "events": [
-                    {"type": event.type.value, "step": event.step, "text": event.text}
+                    {
+                        "type": event.type.value,
+                        "step": event.step,
+                        "text": event.text,
+                        # tool_call / tool_result 才有：调了哪个工具、参数是什么。
+                        # 只给 type+step 的话，面板上只能看到「第 1 轮 tool_call」，
+                        # 看不到「调的是 demo.clock」——那正是这个字段存在的理由。
+                        "tool_name": event.tool_call.name if event.tool_call else None,
+                        "tool_arguments": (
+                            dict(event.tool_call.arguments) if event.tool_call else None
+                        ),
+                    }
                     for event in result.events
                 ],
                 "note": "模型是 demo 的假供应商：先发起一次工具调用，再据结果作答",

@@ -1398,6 +1398,12 @@ def test_agent_run_walks_tool_call_then_final() -> None:
     assert "tool_call" in kinds
     assert "tool_result" in kinds
     assert kinds[-1] == "final"
+
+    # 事件里带上「调了哪个工具、参数是什么」：面板据此显示 demo.clock，
+    # 而不是只有一句「第 1 轮 tool_call」（AgentEvent.tool_call 的接线点）
+    call_event = next(event for event in payload["events"] if event["type"] == "tool_call")
+    assert call_event["tool_name"] == "demo.clock"
+    assert call_event["tool_arguments"] == {}
     # usage 按轮计量，两轮各一份
     assert payload["usage"]["total"] > 0
 

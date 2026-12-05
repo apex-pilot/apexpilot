@@ -27,7 +27,7 @@ from typing import Any, AsyncIterator, Iterable, Mapping, Optional, Sequence
 
 from .compress import SummaryCache, compress_history
 from .message import Message, Role, ToolCall
-from .model import ModelProvider, Usage
+from .model import ModelCapabilityError, ModelProvider, Usage
 from .sandbox import Sandbox, SandboxError
 from .tool import ToolResult, ToolSpec
 
@@ -254,6 +254,28 @@ class Agent:
 
         事件如实反映发生的事：工具失败也会产 ``TOOL_RESULT``；异常时不产 ``FINAL``
         ——先给一个「完成」再报错会让上层误判。
+
+        **这里才查 ``supports_streaming``**：Agent 是 SDK 里唯一对调用方承诺「流式输出」
+        的地方。检查不放在 ``BaseModelProvider.astream``，因为回放用的 ``TapeProvider``
+        覆写了那个方法、自带一份 ``_check_capabilities``，塞进被覆写的方法里会让回放
+        路径绕过它——两条路径守住同一件事，只能守住其中一条。
+        """
+        if not self.model.capabilities.supports_streaming:
+            raise ModelCapabilityError(
+                f"模型 {self.model.model_id} 未声明支持流式（supports_streaming=False）；"
+                "改用 run()（非流式聚合，不向调用方承诺流式输出），"
+                "或在适配器里如实覆写 capabilities"
+            )
+        async for event in self._drive(messages, **options):
+            yield event
+
+    async def _drive(
+        self, messages: Iterable[Any], **options: Any
+    ) -> AsyncIterator[AgentEvent]:
+        """真正的循环主体。``run`` 直接用它——非流式调用不该被流式能力拦住。
+
+        参数化「流式与否」而不是复制一份循环：两份循环迟早会分叉，而
+        「流式与非流式结果不同」是本项目明令避免的那类问题。
         """
         history = list(self._normalize_input(messages))
         schemas = self.tool_schemas()
@@ -311,10 +333,11 @@ class Agent:
         )
 
     async def run(self, messages: Iterable[Any], **options: Any) -> AgentResult:
-        """非流式入口：消费 ``astream`` 聚合成完整结果。
+        """非流式入口：消费 ``_drive`` 聚合成完整结果。
 
         与手动消费 ``astream`` 得到的最终消息一致——和「流式与非流式只维护一套」
-        是同一条原则。
+        是同一条原则。走 ``_drive`` 而不是 ``astream``：后者要求模型支持流式，
+        而这里本来就不向谁承诺流式输出（模型只提供非流式接口时，run 该能用）。
         """
         events: list[AgentEvent] = []
         final: Optional[Message] = None
@@ -322,7 +345,7 @@ class Agent:
         usage = Usage()
         tool_results: list[ToolResult] = []
 
-        async for event in self.astream(messages, **options):
+        async for event in self._drive(messages, **options):
             events.append(event)
             steps = max(steps, event.step)
             if event.type is EventType.STEP_END and event.usage is not None:

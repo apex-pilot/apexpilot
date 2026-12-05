@@ -72,7 +72,15 @@ class ModelTimeoutError(ModelError):
 # ------------------------------------------------------------------------ 描述
 @dataclass(frozen=True)
 class ModelCapabilities:
-    """模型能力声明。默认值取保守值，避免误以为支持。"""
+    """模型能力声明。默认值取保守值，避免误以为支持。
+
+    ``supports_streaming`` 由 ``Agent.astream`` 校验：声明 False 后用它流式跑会明确报错；
+    ``Agent.run`` 不受影响——那是非流式聚合，不向调用方承诺流式输出。
+
+    ``max_context_tokens`` **本版本不消费**（审计 2026-12-05：全包零读写）。保留而不删：
+    删一个公开 dataclass 字段属不兼容变更（宿主构造时可能传它），要删得抬 ABI major；
+    真要做上下文预算时再让它开始被读。
+    """
 
     supports_tools: bool = False
     supports_streaming: bool = True

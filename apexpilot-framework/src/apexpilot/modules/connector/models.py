@@ -70,6 +70,9 @@ class InboundMessage:
     thread_id: str | None = None
     attachments: tuple[Attachment, ...] = ()
     #: 通道侧时间（epoch 秒）。``None`` 表示通道没给，不要用收件时间假装是它。
+    #: **当前无人读取**（审计 2026-12-05）：重复投递判定用的是 ``receive()`` 返回的
+    #: ``first_seen_at``，不是这个字段。保留是 ABI 口径（删公开字段属不兼容变更），
+    #: 两者语义重叠这件事记在审计报告里。
     received_at: float | None = None
     raw: Mapping[str, Any] = field(default_factory=dict)
 

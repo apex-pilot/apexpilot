@@ -61,6 +61,9 @@ class Span:
     parent_span_id: str | None
     start: float
     end: float | None = None
+    #: 自定义属性。**当前 Tracer 不往里写**（没有 set_attribute），导出器读到的是空字典。
+    #: 审计（2026-12-05）判为「空壳但不删」：真做 OTLP 导出时属性是必需品，该补写入 API
+    #: 而不是删字段——删了以后要加回来还得抬 ABI。
     attributes: dict[str, Any] = field(default_factory=dict)
     status: str = _STATUS_OK
     error: str | None = None

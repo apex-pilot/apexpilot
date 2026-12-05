@@ -27,6 +27,7 @@ from apexpilot.agentkit import (
     MemoryPolicy,
     Message,
     ModelCapabilities,
+    ModelCapabilityError,
     ModelChunk,
     Role,
     ToolCall,
@@ -467,3 +468,41 @@ def test_result_requires_assistant_message() -> None:
 
     with pytest.raises(AgentError):
         AgentResult(message=Message.system("x"), steps=1, usage=Usage())
+
+
+# ------------------------------------------------- 能力声明与流式入口（审计结论 1）
+class _NoStreamProvider(BaseModelProvider):
+    """只提供非流式能力：声明 ``supports_streaming=False``。"""
+
+    @property
+    def model_id(self) -> str:
+        return "test/no-stream"
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return ModelCapabilities(supports_streaming=False)
+
+    async def _astream(self, messages, *, tools=(), **options):
+        yield ModelChunk(delta_text="好的")
+        yield ModelChunk(usage=Usage(input_tokens=1, output_tokens=1), finish_reason="stop")
+
+
+def test_run_works_when_the_model_declares_no_streaming() -> None:
+    """非流式入口不该被流式能力拦住：模型只给非流式接口时 run 必须能用。"""
+    agent = Agent(name="ns", instructions="简短回答。", model=_NoStreamProvider())
+
+    result = asyncio.run(agent.run([Message.user("你好")]))
+
+    assert result.message.text == "好的"
+
+
+def test_astream_refuses_when_the_model_declares_no_streaming() -> None:
+    """真流式入口必须明确拒绝，而不是把一条注定失败的流交给调用方。"""
+    agent = Agent(name="ns", instructions="简短回答。", model=_NoStreamProvider())
+
+    async def drain() -> None:
+        async for _ in agent.astream([Message.user("你好")]):
+            pass
+
+    with pytest.raises(ModelCapabilityError, match="supports_streaming"):
+        asyncio.run(drain())
