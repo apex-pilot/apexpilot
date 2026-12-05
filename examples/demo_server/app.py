@@ -23,6 +23,7 @@ from apexpilot.adapters.http import (
     create_asgi_app,
     map_error,
 )
+from apexpilot.adapters.memory import InMemoryStore
 from apexpilot.adapters.vector import MemoryVectorStore
 from apexpilot.agentkit.message import Message
 from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
@@ -35,7 +36,7 @@ from apexpilot.gateway.model import (
     StaticQuotaPolicy,
     grant_with,
 )
-from apexpilot.kernel import Meter
+from apexpilot.kernel import MemoryError, MemoryScope, Meter
 from apexpilot.modules.knowledge import (
     ChunkingError,
     Document,
@@ -45,6 +46,7 @@ from apexpilot.modules.knowledge import (
     chunker_by_name,
     reranker_by_name,
 )
+from apexpilot.modules.memory import MemoryService
 
 __all__ = ("DemoBundle", "build", "seed_demo")
 
@@ -59,6 +61,7 @@ class DemoBundle:
     app: ApexHttpApp
     gateway: AuthGateway
     knowledge: KnowledgeBase
+    memory: MemoryService
     meter: Meter
     models: ModelGateway
     router: Router
@@ -166,6 +169,15 @@ def build(
             meter=meter,
             **knowledge_stores,
         )
+
+    # 长期记忆：与知识库共用零依赖实现，但**各自一套向量库**。共用会把「共享语料」
+    # 和「用户私有记忆」混进同一个近邻空间——检索时互相污染，而且按 scope 过滤
+    # 也就失去意义了。
+    memory = MemoryService(
+        InMemoryStore(),
+        embeddings=HashingEmbedding(dim=256),
+        vectors=MemoryVectorStore(),
+    )
 
     router = Router()
 
@@ -369,6 +381,112 @@ def build(
             }
         )
 
+    def _scope(payload: Mapping[str, Any]) -> MemoryScope:
+        """从 payload / query 里取 scope。非法组合由 ``MemoryScope`` 自己报错。"""
+        scope_type = str(payload.get("scope_type") or "").strip()
+        scope_id = str(payload.get("scope_id") or "").strip()
+        if not scope_type:
+            raise _BadRequest("scope_type 不能为空（app / tenant / user / thread）")
+        if not scope_id:
+            raise _BadRequest("scope_id 不能为空")
+        return MemoryScope(scope_type, scope_id)
+
+    async def memory_put(request: Request) -> Response:
+        """写入一条记忆。同 scope+kind+key 是覆盖，不是追加。"""
+        payload = _as_object(request.json())
+        scope = _scope(payload)
+        kind = str(payload.get("kind") or "").strip()
+        key = str(payload.get("key") or "").strip()
+        if not kind:
+            raise _BadRequest("kind 不能为空")
+        if not key:
+            raise _BadRequest("key 不能为空")
+        if "value" not in payload:
+            raise _BadRequest("value 不能为空")
+        expected = payload.get("expected_version")
+        entry = await memory.put(
+            scope,
+            kind,
+            key,
+            payload["value"],
+            text=None if payload.get("text") is None else str(payload["text"]),
+            expected_version=None if expected is None else int(expected),
+        )
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "scope_type": entry.scope.type,
+                "scope_id": entry.scope.id,
+                "kind": entry.kind,
+                "key": entry.key,
+                "version": entry.version,
+                "updated_at": entry.updated_at.isoformat(),
+            }
+        )
+
+    def memory_items(request: Request) -> Response:
+        """列出某个 scope 下的记忆（最近的在前）。"""
+        scope = _scope(request.query)
+        kind = request.query.get("kind") or None
+        prefix = request.query.get("prefix") or None
+        limit = int(request.query.get("limit") or 50)
+        list_hits = memory.items(scope, kind=kind, prefix=prefix, limit=limit)
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "scope_type": scope.type,
+                "scope_id": scope.id,
+                "count": len(list_hits),
+                "items": [
+                    {
+                        "kind": item.kind,
+                        "key": item.key,
+                        "value": item.value,
+                        "text": item.text,
+                        "version": item.version,
+                        "updated_at": item.updated_at.isoformat(),
+                    }
+                    for item in list_hits
+                ],
+            }
+        )
+
+    async def memory_recall(request: Request) -> Response:
+        """召回。语义开启时走向量，关掉时退化为子串——响应里标明是哪一种。"""
+        payload = _as_object(request.json())
+        scope = _scope(payload)
+        query = str(payload.get("query") or "")
+        hits = await memory.recall(
+            query,
+            scope,
+            kind=(str(payload["kind"]) if payload.get("kind") else None),
+            top_k=int(payload.get("top_k") or 5),
+        )
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "query": query,
+                "semantic": memory.semantic_enabled,
+                "hits": [
+                    {
+                        "kind": hit.entry.kind,
+                        "key": hit.entry.key,
+                        "value": hit.entry.value,
+                        "text": hit.entry.text,
+                        "score": round(hit.score, 6),
+                    }
+                    for hit in hits
+                ],
+            }
+        )
+
+    async def memory_forget(request: Request) -> Response:
+        """删除一条记忆。scope 走 query——DELETE 带 body 在不少客户端/代理上会被丢。"""
+        scope = _scope(request.query)
+        removed = await memory.forget(scope, request.params["kind"], request.params["key"])
+        _record(meter, request, ok=True)
+        return Response.json({"removed": removed})
+
     def knowledge_stats(request: Request) -> Response:
         stats = knowledge.stats()
         _record(meter, request, ok=True)
@@ -400,13 +518,25 @@ def build(
     router.post("/knowledge/ingest", knowledge_ingest)
     router.post("/knowledge/search", knowledge_search)
     router.get("/knowledge/stats", knowledge_stats)
+    router.post("/memory/put", memory_put)
+    router.get("/memory/items", memory_items)
+    router.post("/memory/recall", memory_recall)
+    # Router 只给 get/post 便捷方法，其余方法走 add——为 DELETE 加个便捷方法
+    # 只服务一个调用点，不值得往公开 API 里塞
+    router.add("DELETE", "/memory/{kind}/{key}", memory_forget)
 
     app = create_asgi_app(
         router=router,
         auth=gateway,
         # dev-token 必须匿名可达，否则面板无从拿到第一个 token
         public_paths=("/auth/dev-token",),
-        state={"meter": meter, "gateway": gateway, "models": models, "knowledge": knowledge},
+        state={
+            "meter": meter,
+            "gateway": gateway,
+            "models": models,
+            "knowledge": knowledge,
+            "memory": memory,
+        },
         # demo 自己的参数错误映射成 400；不映射的话会落到默认的 500——
         # 「客户端传错了」和「服务端炸了」是两回事，混在一起会让排障方向完全错
         error_mapper=_map_demo_error,
@@ -415,6 +545,7 @@ def build(
         app=app,
         gateway=gateway,
         knowledge=knowledge,
+        memory=memory,
         meter=meter,
         models=models,
         router=router,
@@ -452,11 +583,21 @@ SEED_DOCUMENTS = (
 )
 
 
-async def seed_demo(bundle: DemoBundle) -> int:
-    """往知识库灌预置语料，返回入库的块数。
+#: 预置记忆：面板打开就能看到「按主体分域」的效果——同一个 ``key`` 在两个 user
+#: 下取到不同值，比任何说明文字都直观。
+SEED_MEMORIES = (
+    ("user", "alice", "preference", "lang", {"v": "python"}, "用户偏好用 Python"),
+    ("user", "alice", "fact", "city", {"city": "杭州"}, "用户住在杭州"),
+    ("user", "bob", "preference", "lang", {"v": "java"}, "用户偏好用 Java"),
+)
 
-    单独一个函数而不是塞进 ``build()``：``build`` 是同步的，而入库要跑嵌入。
-    在 ``build`` 里 ``asyncio.run`` 会在已有事件循环时炸——装配与写数据是两件事。
+
+async def seed_demo(bundle: DemoBundle) -> int:
+    """往知识库灌预置语料、往记忆灌预置条目，返回入库的块数。
+
+    单独一个函数而不是塞进 ``build()``：``build`` 是同步的，而入库与写记忆
+    要跑嵌入。在 ``build`` 里 ``asyncio.run`` 会在已有事件循环时炸——
+    装配与写数据是两件事。
     """
     total = 0
     for doc_id, title, text in SEED_DOCUMENTS:
@@ -464,6 +605,10 @@ async def seed_demo(bundle: DemoBundle) -> int:
             Document(doc_id=doc_id, title=title, text=text)
         )
         total += result.chunks
+    for scope_type, scope_id, kind, key, value, text in SEED_MEMORIES:
+        await bundle.memory.put(
+            MemoryScope(scope_type, scope_id), kind, key, value, text=text
+        )
     return total
 
 
@@ -511,5 +656,8 @@ def _map_demo_error(exc: BaseException) -> Response:
     # 知识库这两类是「调用方传错了」：切分参数非法、查询为空。映射在 demo 而不是
     # adapters/http —— 那是通用 HTTP 层（L0），不该认识业务模块的错误类型
     if isinstance(exc, (ChunkingError, EmptyQueryError)):
+        return Response.error(400, exc.code, str(exc))
+    # 记忆的错误同属「调用方传错了」：scope 非法、value 不可序列化、版本冲突
+    if isinstance(exc, MemoryError):
         return Response.error(400, exc.code, str(exc))
     return map_error(exc)
