@@ -56,7 +56,7 @@ from apexpilot.agentkit.replay import (
     tool_sequence_from_chunks,
 )
 from apexpilot.agentkit.sandbox import SandboxError, SandboxRegistry
-from apexpilot.agentkit.tool import register_tools, tool
+from apexpilot.agentkit.tool import register_tools, tool, validate_arguments
 from apexpilot.gateway.a2a import (
     A2ARole,
     A2AServer,
@@ -114,6 +114,7 @@ from apexpilot.kernel import (
     PolicyEngine,
     Principal,
     Settings,
+    create_app,
 )
 from apexpilot.kernel.event import Event, EventBus, EventKind
 from apexpilot.kernel.policy_rules import DenyAnonymous, RequireScope, TenantMatch
@@ -1165,6 +1166,230 @@ def build(
             }
         )
 
+    def kernel_instance_isolation(request: Request) -> Response:
+        """同进程建 N 个 app，逐项验证六类容器互不可见。
+
+        这是 SDK 的核心卖点之一（插件生态要求一个宿主进程里装多个应用），但它长期
+        只有测试能证明。这里把它做成可点的：**在基准实例上做一次操作，读其余实例是否
+        看见**——比「测试全绿」更能说明问题，也能看出是哪一类容器漏了。
+        """
+        _principal_of(request)
+        _record(meter, request, ok=True)
+        payload = _as_object(request.json())
+        try:
+            # 上限 4：两个已足够证明「互不可见」，再多只是拖慢面板
+            count = max(2, min(4, int(payload.get("app_count") or 2)))
+        except (TypeError, ValueError):
+            raise _BadRequest(
+                f"app_count 必须是整数，当前为 {payload.get('app_count')!r}"
+            ) from None
+
+        apps = [create_app(Settings(app_name=f"iso-{index}", env="test")) for index in range(count)]
+        base, others = apps[0], apps[1:]
+        for app in apps:
+            app.startup()
+        try:
+            checks: list[dict[str, Any]] = []
+
+            base.ctx.tool_registry.register("module:iso.echo", lambda: "A")
+            checks.append(
+                {
+                    "container": "tool_registry",
+                    "how": f"基准注册 module:iso.echo，其余 {len(others)} 个查 has()",
+                    "isolated": not any(
+                        other.ctx.tool_registry.has("module:iso.echo") for other in others
+                    ),
+                }
+            )
+
+            base.ctx.event_bus.subscribe("demo.iso", lambda _event: None)
+            checks.append(
+                {
+                    "container": "event_bus",
+                    "how": "基准订阅 demo.iso，其余数 handlers_of()",
+                    "isolated": not any(
+                        other.ctx.event_bus.handlers_of("demo.iso") for other in others
+                    ),
+                }
+            )
+
+            # 策略：给基准加 RequireScope("admin")，看其余实例上是否也命中这条规则。
+            # 用 policy_name 而不是 allowed：PolicyEngine 的默认是**拒绝**，两边都
+            # allowed=False，拿它判会得出「永远没隔离」的错误结论（第一版就踩了）。
+            base.ctx.policy.add_rule(RequireScope("admin"))
+            principal = Principal("alice", "acme", frozenset({"chat"}))
+            action = Action("demo.doc", "read")
+            hit_on_base = base.ctx.policy.evaluate(principal, action).policy_name
+            leaked = any(
+                other.ctx.policy.evaluate(principal, action).policy_name == "require_scope"
+                for other in others
+            )
+            checks.append(
+                {
+                    "container": "policy",
+                    "how": "基准加 RequireScope(admin)，看其余是否命中同名规则",
+                    # 同时要求基准真的命中：否则「其余没命中」可能只是规则压根没生效
+                    "isolated": hit_on_base == "require_scope" and not leaked,
+                }
+            )
+
+            base.ctx.task_queue.submit({"task": "iso"})
+            checks.append(
+                {
+                    "container": "task_queue",
+                    "how": "基准入队一次，其余读 depth()",
+                    # depth 是方法：写成属性比较会恒为 False（不报错，只是永远判没隔离）
+                    "isolated": base.ctx.task_queue.depth() == 1
+                    and all(other.ctx.task_queue.depth() == 0 for other in others),
+                }
+            )
+
+            base.ctx.model_cache["iso-key"] = "A"
+            checks.append(
+                {
+                    "container": "model_cache",
+                    "how": "基准写 iso-key，其余查在不在",
+                    "isolated": not any("iso-key" in other.ctx.model_cache for other in others),
+                }
+            )
+
+            base.ctx.modules.register(
+                ModuleManifest(
+                    id="iso.sample",
+                    version="0.1.0",
+                    # abi 取自内核常量而不是写死字符串：内核升 ABI 时这里不会静默过期
+                    abi=f"{SUPPORTED_ABI[0]}.{SUPPORTED_ABI[1]}",
+                )
+            )
+            checks.append(
+                {
+                    "container": "modules",
+                    "how": "基准注册 iso.sample，其余数 all_manifests()",
+                    "isolated": all(
+                        all(
+                            manifest.id != "iso.sample"
+                            for manifest in other.ctx.modules.all_manifests()
+                        )
+                        for other in others
+                    ),
+                }
+            )
+        finally:
+            for app in apps:
+                app.shutdown()
+
+        return Response.json(
+            {
+                # 六项全过才算隔离：部分隔离等于没隔离
+                "isolated": all(check["isolated"] for check in checks),
+                "app_count": count,
+                "apps": [app.ctx.app_id for app in apps],
+                "checks": checks,
+                "note": "六类容器逐项验证：在基准实例上做一次操作，读其余实例是否看见",
+            }
+        )
+
+    def kernel_app_factory(request: Request) -> Response:
+        """create_app → startup → shutdown，外加两条拒绝路径。
+
+        生命周期最容易错的地方不是「能不能起来」，而是**起来之后能不能再起**：
+        已 shutdown 的 app 再次 startup 必须被拒，否则会拿着半拆的容器继续跑。
+        """
+        _principal_of(request)
+        _record(meter, request, ok=True)
+        payload = _as_object(request.json())
+        app_name = str(payload.get("app_name") or "demo-factory").strip() or "demo-factory"
+
+        steps: list[dict[str, Any]] = []
+        app = create_app(Settings(app_name=app_name, env="test"))
+        steps.append({"step": "create", "state": "created", "app_id": app.ctx.app_id})
+        app.startup()
+        steps.append(
+            {
+                "step": "startup",
+                "state": "running",
+                "tools": len(app.ctx.tool_registry.names()),
+            }
+        )
+        app.shutdown()
+        steps.append({"step": "shutdown", "state": "stopped"})
+
+        restart_rejected = False
+        try:
+            app.startup()
+        except Exception as exc:
+            restart_rejected = True
+            steps.append(
+                {"step": "restart", "state": "rejected", "error": f"{type(exc).__name__}: {exc}"}
+            )
+        else:  # pragma: no cover - 真出现说明状态机漏了
+            steps.append({"step": "restart", "state": "unexpected-ok"})
+            app.shutdown()
+
+        settings_invalid_rejected = False
+        try:
+            create_app(Settings(app_name="", env="test")).startup()
+        except Exception as exc:
+            settings_invalid_rejected = True
+            steps.append(
+                {
+                    "step": "invalid-settings",
+                    "state": "rejected",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+        else:  # pragma: no cover
+            steps.append({"step": "invalid-settings", "state": "unexpected-ok"})
+
+        return Response.json(
+            {
+                "app_id": steps[0]["app_id"],
+                "app_name": app_name,
+                "steps": steps,
+                "restart_rejected": restart_rejected,
+                "settings_invalid_rejected": settings_invalid_rejected,
+                "note": "不启端口、不连库、不读环境变量——进程级资源由宿主负责",
+            }
+        )
+
+    def agent_tool_schema(request: Request) -> Response:
+        """@tool 生成的 JSON Schema，以及它对非法参数的拒绝。
+
+        这个能力平时只在出错时才被想起（「模型传了个字符串给我，怎么没拦住」）。
+        面板把两条路径并排：Schema 长什么样、同一组参数改成字符串后被哪条规则挡住。
+        """
+        _principal_of(request)
+        _record(meter, request, ok=True)
+        payload = _as_object(request.json())
+        text = str(payload.get("text") or "hi")
+        try:
+            times = int(payload.get("times") if payload.get("times") is not None else 2)
+        except (TypeError, ValueError):
+            raise _BadRequest(f"times 必须是整数，当前为 {payload.get('times')!r}") from None
+
+        @tool(id="module:demo.echo")
+        def echo(text: str, times: int = 1) -> list[str]:
+            """原样回显。"""
+            return [text] * times
+
+        accepted = validate_arguments(echo, {"text": text, "times": times})
+        rejected = ""
+        try:
+            # 同一个数值改成字符串：SDK 不做隐式类型转换，必须拒
+            validate_arguments(echo, {"text": text, "times": str(times)})
+        except Exception as exc:
+            rejected = f"{type(exc).__name__}: {exc}"
+
+        return Response.json(
+            {
+                "schema": echo.schema(),
+                "accepted": accepted,
+                "rejected": rejected,
+                "rejected_ok": bool(rejected),
+                "note": "不做隐式类型转换：同一数值改成字符串后按 Schema 直接拒",
+            }
+        )
+
     async def sandboxes_capabilities(request: Request) -> Response:
         """各沙箱实现**实际**防住了什么。
 
@@ -2068,6 +2293,9 @@ def build(
     # 只服务一个调用点，不值得往公开 API 里塞
     router.add("DELETE", "/memory/{kind}/{key}", memory_forget)
     router.post("/policy/check", policy_check)
+    router.post("/kernel/instance-isolation", kernel_instance_isolation)
+    router.post("/kernel/app-factory", kernel_app_factory)
+    router.post("/agent/tool-schema", agent_tool_schema)
     router.get("/policy/tenant", policy_tenant)
     # 沙箱：能力矩阵（GET，无副作用）+ 实测跨进程（POST）
     router.get("/sandbox", sandboxes_capabilities)

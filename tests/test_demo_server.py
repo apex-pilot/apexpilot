@@ -1638,3 +1638,105 @@ def test_events_publish_rejects_an_unknown_kind() -> None:
     )
 
     assert status == 400
+
+
+# ---------------------------------------------------------------- 内核与工具面板
+def test_kernel_instance_isolation_reports_six_containers() -> None:
+    """六类容器逐项独立。任何一项漏了，多应用同进程就会互相串状态。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST", "/kernel/instance-isolation", headers={"authorization": f"Bearer {token}"}
+    )
+
+    assert status == 200, payload
+    containers = {check["container"] for check in payload["checks"]}
+    assert containers == {
+        "tool_registry",
+        "event_bus",
+        "policy",
+        "task_queue",
+        "model_cache",
+        "modules",
+    }
+    # 任何一项漏都不是「部分可用」——多应用同进程的前提就是全隔离
+    assert payload["isolated"] is True
+    assert all(check["isolated"] for check in payload["checks"])
+    assert len(payload["apps"]) == 2
+    assert payload["apps"][0] != payload["apps"][1]
+
+
+def test_kernel_app_factory_rejects_restart_and_invalid_settings() -> None:
+    """生命周期最容易错的是「停了还能再起」：那会拿着半拆的容器继续跑。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST", "/kernel/app-factory", headers={"authorization": f"Bearer {token}"}
+    )
+
+    assert status == 200, payload
+    steps = {step["step"]: step for step in payload["steps"]}
+    assert steps["startup"]["state"] == "running"
+    assert steps["shutdown"]["state"] == "stopped"
+    assert payload["restart_rejected"] is True
+    assert "AppStateError" in steps["restart"]["error"]
+    assert payload["settings_invalid_rejected"] is True
+    assert "SettingsError" in steps["invalid-settings"]["error"]
+
+
+def test_agent_tool_schema_generates_and_enforces() -> None:
+    """Schema 生成对了、非法参数被挡住——这两件事要在同一处看得见。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST", "/agent/tool-schema", headers={"authorization": f"Bearer {token}"}
+    )
+
+    assert status == 200, payload
+    params = payload["schema"]["parameters"]
+    assert params["required"] == ["text"]
+    assert params["additionalProperties"] is False
+    assert params["properties"]["times"]["type"] == "integer"
+    assert payload["accepted"] == {"text": "hi", "times": 2}
+    # 字符串 "2" 不做隐式转换：必须被挡，且错误里指出是哪个字段
+    assert payload["rejected_ok"] is True
+    assert "ToolArgumentError" in payload["rejected"]
+    assert "times" in payload["rejected"]
+
+
+def test_kernel_instance_isolation_accepts_more_instances() -> None:
+    """三个实例时六项仍全隔离：多一个实例不该改变结论（也不该退化）。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/kernel/instance-isolation",
+        body={"app_count": 3},
+        headers={"authorization": f"Bearer {token}"},
+    )
+
+    assert status == 200, payload
+    assert payload["app_count"] == 3
+    assert len(payload["apps"]) == 3
+    assert payload["isolated"] is True
+
+
+def test_agent_tool_schema_uses_given_inputs() -> None:
+    """面板输入是真实参数：换 text / times 后校验用的就是新值。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/agent/tool-schema",
+        body={"text": "你好", "times": 3},
+        headers={"authorization": f"Bearer {token}"},
+    )
+
+    assert status == 200, payload
+    assert payload["accepted"] == {"text": "你好", "times": 3}
+    assert "times" in payload["rejected"]
