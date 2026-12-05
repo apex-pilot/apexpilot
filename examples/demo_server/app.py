@@ -60,6 +60,14 @@ from apexpilot.kernel import (
     Settings,
 )
 from apexpilot.kernel.policy_rules import DenyAnonymous, RequireScope, TenantMatch
+from apexpilot.modules.connector import (
+    CircuitBreaker,
+    ConnectorError,
+    ConnectorService,
+    EchoChannel,
+    InboundMessage,
+    OutboundMessage,
+)
 from apexpilot.modules.knowledge import (
     ChunkingError,
     Document,
@@ -128,6 +136,8 @@ class DemoBundle:
     plugins: PluginLoader
     #: 会话池（有上限 + 空闲回收 + 异常丢弃）。面板会真的从它这里借会话。
     sessions: PooledSessionProvider
+    #: 连接器：入站幂等 + 出站熔断。面板会真的往里投消息、真的投递。
+    connector: ConnectorService
     secret: str
 
 
@@ -377,6 +387,13 @@ def build(
     # 摘要供应商 + 缓存：缓存是「连点两次，第二次不再调模型」的证明点。
     summarizer = _SummaryProvider()
     summary_cache = SummaryCache(capacity=4)
+
+    # 连接器：熔断阈值 3 次 / 5 秒——面板上连点三次就打开，等 5 秒再点就能看到半开。
+    # 通道用零依赖的 EchoChannel：它把消息收进内存并返回编号，``fail`` 开关用来造假故障。
+    connector = ConnectorService(
+        circuit=CircuitBreaker(failure_threshold=3, open_seconds=5.0),
+    )
+    connector.register(EchoChannel("echo"))
 
     router = Router()
 
@@ -975,6 +992,71 @@ def build(
             }
         )
 
+    def connector_inbound(request: Request) -> Response:
+        """收一条入站消息。同一个 ``external_id`` 再投一次会得到 ``duplicate=true``。"""
+        payload = _as_object(request.json())
+        message = InboundMessage(
+            channel=str(payload.get("channel") or "echo"),
+            external_id=str(payload.get("external_id") or ""),
+            sender=str(payload.get("sender") or "alice"),
+            text=str(payload.get("text") or ""),
+            thread_id=(str(payload["thread_id"]) if payload.get("thread_id") else None),
+            raw={"source": "demo"},
+        )
+        result = connector.receive(message)
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "accepted": result.accepted,
+                "duplicate": result.duplicate,
+                "key": result.key,
+                "first_seen_at": result.first_seen_at,
+                "stats": connector.stats(),
+            }
+        )
+
+    async def connector_send(request: Request) -> Response:
+        """按通道投递。``fail=true`` 把内置通道切到必失败，用来演示熔断。"""
+        payload = _as_object(request.json())
+        channel_name = str(payload.get("channel") or "echo")
+        fail = payload.get("fail")
+        channel = connector.channel(channel_name)
+        if fail is not None and isinstance(channel, EchoChannel):
+            channel.fail = bool(fail)
+        result = await connector.deliver(
+            channel_name,
+            OutboundMessage(
+                text=str(payload.get("text") or ""),
+                reply_to=(str(payload["reply_to"]) if payload.get("reply_to") else None),
+            ),
+        )
+        _record(meter, request, ok=result.ok)
+        return Response.json(
+            {
+                "ok": result.ok,
+                "channel": result.channel,
+                "external_id": result.external_id,
+                "attempts": result.attempts,
+                "error_code": result.error_code,
+                "error": result.error,
+                "circuit": result.circuit,
+                "stats": connector.stats(channel_name),
+            }
+        )
+
+    def connector_reset(request: Request) -> Response:
+        """复位熔断，不一定要等满 ``open_seconds``。"""
+        payload = _as_object(request.json())
+        target = payload.get("channel")
+        connector.reset_circuit(str(target) if target else None)
+        _record(meter, request, ok=True)
+        return Response.json({"ok": True, "stats": connector.stats()})
+
+    def connector_stats(request: Request) -> Response:
+        """连接器全量视图：每通道的 sent / failed / rejected / circuit + 入站计数。"""
+        _record(meter, request, ok=True)
+        return Response.json(connector.stats())
+
     def knowledge_stats(request: Request) -> Response:
         stats = knowledge.stats()
         _record(meter, request, ok=True)
@@ -1027,6 +1109,11 @@ def build(
     router.post("/session/burst", session_burst)
     # 上下文压缩：真跑 compress_history（含降级与缓存）
     router.post("/agent/compress", agent_compress)
+    # 连接器：入站（幂等）+ 出站（凭证/熔断）+ 复位熔断
+    router.post("/connector/inbound", connector_inbound)
+    router.post("/connector/send", connector_send)
+    router.post("/connector/reset", connector_reset)
+    router.get("/connector/stats", connector_stats)
     # MCP 三种传输：Streamable（新一代，推荐）与旧版 HTTP+SSE 并存
     mount_streamable(router, mcp, path="/mcp")
     mount_sse(router, mcp, sse_path="/sse", message_path="/messages")
@@ -1044,6 +1131,7 @@ def build(
             "memory": memory,
             "sandboxes": sandboxes,
             "sessions": sessions,
+            "connector": connector,
         },
         # demo 自己的参数错误映射成 400；不映射的话会落到默认的 500——
         # 「客户端传错了」和「服务端炸了」是两回事，混在一起会让排障方向完全错
@@ -1063,6 +1151,7 @@ def build(
         sandboxes=sandboxes,
         plugins=plugins,
         sessions=sessions,
+        connector=connector,
         secret=resolved,
     )
 
@@ -1214,4 +1303,7 @@ def _map_demo_error(exc: BaseException) -> Response:
     # 记忆的错误同属「调用方传错了」：scope 非法、value 不可序列化、版本冲突
     if isinstance(exc, MemoryError):
         return Response.error(400, exc.code, str(exc))
+    # 连接器同理：缺 external_id、通道名拼错——都是请求写错了，不是运行期故障
+    if isinstance(exc, ConnectorError):
+        return Response.error(400, "bad_request", str(exc))
     return map_error(exc)

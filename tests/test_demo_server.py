@@ -404,3 +404,133 @@ def test_agent_compress_fail_bypasses_cache() -> None:
     assert payload["used_model"] is False
     assert payload["summarized"] == 0
     assert "降级" in payload["note"]
+
+
+# ---------------------------------------------------------------- 连接器
+def test_connector_inbound_dedupes_on_second_delivery() -> None:
+    """同一条消息投两遍：第二遍 duplicate=true，且 HTTP 仍是 200。
+
+    200 不是随手写的：回 4xx/5xx 会让发送方认为失败而继续重试，形成重试风暴。
+    """
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+    body = {"channel": "echo", "external_id": "m-1", "sender": "alice", "text": "在吗"}
+
+    first = client.request("POST", "/connector/inbound", headers=headers, body=body)[2]
+    status, _, second = client.request("POST", "/connector/inbound", headers=headers, body=body)
+
+    assert status == 200
+    assert first["accepted"] is True
+    assert first["duplicate"] is False
+    assert second["accepted"] is False
+    assert second["duplicate"] is True
+    assert second["key"] == "echo:m-1"
+    assert isinstance(second["first_seen_at"], float)
+
+
+def test_connector_inbound_rejects_missing_external_id() -> None:
+    """缺 external_id 无法幂等，必须 400 —— 不能「帮它生成一个」（那样去重永远不生效）。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/connector/inbound",
+        headers={"authorization": f"Bearer {token}"},
+        body={"channel": "echo", "text": "没有 id"},
+    )
+
+    assert status == 400
+    assert payload["error"]["code"] == "bad_request"
+    assert "external_id" in payload["error"]["message"]
+
+
+def test_connector_send_delivers() -> None:
+    """正常投递：拿到通道侧 id，stats 记一次 sent。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request(
+        "POST", "/connector/send", headers=headers, body={"text": "收到"}
+    )
+
+    assert status == 200
+    assert payload["ok"] is True
+    assert payload["external_id"] == "echo-1"
+    assert payload["attempts"] == 1
+    assert payload["error_code"] is None
+    assert payload["stats"]["sent"] == 1
+
+
+def test_connector_send_failures_open_the_circuit() -> None:
+    """连点三次失败 → 熔断打开；第四次 attempts=0、circuit_open，通道不再被调用。
+
+    这是面板要演示的那条路径：没有它，「熔断」就只是文档里的一个词。
+    """
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    failures = [
+        client.request(
+            "POST", "/connector/send", headers=headers, body={"text": "hi", "fail": True}
+        )[2]
+        for _ in range(3)
+    ]
+    opened = client.request(
+        "POST", "/connector/send", headers=headers, body={"text": "hi", "fail": True}
+    )[2]
+
+    assert all(item["error_code"] == "channel_error" for item in failures)
+    assert opened["ok"] is False
+    assert opened["error_code"] == "circuit_open"
+    assert opened["attempts"] == 0
+    assert opened["circuit"] == "open"
+
+    stats = client.request("GET", "/connector/stats", headers=headers)[2]
+    channel = stats["channels"][0]
+    assert channel["circuit"] == "open"
+    assert channel["failed"] == 3
+    assert channel["rejected"] == 1
+
+
+def test_connector_reset_closes_the_circuit() -> None:
+    """复位后立刻能再投 —— 换好密钥后没理由再等满 open_seconds。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+    for _ in range(3):
+        client.request(
+            "POST", "/connector/send", headers=headers, body={"text": "hi", "fail": True}
+        )
+
+    reset = client.request("POST", "/connector/reset", headers=headers, body={})[2]
+    recovered = client.request(
+        "POST", "/connector/send", headers=headers, body={"text": "hi", "fail": False}
+    )[2]
+
+    assert reset["stats"]["channels"][0]["circuit"] == "closed"
+    assert recovered["ok"] is True
+    assert recovered["circuit"] == "closed"
+
+
+def test_connector_stats_shape() -> None:
+    client, _ = make_client()
+    token = login(client)
+    client.request(
+        "POST",
+        "/connector/inbound",
+        headers={"authorization": f"Bearer {token}"},
+        body={"external_id": "m-stats", "text": "hi"},
+    )
+
+    status, _, payload = client.request(
+        "GET", "/connector/stats", headers={"authorization": f"Bearer {token}"}
+    )
+
+    assert status == 200
+    assert payload["inbound"] == {"accepted": 1, "duplicate": 0}
+    assert payload["dedupe_size"] == 1
+    assert [item["name"] for item in payload["channels"]] == ["echo"]
