@@ -92,6 +92,13 @@ from .metering import (
     UsageTotal,
 )
 from .module import McpExposure, ModuleManifest, ModuleRegistry, NodeDecl, RouterSpec
+from .plugin import (
+    LoadedPlugin,
+    PluginLoader,
+    PluginLoadError,
+    PluginReport,
+    PluginStage,
+)
 from .policy import Action, Decision, PolicyEngine, PolicyRule, Principal
 from .policy_rules import (
     AllowAll,
@@ -236,6 +243,12 @@ __all__ = (
     "MemoryInvalidError",
     "StaleMemoryError",
     "SCOPE_TYPES",
+    # 插件装配（事务式：预检 + 回滚）
+    "PluginLoader",
+    "PluginReport",
+    "PluginStage",
+    "PluginLoadError",
+    "LoadedPlugin",
     # 配置、日志与异常
     "Settings",
     "SettingsError",

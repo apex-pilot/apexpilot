@@ -50,6 +50,7 @@ from apexpilot.kernel import (
     MemoryScope,
     Meter,
     ModuleManifest,
+    PluginLoader,
     PolicyEngine,
     Principal,
     Settings,
@@ -119,7 +120,21 @@ class DemoBundle:
     router: Router
     #: 沙箱实现的名字表。内置 inprocess / subprocess，Docker / microVM 由宿主注册。
     sandboxes: SandboxRegistry
+    #: 插件加载器（装配是事务：预检 + 回滚）。
+    plugins: PluginLoader
     secret: str
+
+
+@dataclass(frozen=True)
+class _Assembly:
+    """把 ``AppContext`` 包成插件契约要求的 ``app.ctx`` 形状。
+
+    demo 的外壳是 ``ApexHttpApp``（只有 ``_state``，没有 ``ctx``），而插件契约
+    （``apex plugin new`` 生成的骨架）写的是 ``app.ctx.modules``。这层桥接就是为了
+    让两边对得上——比改插件契约便宜，也比给 HTTP 外壳强塞一个 ctx 干净。
+    """
+
+    ctx: AppContext
 
 
 class _BadRequest(Exception):
@@ -277,6 +292,7 @@ def build(
     # 宿主在这里 register 自己的 Docker / microVM —— SDK 不内置它们，
     # 那两者都要求外部守护进程与镜像，做进 SDK 就把「零依赖可嵌入」变成假的
     sandboxes = SandboxRegistry()
+    plugins = PluginLoader(_Assembly(app_ctx))
 
     router = Router()
 
@@ -689,6 +705,44 @@ def build(
             }
         )
 
+    def plugins_list(request: Request) -> Response:
+        """已装上的插件 + 可试装的示例包。"""
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "loaded": [
+                    {
+                        "package": item.package,
+                        "module_id": item.module_id,
+                        "tools": list(item.tools),
+                    }
+                    for item in plugins.loaded
+                ],
+                "samples": ["demo_plugins.hello", "demo_plugins.too_new"],
+            }
+        )
+
+    def plugins_load(request: Request) -> Response:
+        """真实装一个插件：返回预检阶段、原因与 remedy。"""
+        payload = _as_object(request.json())
+        package = str(payload.get("package") or "").strip()
+        if not package:
+            raise _BadRequest("package 不能为空")
+        report = plugins.load(package)
+        _record(meter, request, ok=report.ok)
+        return Response.json(
+            {
+                "ok": report.ok,
+                "package": report.package,
+                "module_id": report.module_id,
+                "tools": list(report.tools),
+                "duration_ms": report.duration_ms,
+                "stage": str(report.stage) if report.stage else None,
+                "reason": report.reason,
+                "remedy": report.remedy,
+            }
+        )
+
     def admin_panel(request: Request) -> Response:
         """一条受 admin scope 保护的路由：没 scope 就是 403，用来演示策略真的在拦。
 
@@ -751,6 +805,9 @@ def build(
     # 沙箱：能力矩阵（GET，无副作用）+ 实测跨进程（POST）
     router.get("/sandbox", sandboxes_capabilities)
     router.post("/sandbox/probe", sandbox_probe)
+    # 插件：列表（已装 + 示例）+ 真实装配（预检 + 回滚）
+    router.get("/plugins", plugins_list)
+    router.post("/plugins/load", plugins_load)
     router.get("/admin/panel", admin_panel)
     # MCP 三种传输：Streamable（新一代，推荐）与旧版 HTTP+SSE 并存
     mount_streamable(router, mcp, path="/mcp")
@@ -785,6 +842,7 @@ def build(
         models=models,
         router=router,
         sandboxes=sandboxes,
+        plugins=plugins,
         secret=resolved,
     )
 

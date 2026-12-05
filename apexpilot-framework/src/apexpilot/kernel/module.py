@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from .abi import parse_abi
 from .errors import (
@@ -211,6 +211,23 @@ class ModuleRegistry:
     def all_manifests(self) -> tuple[ModuleManifest, ...]:
         """全部 manifest，按登记顺序（便于稳定输出诊断信息）。"""
         return tuple(self._modules.values())
+
+    def snapshot(self) -> dict[str, ModuleManifest]:
+        """当前登记表的快照，供插件装配失败时整批回滚。
+
+        与 ``ToolRegistry.snapshot()`` 配套：回滚必须两边一起退，否则会出现
+        “工具还在、manifest 没了”（或反过来）的半成品状态。
+        """
+        return dict(self._modules)
+
+    def restore(self, snapshot: Mapping[str, ModuleManifest]) -> None:
+        """把登记表整体还原到某个快照。"""
+        if not isinstance(snapshot, dict):
+            raise ValueError("快照格式不对：只能传 ModuleRegistry.snapshot() 的返回值")
+        for value in snapshot.values():
+            if not isinstance(value, ModuleManifest):
+                raise ValueError("快照格式不对：值必须是 ModuleManifest")
+        self._modules = dict(snapshot)
 
     # ------------------------------------------------------------------ 依赖解析
     def resolve(self, enabled: Iterable[str]) -> tuple[ModuleManifest, ...]:

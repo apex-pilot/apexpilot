@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import re
 import threading
-from typing import Any, Callable, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Mapping, Optional, Protocol, runtime_checkable
 
 from .errors import AppStateError, DuplicateToolError, ToolNotFoundError
 from .event import EventBus
@@ -253,6 +253,33 @@ class ToolRegistry:
             self._tools.clear()
             self._hidden.clear()
             return count
+
+    def snapshot(self) -> dict[str, Any]:
+        """当前全部内部状态的快照，供“装配失败整批回滚”用。
+
+        为什么不是“回滚时逐个 ``unregister``”：那要求调用方**知道装了什么**，而插件
+        的 ``register(app)`` 是任意代码，可以在声明的 ``TOOLS`` 之外自己注册。回滚不能
+        建立在“猜对方做了什么”之上。
+
+        快照形状不对外承诺（是个内部 dict），只能用 ``snapshot()`` 的返回值原样传回
+        :meth:`restore`，不要自己拼。
+        """
+        with self._lock:
+            return {"tools": dict(self._tools), "hidden": dict(self._hidden)}
+
+    def restore(self, snapshot: Mapping[str, Any]) -> None:
+        """把状态整体还原到某个快照。
+
+        整体替换而不是逐项撤销：``_tools`` 与 ``_hidden`` 必须同时退回去，只退其中
+        一个会让“被覆盖的旧实现”丢掉或重复出现。
+        """
+        tools = snapshot.get("tools")
+        hidden = snapshot.get("hidden")
+        if not isinstance(tools, dict) or not isinstance(hidden, dict):
+            raise ValueError("快照格式不对：只能传 ToolRegistry.snapshot() 的返回值")
+        with self._lock:
+            self._tools = dict(tools)
+            self._hidden = dict(hidden)
 
     def __len__(self) -> int:
         with self._lock:
