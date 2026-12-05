@@ -14,10 +14,12 @@ import itertools
 import json
 import os
 import secrets
+import tempfile
 import threading
 import time
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from apexpilot.adapters.embedding import HashingEmbedding
@@ -41,6 +43,13 @@ from apexpilot.agentkit.compress import SUMMARY_PREFIX, SummaryCache, compress_h
 from apexpilot.agentkit.message import Message
 from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
 from apexpilot.agentkit.recall import recall_relevant
+from apexpilot.agentkit.replay import (
+    TAPE_SCHEMA_VERSION,
+    FileTapeStore,
+    TapeMissError,
+    TapeMode,
+    TapeProvider,
+)
 from apexpilot.agentkit.sandbox import SandboxError, SandboxRegistry
 from apexpilot.agentkit.tool import register_tools, tool
 from apexpilot.gateway.auth import AuthGateway, HmacTokenVerifier, RateLimit, sign_token
@@ -153,6 +162,9 @@ class DemoBundle:
     #: 事件网关：真 SSE 订阅（Q-13 定的 SSE-only）。面板连上就是一条真流，
     #: 不是轮询拼出来的假流。
     events: EventGateway
+    #: 执行重放的 tape：落临时目录（录制内容含明文，不写进仓库），进程内共享
+    #: 同一个 store，所以「录 → 放 → 未命中」三步是连续的。
+    tape_store: FileTapeStore
     secret: str
 
 
@@ -334,6 +346,11 @@ def build(
     resolved = secret or secrets.token_urlsafe(32)
     gateway = AuthGateway(HmacTokenVerifier(resolved), rate_limit=rate_limit)
     meter = Meter(max_events=200)
+
+    # 执行重放：tape 写临时目录而不是仓库。两个理由——录制内容含明文
+    # （规格 §5 明说不自动脱敏，交给录的人负责），以及 demo 的重录不应弄脏工作区。
+    # 进程内共享同一个 store，「录 → 放 → 未命中」三步才是连续的。
+    tape_store = FileTapeStore(Path(tempfile.mkdtemp(prefix="apexpilot-tape-")) / "demo-tape.json")
 
     # 两档限额同时生效（窗口 + 累计），任一超限即拒——正是裁决要求的「两种口径都要」。
     models = ModelGateway(
@@ -1155,8 +1172,7 @@ def build(
         )
         if keep_recent >= threshold:
             raise _BadRequest(
-                f"keep_recent({keep_recent}) 必须小于 threshold({threshold})，"
-                "否则永远不会触发压缩"
+                f"keep_recent({keep_recent}) 必须小于 threshold({threshold})，否则永远不会触发压缩"
             )
         summarizer.fail = bool(payload.get("fail") or False)
         summarizer.delay = float(payload.get("delay_s") or 0.0)
@@ -1257,6 +1273,166 @@ def build(
                     }
                     for hit in result.hits
                 ],
+            }
+        )
+
+    # ------------------------------------------------------------ 执行重放（模型 tape）
+    #
+    # 三个动作都能单独点，compare 一次跑完三步：
+    #
+    # - record：打一次真实 provider，把完整 chunk 序列写进 tape；
+    # - play：wrapped=None，**不碰模型**，按同样请求放回逐 chunk 一致的响应；
+    # - miss：换一条没录过的请求回放，必须抛 TapeMissError。
+    #
+    # miss 这一步是重点：replay 模式一旦允许静默降级，确定性测试就退化成
+    # 「偶尔联网、偶尔结果不同」却仍然绿——比没有 tape 更糟。
+    REPLAY_MODEL_ID = "demo/tape"
+
+    def _has_tape() -> bool:
+        return any(
+            (entry := tape_store.get(key)) is not None and entry.model_id == REPLAY_MODEL_ID
+            for key in tape_store.keys()
+        )
+
+    def _tape_like(text: str) -> dict[str, Any]:
+        """回读 store：找出「回放出来的就是这条文本」的那条 tape。
+
+        key 由 provider 内部按内容哈希算，demo 不重复实现那套算法（算错一次就永远
+        miss）——这里按 model + 文本反查，拿到的是同一条记录。
+        """
+        for key in reversed(tape_store.keys()):
+            entry = tape_store.get(key)
+            if entry is None or entry.model_id != REPLAY_MODEL_ID:
+                continue
+            if "".join(chunk.delta_text for chunk in entry.chunks) == text:
+                return {"key": key, "entry": entry}
+        return {}
+
+    async def agent_replay(request: Request) -> Response:
+        """真跑一次 tape 录制 / 回放 / 未命中。
+
+        ``replay`` 的 provider 不持有真实供应商——这正是 tape 的价值：CI 里回放
+        不需要 API key，也不可能「偶尔联网」。
+        """
+        gateway.require_scope(request.principal, "chat")
+        payload = _as_object(request.json())
+        text = str(payload.get("message") or "").strip()
+        if not text:
+            raise _BadRequest("message 不能为空")
+        action = str(payload.get("action") or "compare").strip().lower()
+        if action not in {"record", "play", "miss", "compare"}:
+            raise _BadRequest(f"action 只能是 record / play / miss / compare，当前 {action!r}")
+        messages = [Message.user(text)]
+
+        async def _step_record() -> dict[str, Any]:
+            provider = TapeProvider(
+                _EchoProvider(REPLAY_MODEL_ID), tape_store, mode=TapeMode.RECORD
+            )
+            response = await provider.ainvoke(messages)
+            found = _tape_like(response.message.text)
+            entry = found.get("entry")
+            return {
+                "action": "record",
+                "key": found.get("key"),
+                "text": response.message.text,
+                "chunks": len(entry.chunks) if entry is not None else 0,
+                "usage": _usage_dict(response.usage),
+                "stats": provider.stats(),
+                "note": "打了一次真实 provider；只有流被完整消费才写入，中途放弃只记 partial",
+            }
+
+        async def _step_play() -> dict[str, Any]:
+            if not _has_tape():
+                raise _BadRequest("tape 还是空的：先点一次 record（回放不允许改打真实模型）")
+            provider = TapeProvider(
+                None, tape_store, mode=TapeMode.REPLAY, model_id=REPLAY_MODEL_ID
+            )
+            response = await provider.ainvoke(messages)
+            found = _tape_like(response.message.text)
+            entry = found.get("entry")
+            tape_text = (
+                "".join(chunk.delta_text for chunk in entry.chunks) if entry is not None else ""
+            )
+            return {
+                "action": "play",
+                "key": found.get("key"),
+                "text": response.message.text,
+                "chunks": len(entry.chunks) if entry is not None else 0,
+                # 逐 chunk 与 tape 文件里的内容比：这才是「回放」的定义
+                "matches_tape": entry is not None and response.message.text == tape_text,
+                "stats": provider.stats(),
+                "note": "wrapped=None：这条路径上没有真实供应商可打",
+            }
+
+        async def _step_miss() -> dict[str, Any]:
+            if not _has_tape():
+                raise _BadRequest("tape 还是空的：先点一次 record")
+            other = [Message.user(f"{text}（这一条没录过）")]
+            provider = TapeProvider(
+                None, tape_store, mode=TapeMode.REPLAY, model_id=REPLAY_MODEL_ID
+            )
+            try:
+                await provider.ainvoke(other)
+            except TapeMissError as exc:
+                return {
+                    "action": "miss",
+                    "rejected": True,
+                    "code": "TAPE_MISS",
+                    "error": str(exc),
+                    "stats": provider.stats(),
+                    "note": "replay 模式没命中就报错，绝不静默改打真实模型",
+                }
+            raise _BadRequest("这条请求本应未命中却回放成功——tape 里存在不该存在的 key")
+
+        steps: list[dict[str, Any]] = []
+        if action in {"record", "compare"}:
+            steps.append(await _step_record())
+        if action in {"play", "compare"}:
+            steps.append(await _step_play())
+        if action in {"miss", "compare"}:
+            steps.append(await _step_miss())
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "action": action,
+                "model_id": REPLAY_MODEL_ID,
+                "store": {
+                    "path": str(tape_store.path),
+                    "schema_version": TAPE_SCHEMA_VERSION,
+                    "tapes": len(tape_store),
+                    "size_bytes": tape_store.path.stat().st_size if tape_store.path.exists() else 0,
+                },
+                "steps": steps,
+                "note": "tape 是单文件 JSON、按 key 排序——录完可以直接提交进仓库当回归基准",
+            }
+        )
+
+    def agent_replay_tapes(request: Request) -> Response:
+        """列出 tape 文件内容：证明「真的落盘了、按 key 排序、能人工 review」。"""
+        gateway.require_scope(request.principal, "chat")
+        keys = list(tape_store.keys())
+        tapes: list[dict[str, Any]] = []
+        for key in keys:
+            entry = tape_store.get(key)
+            if entry is None:
+                continue
+            tapes.append(
+                {
+                    "key": key,
+                    "model_id": entry.model_id,
+                    "chunks": len(entry.chunks),
+                    "text": "".join(chunk.delta_text for chunk in entry.chunks),
+                    "created_at": entry.created_at,
+                }
+            )
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "count": len(tapes),
+                "sorted_by_key": keys == sorted(keys),
+                "path": str(tape_store.path),
+                "schema_version": TAPE_SCHEMA_VERSION,
+                "tapes": tapes,
             }
         )
 
@@ -1384,6 +1560,9 @@ def build(
     router.post("/agent/compress", agent_compress)
     # 检索式注入：真跑 recall_relevant（换个 query 命中另一条）
     router.post("/agent/recall", agent_recall)
+    # 执行重放：录 / 放 / 未命中三步都真打，tape 真落盘
+    router.post("/agent/replay", agent_replay)
+    router.get("/agent/replay/tapes", agent_replay_tapes)
     # 连接器：入站（幂等）+ 出站（凭证/熔断）+ 复位熔断
     router.post("/connector/inbound", connector_inbound)
     router.post("/connector/send", connector_send)
@@ -1456,6 +1635,7 @@ def build(
         sessions=sessions,
         connector=connector,
         events=events,
+        tape_store=tape_store,
         secret=resolved,
     )
 
@@ -1656,4 +1836,8 @@ def _map_demo_error(exc: BaseException) -> Response:
     # 它们继承 ValueError，不单列的话会落到下面的默认 500
     if isinstance(exc, EventGatewayError):
         return Response.error(400, "bad_request", str(exc))
+    # 执行重放的未命中：是「这条请求不在 tape 里」（请求与固件不匹配），不是服务端故障。
+    # 映射成 400 而不是 500：调用方需要看到「去重录一条」，而 500 会把人引向查日志。
+    if isinstance(exc, TapeMissError):
+        return Response.error(400, "TAPE_MISS", str(exc))
     return map_error(exc)

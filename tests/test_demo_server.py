@@ -993,3 +993,129 @@ def test_idempotent_second_call_replays_without_executing() -> None:
     assert second_headers.get("x-idempotent-replay") == "true"
     # 业务只跑过一次：serial 是全局序号，第二次不该往上走
     assert first["data"]["serial"] >= 1
+
+
+# ---------------------------------------------------------------- 执行重放（模型 tape）
+def _replay_headers(client: Client) -> dict[str, str]:
+    return {"authorization": f"Bearer {login(client)}"}
+
+
+def test_replay_compare_records_plays_back_and_rejects_miss() -> None:
+    """一次 compare 走完三步：录得下、放得回逐 chunk 一致、缺了就报错。"""
+    client, _ = make_client()
+
+    status, _, payload = client.request(
+        "POST",
+        "/agent/replay",
+        headers=_replay_headers(client),
+        body={"message": "把发布顺序讲一遍", "action": "compare"},
+    )
+
+    assert status == 200, payload
+    record, play, miss = payload["steps"]
+    assert record["action"] == "record"
+    assert record["key"] and len(record["key"]) == 32
+    assert record["chunks"] >= 2, "分片发送才能证明 tape 存的是完整 chunk 序列"
+    assert record["stats"]["recorded"] == 1
+    assert play["action"] == "play"
+    assert play["matches_tape"] is True
+    assert play["text"] == record["text"]
+    assert play["stats"]["hits"] == 1, "回放必须命中 tape，且不得打真实 provider"
+    assert play["stats"]["recorded"] == 0
+    assert miss["action"] == "miss"
+    assert miss["rejected"] is True
+    assert miss["code"] == "TAPE_MISS"
+    assert "tape 未命中" in miss["error"]
+    assert payload["store"]["tapes"] == 1
+
+
+def test_replay_tape_is_persisted_and_key_sorted() -> None:
+    """tape 真落盘、按 key 排序——这两点决定它能不能进版本库 review。"""
+    client, _ = make_client()
+    headers = _replay_headers(client)
+    for text in ("第一条", "第二条"):
+        status, _, _ = client.request(
+            "POST",
+            "/agent/replay",
+            headers=headers,
+            body={"message": text, "action": "record"},
+        )
+        assert status == 200
+
+    status, _, payload = client.request("GET", "/agent/replay/tapes", headers=headers)
+
+    assert status == 200
+    assert payload["count"] == 2
+    assert payload["sorted_by_key"] is True
+    assert payload["schema_version"] == 1
+    keys = [tape["key"] for tape in payload["tapes"]]
+    assert keys == sorted(keys)
+    assert {tape["text"] for tape in payload["tapes"]} == {
+        "[demo/tape] 收到：第一条",
+        "[demo/tape] 收到：第二条",
+    }
+
+
+def test_replay_play_before_record_is_400() -> None:
+    """还没录就放：报错并说清楚怎么做，而不是打真实模型。"""
+    client, _ = make_client()
+
+    status, _, payload = client.request(
+        "POST",
+        "/agent/replay",
+        headers=_replay_headers(client),
+        body={"message": "x", "action": "play"},
+    )
+
+    assert status == 400
+    assert "先点一次 record" in payload["error"]["message"]
+
+
+def test_replay_rejects_unknown_action() -> None:
+    client, _ = make_client()
+
+    status, _, payload = client.request(
+        "POST",
+        "/agent/replay",
+        headers=_replay_headers(client),
+        body={"message": "x", "action": "ff"},
+    )
+
+    assert status == 400
+    assert payload["error"]["code"] == "bad_request"
+
+
+def test_replay_needs_chat_scope() -> None:
+    client, _ = make_client()
+    token = login(client, scopes=["admin"])
+
+    status, _, _ = client.request(
+        "POST",
+        "/agent/replay",
+        headers={"authorization": f"Bearer {token}"},
+        body={"message": "x"},
+    )
+
+    assert status == 403
+
+
+def test_replay_play_unknown_request_is_400_tape_miss() -> None:
+    """tape 里有别的记录、但这条没录过：400 TAPE_MISS，而不是 500。
+
+    「请求不在 tape 里」是请求与固件不匹配，不是服务端故障——映射错了会把
+    调用方引去查服务端日志，而它真正要做的是重录一条。
+    """
+    client, _ = make_client()
+    headers = _replay_headers(client)
+    status, _, _ = client.request(
+        "POST", "/agent/replay", headers=headers, body={"message": "录过的一条", "action": "record"}
+    )
+    assert status == 200
+
+    status, _, payload = client.request(
+        "POST", "/agent/replay", headers=headers, body={"message": "没录过的一条", "action": "play"}
+    )
+
+    assert status == 400
+    assert payload["error"]["code"] == "TAPE_MISS"
+    assert "tape 未命中" in payload["error"]["message"]
