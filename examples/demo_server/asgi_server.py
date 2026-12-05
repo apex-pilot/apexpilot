@@ -48,36 +48,74 @@ class _Handler(BaseHTTPRequestHandler):
             ],
         }
 
-        sent: list[dict[str, Any]] = []
+        state: dict[str, Any] = {
+            "started": False,
+            "streaming": False,
+            "status": 500,
+            "headers": [],
+            "payload": b"",
+        }
 
         async def receive() -> dict[str, Any]:
             return {"type": "http.request", "body": body, "more_body": False}
 
+        def _emit_head(*, streaming: bool, length: int = 0) -> None:
+            """发响应头。
+
+            流式和一次性必须区别对待：流式发不出 content-length（长度未知），
+            只能靠 close 划边界；一次性必须给 content-length——不给的话客户端
+            会一直等连接关闭，每个请求白等一个超时（这个 bug 真发生过）。
+            """
+            self.send_response(state["status"])
+            for raw_name, raw_value in state["headers"]:
+                name = raw_name.decode("latin-1")
+                if name.lower() in ("content-length", "transfer-encoding", "connection"):
+                    continue
+                self.send_header(name, raw_value.decode("latin-1"))
+            if streaming:
+                self.send_header("connection", "close")
+                self.close_connection = True
+            else:
+                self.send_header("content-length", str(length))
+            self.end_headers()
+
         async def send(message: dict[str, Any]) -> None:
-            sent.append(message)
+            if message["type"] == "http.response.start":
+                state["status"] = message["status"]
+                state["headers"] = message["headers"]
+                return
+            if message["type"] != "http.response.body":
+                return
+
+            chunk = message.get("body", b"")
+            more = bool(message.get("more_body", False))
+
+            # 流式起点：收到第一个「还有后续」的包，就立刻发头并把数据推出去
+            if more and not state["started"]:
+                state["started"] = True
+                state["streaming"] = True
+                _emit_head(streaming=True)
+                if chunk:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                return
+
+            if state["streaming"]:
+                if chunk:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                return
+
+            # 一次性响应：先攒，攒齐了才知道 content-length
+            state["payload"] += chunk
+            if not more:
+                state["started"] = True
+                _emit_head(streaming=False, length=len(state["payload"]))
+                if state["payload"]:
+                    self.wfile.write(state["payload"])
+                    self.wfile.flush()
 
         asyncio.run(self.server.apex_app(scope, receive, send))
-
-        status = 500
-        headers: list[tuple[bytes, bytes]] = []
-        payload = b""
-        for message in sent:
-            if message["type"] == "http.response.start":
-                status = message["status"]
-                headers = message["headers"]
-            elif message["type"] == "http.response.body":
-                payload += message.get("body", b"")
-
-        self.send_response(status)
-        for raw_name, raw_value in headers:
-            name = raw_name.decode("latin-1")
-            # 自己算 content-length：ASGI 那边可能没给，给了也可能与实际长度不符
-            if name.lower() == "content-length":
-                continue
-            self.send_header(name, raw_value.decode("latin-1"))
-        self.send_header("content-length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - 标准库签名
         """关掉默认的每请求日志。要观测请接 ``kernel/trace`` 或 access log。"""

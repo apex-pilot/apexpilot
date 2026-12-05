@@ -28,7 +28,9 @@ from apexpilot.adapters.memory import InMemoryStore
 from apexpilot.adapters.vector import MemoryVectorStore
 from apexpilot.agentkit.message import Message
 from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
+from apexpilot.agentkit.tool import register_tools, tool
 from apexpilot.gateway.auth import AuthGateway, HmacTokenVerifier, RateLimit, sign_token
+from apexpilot.gateway.mcp import MCPServer, mount_sse, mount_streamable
 from apexpilot.gateway.model import (
     MemoryQuotaLedger,
     ModelGateway,
@@ -38,11 +40,14 @@ from apexpilot.gateway.model import (
     grant_with,
 )
 from apexpilot.kernel import (
+    SUPPORTED_ABI,
     Action,
     AppContext,
+    McpExposure,
     MemoryError,
     MemoryScope,
     Meter,
+    ModuleManifest,
     PolicyEngine,
     Principal,
     Settings,
@@ -65,6 +70,37 @@ __all__ = ("DemoBundle", "build", "seed_demo")
 DEFAULT_RATE_LIMIT = RateLimit(capacity=20, refill_per_second=5.0)
 
 
+@tool(id="module:demo.echo", description="原样回显输入文本，用来验证 MCP 全链路")
+def demo_echo(text: str) -> dict[str, Any]:
+    """回显。
+
+    Args:
+        text: 要回显的文本
+    """
+    return {"echo": text}
+
+
+@tool(id="module:demo.now", description="返回服务器当前时间（UTC ISO 8601）")
+def demo_now() -> dict[str, Any]:
+    """当前时间。"""
+    from datetime import datetime, timezone
+
+    return {"now": datetime.now(timezone.utc).isoformat()}
+
+
+#: demo 里注册的工具。MCP 只暴露 manifest 白名单里的那些。
+DEMO_TOOLS = (demo_echo, demo_now)
+
+DEMO_MODULE_MANIFEST = ModuleManifest(
+    id="demo",
+    version="0.1.0",
+    abi=f"{SUPPORTED_ABI[0]}.{SUPPORTED_ABI[1]}",
+    provides=("demo.echo", "demo.now"),
+    mcp=McpExposure(tools=("echo", "now")),
+    description="demo 自带的两个工具：验证 MCP 的 stdio / HTTP / SSE 三种传输",
+)
+
+
 @dataclass(frozen=True)
 class DemoBundle:
     """装好的一整套东西。测试与面板都用它，不自己拼。"""
@@ -75,6 +111,7 @@ class DemoBundle:
     memory: MemoryService
     policy: PolicyEngine
     ctx: AppContext
+    mcp: MCPServer
     meter: Meter
     models: ModelGateway
     router: Router
@@ -220,6 +257,17 @@ def build(
         tenant_isolation="app_managed" if isolation == "shared" else None,
     ).validate()
     app_ctx = AppContext(app_id="apexpilot-demo", settings=settings)
+
+    # demo 自带的工具：MCP 只暴露 manifest 白名单里的两个（echo / now）
+    register_tools(app_ctx.tool_registry, DEMO_TOOLS)
+    app_ctx.modules.register(DEMO_MODULE_MANIFEST)
+    mcp = MCPServer(
+        specs=DEMO_TOOLS,
+        modules=app_ctx.modules,
+        registry=app_ctx.tool_registry,
+        server_name="apexpilot-demo",
+        instructions="demo 工具：echo 回显文本，now 返回服务器时间",
+    )
 
     router = Router()
 
@@ -640,6 +688,9 @@ def build(
     router.post("/policy/check", policy_check)
     router.get("/policy/tenant", policy_tenant)
     router.get("/admin/panel", admin_panel)
+    # MCP 三种传输：Streamable（新一代，推荐）与旧版 HTTP+SSE 并存
+    mount_streamable(router, mcp, path="/mcp")
+    mount_sse(router, mcp, sse_path="/sse", message_path="/messages")
 
     app = create_asgi_app(
         router=router,
@@ -664,6 +715,7 @@ def build(
         memory=memory,
         policy=policy,
         ctx=app_ctx,
+        mcp=mcp,
         meter=meter,
         models=models,
         router=router,

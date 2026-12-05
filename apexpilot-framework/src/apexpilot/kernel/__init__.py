@@ -91,7 +91,7 @@ from .metering import (
     UsageEvent,
     UsageTotal,
 )
-from .module import ModuleManifest, ModuleRegistry, NodeDecl, RouterSpec
+from .module import McpExposure, ModuleManifest, ModuleRegistry, NodeDecl, RouterSpec
 from .policy import Action, Decision, PolicyEngine, PolicyRule, Principal
 from .policy_rules import (
     AllowAll,
@@ -177,6 +177,7 @@ __all__ = (
     "DeadLetter",
     # 模块清单
     "ModuleManifest",
+    "McpExposure",
     "RouterSpec",
     "NodeDecl",
     "ModuleRegistry",

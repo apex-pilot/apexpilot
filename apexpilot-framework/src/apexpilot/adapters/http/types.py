@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -89,11 +89,17 @@ class Request:
 
 @dataclass(frozen=True)
 class Response:
-    """一次出站响应。"""
+    """一次出站响应。
+
+    ``stream`` 非 ``None`` 时走分块发送（SSE / 大文件）；此时 ``body`` 被忽略。
+    一次性响应仍用 ``body``——两者不混用，避免「到底发了多少」靠推断。
+    """
 
     status: int
     body: bytes = b""
     headers: Mapping[str, str] = field(default_factory=dict)
+    #: 分块体。用于 SSE、流式下载等需要“先发头、后慢慢发数据”的场景。
+    stream: AsyncIterator[bytes] | None = None
 
     @classmethod
     def json(
@@ -128,3 +134,19 @@ class Response:
             body=text.encode("utf-8"),
             headers={"content-type": "text/plain; charset=utf-8"},
         )
+
+    @classmethod
+    def empty(cls, status: int = 204, *, headers: Mapping[str, str] | None = None) -> Response:
+        """无体响应（如 202 Accepted、204 No Content）。"""
+        return cls(status=status, body=b"", headers=dict(headers or {}))
+
+    @classmethod
+    def stream_response(
+        cls,
+        chunks: AsyncIterator[bytes],
+        *,
+        status: int = 200,
+        headers: Mapping[str, str] | None = None,
+    ) -> Response:
+        """分块响应。调用方负责把 ``content-type`` 写对（如 ``text/event-stream``）。"""
+        return cls(status=status, body=b"", headers=dict(headers or {}), stream=chunks)

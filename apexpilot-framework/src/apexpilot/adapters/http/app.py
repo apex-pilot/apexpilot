@@ -200,13 +200,28 @@ async def _send(send: Callable[..., Any], response: Response) -> None:
     await send(
         {"type": "http.response.start", "status": response.status, "headers": raw_headers}
     )
+    if response.stream is not None:
+        # 分块发送：SSE 要靠这条路。「先发头、后慢慢发数据」是一次性 body 表达不了的，
+        # 而一次性发完整个 SSE 流等于关掉流式，那和直接返回 JSON 没区别。
+        async for chunk in response.stream:
+            await send(
+                {"type": "http.response.body", "body": chunk, "more_body": True}
+            )
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        return
     await send({"type": "http.response.body", "body": response.body})
 
 
 def _with_request_id(response: Response, request_id: str) -> Response:
     headers = dict(response.headers)
     headers.setdefault("x-request-id", request_id)
-    return Response(status=response.status, body=response.body, headers=headers)
+    # stream 必须透传：丢了它会把 SSE 静默变成空响应，而状态码还是 200
+    return Response(
+        status=response.status,
+        body=response.body,
+        headers=headers,
+        stream=response.stream,
+    )
 
 
 # --------------------------------------------------------------------- 工厂

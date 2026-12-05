@@ -67,6 +67,35 @@ class NodeDecl:
 
 
 @dataclass(frozen=True)
+class McpExposure:
+    """本模块对 MCP 客户端暴露哪些工具（Q-11 白名单，R4）。
+
+    ``tools`` 存**工具短名**（不含 ``module:`` 前缀），在 server 装配时才拼成完整
+    id。存完整 id 的话，manifest 就得知道自己的模块前缀，而那本来是 registry 的
+    职责——同一个模块换个前缀就全错。
+
+    **默认不暴露**（``ModuleManifest.mcp = None``）而不是默认暴露：可回收性不
+    对称。漏列一个工具只需加一行；漏排一个敏感工具则是不可回收的数据事故——
+    客户端可能已经调过了。
+    """
+
+    tools: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tools, tuple):
+            object.__setattr__(self, "tools", tuple(self.tools))
+        seen: set[str] = set()
+        for name in self.tools:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"McpExposure.tools 里的工具名必须是非空字符串：{name!r}")
+            if name in seen:
+                raise ValueError(f"McpExposure.tools 重复声明工具 {name!r}")
+            if name != name.strip():
+                raise ValueError(f"McpExposure.tools 里的工具名不能带首尾空白：{name!r}")
+            seen.add(name)
+
+
+@dataclass(frozen=True)
 class ModuleManifest:
     """一个模块的自描述：唯一标识、版本、ABI、依赖、对外能力、默认启用开关。
 
@@ -86,6 +115,8 @@ class ModuleManifest:
     nodes: tuple[NodeDecl, ...] = ()
     enabled_by_default: bool = False
     description: str = ""
+    #: MCP 暴露面（Q-11）。``None`` 表示不向 MCP 客户端暴露任何工具。
+    mcp: McpExposure | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", _require_text(self.id, "id"))
@@ -110,6 +141,11 @@ class ModuleManifest:
             raise ValueError(f"模块 {self.id!r} 的 requires 不能包含自身（自依赖无法编排启停顺序）")
         for target in self.overrides:
             _require_text(target, "overrides 里的工具 id")
+        if self.mcp is not None and not isinstance(self.mcp, McpExposure):
+            raise TypeError(
+                f"模块 {self.id!r} 的 mcp 必须是 McpExposure 或 None，"
+                f"当前为 {type(self.mcp).__name__}"
+            )
 
 
 @dataclass(frozen=True)
