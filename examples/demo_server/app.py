@@ -40,7 +40,7 @@ from apexpilot.adapters.memory import InMemoryStore
 from apexpilot.adapters.session import PooledSessionProvider, SessionPoolError
 from apexpilot.adapters.vector import MemoryVectorStore
 from apexpilot.agentkit.compress import SUMMARY_PREFIX, SummaryCache, compress_history
-from apexpilot.agentkit.message import Message
+from apexpilot.agentkit.message import Message, ToolCall
 from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
 from apexpilot.agentkit.recall import recall_relevant
 from apexpilot.agentkit.replay import (
@@ -49,6 +49,8 @@ from apexpilot.agentkit.replay import (
     TapeMissError,
     TapeMode,
     TapeProvider,
+    compare_sequences,
+    tool_sequence_from_chunks,
 )
 from apexpilot.agentkit.sandbox import SandboxError, SandboxRegistry
 from apexpilot.agentkit.tool import register_tools, tool
@@ -1436,6 +1438,82 @@ def build(
             }
         )
 
+    # ------------------------------------------------------------ 执行重放 A 层（序列对比）
+    #
+    # 五个场景对应规格 §4 的四种分歧 + 全一致。数据用「两份 chunk 序列」而不是直接造
+    # ToolStep——走一遍 tool_sequence_from_chunks，才能证明面板看到的是真实提取路径（判断点 11）。
+    _Steps = list[tuple[str, dict[str, Any]]]
+    _SEQUENCE_SCENARIOS: dict[str, tuple[_Steps, _Steps]] = {
+        "same": (
+            [("search", {"query": "保留策略"}), ("write", {"path": "/tmp/retention"})],
+            [("search", {"query": "保留策略"}), ("write", {"path": "/tmp/retention"})],
+        ),
+        # 中段多调一个：一步探测应报 extra@1，而不是「该调 write 调了 now」
+        "extra": (
+            [("search", {"query": "保留策略"}), ("write", {"path": "/tmp/retention"})],
+            [
+                ("search", {"query": "保留策略"}),
+                ("now", {}),
+                ("write", {"path": "/tmp/retention"}),
+            ],
+        ),
+        # 中段少调一个：对称地向 missing@1
+        "missing": (
+            [
+                ("search", {"query": "保留策略"}),
+                ("now", {}),
+                ("write", {"path": "/tmp/retention"}),
+            ],
+            [("search", {"query": "保留策略"}), ("write", {"path": "/tmp/retention"})],
+        ),
+        # 等长换工具：等长不探测，只能报 name_changed（判断点 13）
+        "rename": ([("search", {"query": "保留策略"})], [("fetch", {"query": "保留策略"})]),
+        # 工具没换、参数变了：报出路径 arguments.query
+        "arguments": (
+            [("search", {"query": "保留策略"})],
+            [("search", {"query": "保留多久"})],
+        ),
+    }
+
+    def _chunks_of(steps: _Steps) -> list[ModelChunk]:
+        """把「名字 + 参数」序列变成一次录制会产出的 chunk 序列。"""
+        return [
+            ModelChunk(delta_tool_calls=(ToolCall(id=f"call_{i}", name=name, arguments=args),))
+            for i, (name, args) in enumerate(steps)
+        ]
+
+    def agent_replay_sequence(request: Request) -> Response:
+        """比一次工具调用序列：基准与实际都从 chunk 序列里提取。
+
+        四种分歧各配一个场景，切一个就能看到 diff 长什么样。
+        """
+        gateway.require_scope(request.principal, "chat")
+        payload = _as_object(request.json())
+        scenario = str(payload.get("scenario") or "extra").strip()
+        if scenario not in _SEQUENCE_SCENARIOS:
+            raise _BadRequest(
+                f"scenario 只能是 {' / '.join(_SEQUENCE_SCENARIOS)}，当前 {scenario!r}"
+            )
+        base_raw, actual_raw = _SEQUENCE_SCENARIOS[scenario]
+        baseline = tool_sequence_from_chunks(_chunks_of(base_raw))
+        actual = tool_sequence_from_chunks(_chunks_of(actual_raw))
+        report = compare_sequences(baseline, actual)
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "scenario": scenario,
+                "match": report.match,
+                "base_len": report.base_len,
+                "actual_len": report.actual_len,
+                "first_divergence": None
+                if report.first_divergence is None
+                else report.first_divergence.to_dict(),
+                "base": [item.to_dict() for item in baseline],
+                "actual": [item.to_dict() for item in actual],
+                "note": "只比调用不比结果；顺序变了就是分歧；中段插入/删除由一步探测判定",
+            }
+        )
+
     def connector_inbound(request: Request) -> Response:
         """收一条入站消息。同一个 ``external_id`` 再投一次会得到 ``duplicate=true``。"""
         payload = _as_object(request.json())
@@ -1563,6 +1641,8 @@ def build(
     # 执行重放：录 / 放 / 未命中三步都真打，tape 真落盘
     router.post("/agent/replay", agent_replay)
     router.get("/agent/replay/tapes", agent_replay_tapes)
+    # A 层：工具调用序列对比（四种分歧各一个场景）
+    router.post("/agent/replay/sequence", agent_replay_sequence)
     # 连接器：入站（幂等）+ 出站（凭证/熔断）+ 复位熔断
     router.post("/connector/inbound", connector_inbound)
     router.post("/connector/send", connector_send)

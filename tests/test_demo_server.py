@@ -1119,3 +1119,79 @@ def test_replay_play_unknown_request_is_400_tape_miss() -> None:
     assert status == 400
     assert payload["error"]["code"] == "TAPE_MISS"
     assert "tape 未命中" in payload["error"]["message"]
+
+
+# ---------------------------------------------------------------- 执行重放 A 层（序列对比）
+def _sequence(client: Client, scenario: str) -> tuple[int, Any]:
+    status, _, payload = client.request(
+        "POST",
+        "/agent/replay/sequence",
+        headers=_replay_headers(client),
+        body={"scenario": scenario},
+    )
+    return status, payload
+
+
+def test_sequence_scenario_same_matches() -> None:
+    client, _ = make_client()
+    status, payload = _sequence(client, "same")
+
+    assert status == 200
+    assert payload["match"] is True
+    assert payload["first_divergence"] is None
+    assert (payload["base_len"], payload["actual_len"]) == (2, 2)
+
+
+def test_sequence_scenario_mid_insertion_is_extra() -> None:
+    """中段多调一个：一步探测要报 extra@1，而不是「该调 write 调了 now」。"""
+    client, _ = make_client()
+    status, payload = _sequence(client, "extra")
+
+    assert status == 200
+    assert payload["match"] is False
+    diff = payload["first_divergence"]
+    assert (diff["kind"], diff["index"]) == ("extra", 1)
+    assert diff["expected"] is None
+    assert diff["actual"]["name"] == "now"
+    assert (payload["base_len"], payload["actual_len"]) == (2, 3)
+
+
+def test_sequence_scenario_mid_deletion_is_missing() -> None:
+    client, _ = make_client()
+    status, payload = _sequence(client, "missing")
+
+    assert status == 200
+    assert payload["first_divergence"]["kind"] == "missing"
+    assert payload["first_divergence"]["index"] == 1
+
+
+def test_sequence_scenario_rename_is_name_changed() -> None:
+    """等长换工具：等长时不探测（判断点 13）。"""
+    client, _ = make_client()
+    status, payload = _sequence(client, "rename")
+
+    assert status == 200
+    assert payload["match"] is False
+    diff = payload["first_divergence"]
+    assert diff["kind"] == "name_changed"
+    assert (diff["expected"]["name"], diff["actual"]["name"]) == ("search", "fetch")
+
+
+def test_sequence_scenario_arguments_reports_path() -> None:
+    client, _ = make_client()
+    status, payload = _sequence(client, "arguments")
+
+    assert status == 200
+    diff = payload["first_divergence"]
+    assert diff["kind"] == "arguments_changed"
+    assert diff["argument_diffs"][0]["path"] == "arguments.query"
+    assert diff["argument_diffs"][0]["expected"] == "保留策略"
+    assert diff["argument_diffs"][0]["actual"] == "保留多久"
+
+
+def test_sequence_scenario_rejects_unknown() -> None:
+    client, _ = make_client()
+    status, payload = _sequence(client, "whatever")
+
+    assert status == 400
+    assert payload["error"]["code"] == "bad_request"
