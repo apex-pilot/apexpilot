@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import os
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -479,12 +480,15 @@ def build(
         )
 
     async def model_stream(request: Request) -> Response:
-        """逐片收集后一次性返回。
+        """逐片收集后**一次性**返回。
 
-        **HTTP 层不是 SSE**：demo 的 ASGI 宿主把响应收齐再写，做不到边产边推。
-        但网关的 ``astream`` 路径是真的被逐片驱动的（下面就是 ``async for``），
-        所以路由/配额/中途记账这些逻辑都真实生效。真 SSE 与断线续推在事件网关
-        （Q-13）一起做，那时宿主也要换。
+        本端点故意不推流：它回的是聚合结果（``chunks`` 数组），适合脚本与断言。
+        要真流式（边收边推）就走 ``POST /model/stream/sse``——两条路共用同一个
+        ``ModelGateway.astream``，所以路由/scope/配额/结算完全一致，只差传输形状。
+
+        早期这里写着「宿主把响应收齐再写」，已不成立：``Response.stream_response``
+        交给 ASGI 层分块，自研宿主收到 ``more_body=True`` 就立即 flush（见
+        ``asgi_server.py``）。现在不推流是本端点的**选择**，不是宿主限制。
         """
         payload = _as_object(request.json())
         name = str(payload.get("model") or "smart")
@@ -505,10 +509,74 @@ def build(
                 "chunks": pieces,
                 "text": "".join(pieces),
                 "usage": _usage_dict(usage),
-                # 诚实标注：调用方若以为这是真流式，会写出"边收边渲染"的代码，
-                # 然后在真实 SSE 上才发现假设不成立
+                # streamed=false 现在表示「本端点返回聚合体」，不再表示「宿主做不到」
                 "streamed": False,
+                "sse_endpoint": "/model/stream/sse",
             }
+        )
+
+    async def model_stream_sse(request: Request) -> Response:
+        """真 SSE：从网关收到一片就推一片，**不攒**。
+
+        ``delay_ms`` 只服务演示：``_EchoProvider`` 是同步产出的，不加停顿的话
+        所有片会在一毫秒内推完——客户端仍然能看到多个独立的 event，但肉眼看不出
+        「一边产一边推」。生产环境里这个间隔由模型本身的速度决定。
+
+        错误已经发不出 HTTP 状态码（头已先行），所以只能用 ``event: error`` 告知；
+        这也是 SSE 的固有代价，不是这里偷懒。
+        """
+        payload = _as_object(request.json())
+        name = str(payload.get("model") or "smart")
+        text = str(payload.get("message") or "").strip()
+        if not text:
+            raise _BadRequest("message 不能为空")
+        delay_ms = _integer_in_range(payload.get("delay_ms"), "delay_ms", 0, 2000, default=60)
+
+        async def _events() -> AsyncIterator[bytes]:
+            pieces: list[str] = []
+            usage: Usage | None = None
+            ok = True
+            try:
+                async for chunk in models.astream(
+                    request.principal, name, [Message.user(text)]
+                ):
+                    if chunk.delta_text:
+                        pieces.append(chunk.delta_text)
+                        yield _sse_event(
+                            "chunk", {"index": len(pieces) - 1, "text": chunk.delta_text}
+                        )
+                        if delay_ms:
+                            await asyncio.sleep(delay_ms / 1000.0)
+                    if chunk.usage is not None:
+                        usage = chunk.usage
+            except Exception as exc:  # noqa: BLE001 - 头已发，只能作为事件上报
+                ok = False
+                yield _sse_event(
+                    "error", {"code": "stream_error", "message": f"{type(exc).__name__}: {exc}"}
+                )
+            finally:
+                # 与 /model/stream 一致：结算在 finally 里，客户端中途断开也计账
+                _record(meter, request, ok=ok)
+            if ok:
+                yield _sse_event(
+                    "done",
+                    {
+                        "model": name,
+                        "text": "".join(pieces),
+                        "chunks": len(pieces),
+                        "usage": _usage_dict(usage),
+                    },
+                )
+
+        return Response.stream_response(
+            _events(),
+            headers={
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache",
+                "connection": "keep-alive",
+                # 反代（nginx 默认开 proxy_buffering）不关掉就会把流攒起来再吐
+                "x-accel-buffering": "no",
+            },
         )
 
     def model_quota(request: Request) -> Response:
@@ -1084,6 +1152,7 @@ def build(
     router.get("/usage", usage)
     router.post("/model/invoke", model_invoke)
     router.post("/model/stream", model_stream)
+    router.post("/model/stream/sse", model_stream_sse)
     router.get("/model/quota", model_quota)
     router.post("/knowledge/ingest", knowledge_ingest)
     router.post("/knowledge/search", knowledge_search)
@@ -1242,6 +1311,19 @@ def _integer_in_range(
     if not low <= parsed <= high:
         raise _BadRequest(f"{name} 必须在 {low}..{high}，当前 {parsed}")
     return parsed
+
+
+def _sse_event(event: str, data: Any) -> bytes:
+    """编一个 SSE 事件。
+
+    格式是固定的三行加一个空行：``event:`` / ``data:`` / 空行。最后那个空行是
+    分帧符**不是**排版——少了它，客户端会把两个事件读成一个。
+
+    ``data`` 里不能有裸换行（SSE 用换行分帧），所以 JSON 一定要 ``dumps`` 过；
+    直接拼 repr 出一个带换行的字符串，客户端会把它拆成两条 data 行。
+    """
+    body = json.dumps(data, ensure_ascii=False)
+    return f"event: {event}\ndata: {body}\n\n".encode("utf-8")
 
 
 def _demo_history(turns: int) -> list[Message]:

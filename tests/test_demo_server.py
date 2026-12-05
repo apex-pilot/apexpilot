@@ -10,10 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
+import threading
+import time
+from http.server import ThreadingHTTPServer
 from typing import Any
 
-from apexpilot.gateway.auth import RateLimit
+from apexpilot.gateway.auth import RateLimit, sign_token
 from demo_server.app import build
+from demo_server.asgi_server import _Handler
 
 SECRET = "demo-test-secret-key-long-enough"
 
@@ -534,3 +539,164 @@ def test_connector_stats_shape() -> None:
     assert payload["inbound"] == {"accepted": 1, "duplicate": 0}
     assert payload["dedupe_size"] == 1
     assert [item["name"] for item in payload["channels"]] == ["echo"]
+
+
+# ---------------------------------------------------------------- 真流式（SSE）
+
+def _collect_messages(
+    app: Any,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: Any = None,
+) -> list[dict[str, Any]]:
+    """把一次请求产生的 ASGI 消息**原样**收集起来。
+
+    不能用上面的 ``Client``：它会把响应体拼成 bytes 再 ``json.loads``，而 SSE
+    正文不是 JSON（是 ``event:`` / ``data:`` 的帧序列），直接扔掉反而看不到分帧。
+    """
+    raw = b"" if body is None else json.dumps(body).encode()
+    scope = {
+        "type": "http",
+        "method": method,
+        "path": path,
+        "query_string": b"",
+        "headers": [
+            (k.lower().encode("latin-1"), v.encode("latin-1"))
+            for k, v in (headers or {}).items()
+        ],
+    }
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    return sent
+
+
+def test_legacy_stream_endpoint_points_at_sse() -> None:
+    """聚合端点要如实指向真流式端点，别让调用方以为聚合就是流的全部。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/model/stream",
+        headers={"authorization": f"Bearer {token}"},
+        body={"model": "smart", "message": "数三个数"},
+    )
+
+    assert status == 200
+    assert payload["streamed"] is False
+    assert payload["sse_endpoint"] == "/model/stream/sse"
+    assert payload["chunks"]
+
+
+def test_sse_endpoint_emits_multiple_frames() -> None:
+    """协议层：响应体必须是**多个** ``http.response.body`` 消息，而不是一个整包。
+
+    这是「真流式」最直接的定义：ASGI 层看到 ≥2 个 ``more_body=True`` 的包。
+    只断言内容正确是测不出来的——攒完再写内容也一样对。
+    """
+    client, bundle = make_client()
+    token = login(client)
+
+    sent = _collect_messages(
+        bundle.app,
+        "POST",
+        "/model/stream/sse",
+        headers={"authorization": f"Bearer {token}"},
+        body={"model": "smart", "message": "数三个数", "delay_ms": 0},
+    )
+
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    response_headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in start["headers"]}
+    assert response_headers["content-type"].startswith("text/event-stream")
+    assert response_headers["cache-control"] == "no-cache"
+
+    bodies = [m for m in sent if m["type"] == "http.response.body"]
+    streaming = [m for m in bodies if m.get("more_body")]
+    assert len(streaming) >= 3, f"只有 {len(streaming)} 个流式包，等于没推流"
+    assert bodies[-1]["more_body"] is False
+
+    text = b"".join(m["body"] for m in bodies).decode("utf-8")
+    assert text.count("event: chunk") >= 3
+    assert "event: done" in text
+    assert "数三个数" in text
+    # 每个事件都以空行结尾，否则客户端会把两个事件读成一个
+    assert text.endswith("\n\n")
+
+
+def test_sse_rejects_empty_message_before_streaming_starts() -> None:
+    """参数错误必须**在发头之前**发现：头一发出去就再也改不了状态码了。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/model/stream/sse",
+        headers={"authorization": f"Bearer {token}"},
+        body={"model": "smart", "message": "   "},
+    )
+
+    assert status == 400
+    assert payload["error"]["code"] == "bad_request"
+
+
+def test_sse_frames_arrive_while_the_stream_is_still_running() -> None:
+    """端到端时序：首片必须**远早于**末片到达。
+
+    这条测的是宿主（``asgi_server``），不是 handler：它会攒完再写的话，所有块
+    会几乎同时到达，差值趋近 0。协议层的测试证明不了这一点——ASGI 消息正确，
+    宿主照样可以攒着不发。
+
+    3 片 × 150ms 的间隔下，首片与末片应相差 300ms 以上；判定阈值取 200ms 留余量。
+    """
+    bundle = build(secret=SECRET)
+    token = sign_token(SECRET, subject="alice", scopes=("chat",), expires_in=600)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.apex_app = bundle.app  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+
+    payload = json.dumps({"model": "smart", "message": "数三个数", "delay_ms": 150}).encode()
+    request = (
+        b"POST /model/stream/sse HTTP/1.1\r\n"
+        + f"Host: {host}:{port}\r\n".encode()
+        + b"authorization: Bearer "
+        + token.encode()
+        + b"\r\ncontent-type: application/json\r\n"
+        + b"content-length: "
+        + str(len(payload)).encode()
+        + b"\r\nconnection: close\r\n\r\n"
+        + payload
+    )
+
+    chunks: list[tuple[float, bytes]] = []
+    try:
+        with socket.create_connection((host, port), timeout=15) as sock:
+            sock.sendall(request)
+            started = time.monotonic()
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append((time.monotonic() - started, data))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert chunks, "一个字节都没收到"
+    first_at = next((at for at, data in chunks if b"event: chunk" in data), None)
+    assert first_at is not None, "没有收到任何 chunk 事件"
+    last_at = chunks[-1][0]
+    assert last_at - first_at > 0.2, (
+        f"首片与末片只差 {last_at - first_at:.3f}s —— 说明响应是攒完再写的，没真推流"
+    )
