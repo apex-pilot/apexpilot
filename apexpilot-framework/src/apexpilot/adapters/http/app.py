@@ -34,6 +34,7 @@ from ...gateway.model.errors import (
     ModelScopeForbiddenError,
     QuotaExceededError,
 )
+from .middleware import PRINCIPAL_KEY, LayerMiddleware, MiddlewareChain
 from .router import Router
 from .types import Request, Response
 
@@ -99,6 +100,11 @@ class ApexHttpApp:
         request = Request(
             method, path, query=query, headers=headers, body=body, app_state=self._state
         )
+        # 中间件链里的 Identity 已经把身份放进 scope.state。这里接过来但不重复校验：
+        # 一次请求只该验一次签（验签发两次就是双倍 CPU 与双倍限流额度）。
+        principal = _principal_from_scope(scope)
+        if principal is not None:
+            request.set_principal(principal)
 
         try:
             response = await self._dispatch(request)
@@ -111,8 +117,13 @@ class ApexHttpApp:
         await _send(send, _with_request_id(response, request_id))
 
     async def _dispatch(self, request: Request) -> Response:
-        # 1. 认证在路由之前：路由处理器不可能「忘记」加认证
-        if self._auth is not None and request.path not in self._public:
+        # 1. 认证在路由之前：路由处理器不可能「忘记」加认证。
+        #    principal 已被上游 Identity 中间件填好时跳过——同一次请求不验两次签。
+        if (
+            self._auth is not None
+            and request.path not in self._public
+            and request.principal is None
+        ):
             principal = self._auth.authenticate(
                 request.bearer_token(), ip=request.client_ip()
             )
@@ -224,6 +235,14 @@ def _with_request_id(response: Response, request_id: str) -> Response:
     )
 
 
+def _principal_from_scope(scope: dict[str, Any]) -> Any:
+    """从 ASGI scope 里取中间件放好的身份。"""
+    state = scope.get("state")
+    if isinstance(state, dict):
+        return state.get(PRINCIPAL_KEY)
+    return None
+
+
 # --------------------------------------------------------------------- 工厂
 def create_asgi_app(
     *,
@@ -233,9 +252,14 @@ def create_asgi_app(
     max_body_bytes: int = 1_000_000,
     state: Any = None,
     error_mapper: Callable[[BaseException], Response] | None = None,
-) -> ApexHttpApp:
-    """建一个可挂载的 ASGI 应用。"""
-    return ApexHttpApp(
+    middleware: Sequence[LayerMiddleware] | None = None,
+) -> Any:
+    """建一个可挂载的 ASGI 应用。
+
+    ``middleware`` 给一串中间件层就顺手套成 :class:`MiddlewareChain`（顺序由层自己
+    的 ``layer`` 决定，**不按传入顺序**——传错顺序是最容易发生又最难发现的错）。
+    """
+    app = ApexHttpApp(
         router=router,
         auth=auth,
         public_paths=public_paths,
@@ -243,4 +267,7 @@ def create_asgi_app(
         state=state,
         error_mapper=error_mapper,
     )
+    if middleware:
+        return MiddlewareChain(app, middleware)
+    return app
 

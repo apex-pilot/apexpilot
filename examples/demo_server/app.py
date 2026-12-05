@@ -14,17 +14,23 @@ import itertools
 import json
 import os
 import secrets
+import threading
 import time
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from apexpilot.adapters.embedding import HashingEmbedding
 from apexpilot.adapters.http import (
-    ApexHttpApp,
+    LAYER_ORDER,
+    AuditMiddleware,
+    IdempotencyMiddleware,
+    MiddlewareChain,
     Request,
     Response,
     Router,
+    TraceContextMiddleware,
+    UnifiedResponseMiddleware,
     create_asgi_app,
     map_error,
 )
@@ -34,9 +40,11 @@ from apexpilot.adapters.vector import MemoryVectorStore
 from apexpilot.agentkit.compress import SUMMARY_PREFIX, SummaryCache, compress_history
 from apexpilot.agentkit.message import Message
 from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
+from apexpilot.agentkit.recall import recall_relevant
 from apexpilot.agentkit.sandbox import SandboxError, SandboxRegistry
 from apexpilot.agentkit.tool import register_tools, tool
 from apexpilot.gateway.auth import AuthGateway, HmacTokenVerifier, RateLimit, sign_token
+from apexpilot.gateway.event import EventGateway, EventGatewayError, mount_events
 from apexpilot.gateway.mcp import MCPServer, mount_sse, mount_streamable
 from apexpilot.gateway.model import (
     MemoryQuotaLedger,
@@ -60,6 +68,7 @@ from apexpilot.kernel import (
     Principal,
     Settings,
 )
+from apexpilot.kernel.event import Event, EventBus
 from apexpilot.kernel.policy_rules import DenyAnonymous, RequireScope, TenantMatch
 from apexpilot.modules.connector import (
     CircuitBreaker,
@@ -121,7 +130,9 @@ DEMO_MODULE_MANIFEST = ModuleManifest(
 class DemoBundle:
     """装好的一整套东西。测试与面板都用它，不自己拼。"""
 
-    app: ApexHttpApp
+    #: ASGI 应用。可能是裸的 ``ApexHttpApp``，也可能被 ``MiddlewareChain`` 包过；
+    #: 两者都是 ASGI callable，调用方式一致。
+    app: Any
     gateway: AuthGateway
     knowledge: KnowledgeBase
     memory: MemoryService
@@ -139,7 +150,48 @@ class DemoBundle:
     sessions: PooledSessionProvider
     #: 连接器：入站幂等 + 出站熔断。面板会真的往里投消息、真的投递。
     connector: ConnectorService
+    #: 事件网关：真 SSE 订阅（Q-13 定的 SSE-only）。面板连上就是一条真流，
+    #: 不是轮询拼出来的假流。
+    events: EventGateway
     secret: str
+
+
+class _DemoEventStore:
+    """内存事件存储：保留最近 ``capacity`` 条，offset 是 1-based 递增的整数。
+
+    **不是生产实现**：进程内、环形丢弃、重启即空。放进 demo 是为了让
+    「至少一次」能真的被演示——没 store 的话断线重连只能「从新事件开始」，
+    而那不叫续推。宿主接 Redis / Kafka / SQL 时照下面两个方法的契约实现即可：
+
+    - ``append(event) -> offset``：返回本次事件的 offset，**严格递增**；
+    - ``read_since(offset, limit) -> [Event]``：按 offset 递增返回 ``offset`` 之后的，
+      并且**把 offset 填进返回的事件上**（保留了环形上限时，序号推断出的 offset 是错的）。
+    """
+
+    def __init__(self, capacity: int = 200) -> None:
+        if capacity < 1:
+            raise ValueError(f"capacity 至少为 1，当前 {capacity}")
+        self._capacity = capacity
+        self._events: dict[int, Event] = {}
+        self._next = 0
+        self._lock = threading.Lock()
+
+    def append(self, event: Event) -> int:
+        with self._lock:
+            self._next += 1
+            self._events[self._next] = event
+            while len(self._events) > self._capacity:
+                self._events.pop(min(self._events))
+            return self._next
+
+    def read_since(self, offset: int, limit: int) -> list[Event]:
+        with self._lock:
+            keys = sorted(key for key in self._events if key > offset)
+            return [
+                # 把 offset 挂回事件：客户端要拿它当下一轮的 Last-Event-ID
+                replace(self._events[key], offset=key)
+                for key in keys[:limit]
+            ]
 
 
 @dataclass(frozen=True)
@@ -396,10 +448,98 @@ def build(
     )
     connector.register(EchoChannel("echo"))
 
+    # 事件网关：Q-13 定的 SSE-only。store 是 demo 内存实现（保留最近 200 条），
+    # 所以「至少一次」在这里是真能续推的——断开重连带 Last-Event-ID 回来即可补课。
+    # 白名单只放业务域与观测两类：通配是内部能力，对外暴露等于把工具调用、
+    # 模型记账、别的租户的事件全广播出去。
+    events = EventGateway(
+        EventBus(app_id="apexpilot-demo", store=_DemoEventStore(capacity=200)),
+        allowed_topics=("domain.", "telemetry."),
+    )
+
     router = Router()
+
+    def events_publish(request: Request) -> Response:
+        """发一条事件。**面板用它造数**。
+
+        scope 与订阅分开（``event:publish`` ≠ ``event:subscribe``）：能看不一定能写，
+        合成一个的话，只想看现场的人就顺带拿到了写权限。
+        """
+        gateway.require_scope(request.principal, "event:publish")
+        payload = _as_object(request.json())
+        topic = str(payload.get("topic") or "").strip()
+        body = payload.get("payload") or {}
+        if not isinstance(body, Mapping):
+            raise _BadRequest("payload 应为 JSON 对象")
+        # 租户由令牌决定，而不是请求体说了算——否则任何人都能伪造别家的事件
+        tenant = request.principal.tenant_id
+        if tenant and "tenant" not in body and "tenant_id" not in body:
+            body = {**body, "tenant": tenant}
+        event = events.publish(topic, dict(body))
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "type": event.type,
+                "event_id": event.event_id,
+                "offset": event.offset,
+                "replay": "offset" if events.replay_available else "none",
+            }
+        )
+
+    def events_stats(request: Request) -> Response:
+        """网关统计。无副作用，面板打开就调（用来显示有没有人在订阅）。"""
+        gateway.require_scope(request.principal, "event:subscribe")
+        _record(meter, request, ok=True)
+        return Response.json(events.stats())
 
     def healthz(_request: Request) -> Response:
         return Response.json({"ok": True, "service": "apexpilot-demo"})
+
+    # ------------------------------------------------------ 中间件演示端点
+    def mw_unified(request: Request) -> Response:
+        """统一响应演示：这个路径被 ``UnifiedResponseMiddleware`` 接管。
+
+        业务侧只管返回自己的 JSON——包成 ``{code, message, data, trace_id}`` 是
+        中间件的事，不要在这里手写一遍（手写两份迟早不一致）。
+        """
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "endpoint": "mw/unified",
+                "subject": getattr(request.principal, "subject_id", ""),
+                "note": "业务返回的原样内容在 data 里",
+            }
+        )
+
+    def mw_idempotent(request: Request) -> Response:
+        """幂等演示：同 ``Idempotency-Key`` 只会真的执行一次。
+
+        计数存在 ``app_state`` 里而不是用时间戳——用时间戳的话并发重放也能“看起来
+        不同”，看不出幂等到底生效没有。
+        """
+        orders = request.app_state.setdefault("mw_orders", [])
+        orders.append(getattr(request.principal, "subject_id", ""))
+        _record(meter, request, ok=True)
+        return Response.json(
+            {"serial": len(orders), "executed": True}, status=201
+        )
+
+    def mw_chain(request: Request) -> Response:
+        """链的实际装配情况。
+
+        返回三样东西：``declared``（架构声明的 10 层，永不随装配变化）、``layers``
+        （本宿主实际装了哪些）、``order``（实际执行顺序，统一响应被提到最前）。
+        三者放一起才能看出「没装某层」和「装错顺序」的区别。
+        """
+        chain = request.app_state.get("middleware_chain")
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "declared": [layer.value for layer in LAYER_ORDER],
+                "layers": [layer.value for layer in chain.layers()] if chain else [],
+                "order": [layer.value for layer in chain.order()] if chain else [],
+            }
+        )
 
     def dev_token(request: Request) -> Response:
         """签发一个开发用令牌。**公开端点，所以自己限流**。"""
@@ -1060,6 +1200,66 @@ def build(
             }
         )
 
+    def agent_recall(request: Request) -> Response:
+        """真跑一次 ``recall_relevant``：按 query 把早期历史里的**原话**捞回来。
+
+        换个 ``query`` 再点一次会命中另一条——这才叫检索。
+        """
+        payload = _as_object(request.json())
+        query = str(payload.get("query") or "").strip()
+        if not query:
+            raise _BadRequest("query 不能为空")
+        turns = _integer_in_range(payload.get("turns"), "turns", 1, 6, default=6)
+        top_k = _integer_in_range(payload.get("top_k"), "top_k", 1, 10, default=3)
+        keep_recent = _integer_in_range(
+            payload.get("keep_recent"), "keep_recent", 0, 20, default=2
+        )
+        max_chars = _integer_in_range(
+            payload.get("max_chars"), "max_chars", 20, 4000, default=600
+        )
+        raw_min = payload.get("min_score")
+        try:
+            min_score = 0.2 if raw_min is None else float(raw_min)
+        except (TypeError, ValueError) as exc:
+            raise _BadRequest(f"min_score 必须是 0..1 的数字，当前 {raw_min!r}") from exc
+        if not 0.0 <= min_score <= 1.0:
+            raise _BadRequest(f"min_score 必须在 0..1，当前 {min_score}")
+
+        history = _recall_history(turns)
+        result = recall_relevant(
+            history,
+            query,
+            top_k=top_k,
+            min_score=min_score,
+            max_chars=max_chars,
+            keep_recent=keep_recent,
+        )
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "query": query,
+                "turns": turns,
+                "top_k": top_k,
+                "min_score": min_score,
+                "keep_recent": keep_recent,
+                "history_size": len(history),
+                "scanned": result.scanned,
+                "injected": len(result.hits),
+                "note": result.note,
+                "message": result.message.text if result.message else None,
+                # 分数只给 3 位小数：面板上比较用的，多给几位只会让人误以为精度有意义
+                "hits": [
+                    {
+                        "index": hit.index,
+                        "role": hit.role,
+                        "score": round(hit.score, 3),
+                        "text": hit.text,
+                    }
+                    for hit in result.hits
+                ],
+            }
+        )
+
     def connector_inbound(request: Request) -> Response:
         """收一条入站消息。同一个 ``external_id`` 再投一次会得到 ``duplicate=true``。"""
         payload = _as_object(request.json())
@@ -1146,6 +1346,10 @@ def build(
         )
 
     router.get("/healthz", healthz)
+    # 中间件：这两个端点专门用来演示统一响应与幂等（真实走过整条链）
+    router.get("/mw/unified", mw_unified)
+    router.post("/mw/idempotent", mw_idempotent)
+    router.get("/mw/chain", mw_chain)
     router.post("/auth/dev-token", dev_token)
     router.get("/auth/whoami", whoami)
     router.post("/echo", echo)
@@ -1178,6 +1382,8 @@ def build(
     router.post("/session/burst", session_burst)
     # 上下文压缩：真跑 compress_history（含降级与缓存）
     router.post("/agent/compress", agent_compress)
+    # 检索式注入：真跑 recall_relevant（换个 query 命中另一条）
+    router.post("/agent/recall", agent_recall)
     # 连接器：入站（幂等）+ 出站（凭证/熔断）+ 复位熔断
     router.post("/connector/inbound", connector_inbound)
     router.post("/connector/send", connector_send)
@@ -1186,26 +1392,54 @@ def build(
     # MCP 三种传输：Streamable（新一代，推荐）与旧版 HTTP+SSE 并存
     mount_streamable(router, mcp, path="/mcp")
     mount_sse(router, mcp, sse_path="/sse", message_path="/messages")
+    # 事件：GET /events 是真 SSE（scope event:subscribe），publish / stats 是面板
+    # 的造数与观测入口。订阅用 mount_events 挂，发布自己写——发布是 demo 的便利，
+    # 不是网关对外 API 的一部分（生产里事件由业务代码 publish）
+    mount_events(router, events)
+    router.post("/events/publish", events_publish)
+    router.get("/events/stats", events_stats)
 
-    app = create_asgi_app(
+    # state 先建出来：链要在 create_asgi_app 之后才能构造，而 /mw/chain 端点又要读它。
+    # 用同一个 dict 传递，避免"先构造端点、后补状态"这种顺序耦合。
+    demo_state: dict[str, Any] = {
+        "meter": meter,
+        "gateway": gateway,
+        "models": models,
+        "knowledge": knowledge,
+        "memory": memory,
+        "sandboxes": sandboxes,
+        "sessions": sessions,
+        "connector": connector,
+        "events": events,
+    }
+    base = create_asgi_app(
         router=router,
         auth=gateway,
         # dev-token 必须匿名可达，否则面板无从拿到第一个 token
         public_paths=("/auth/dev-token",),
-        state={
-            "meter": meter,
-            "gateway": gateway,
-            "models": models,
-            "knowledge": knowledge,
-            "memory": memory,
-            "sandboxes": sandboxes,
-            "sessions": sessions,
-            "connector": connector,
-        },
+        state=demo_state,
         # demo 自己的参数错误映射成 400；不映射的话会落到默认的 500——
         # 「客户端传错了」和「服务端炸了」是两回事，混在一起会让排障方向完全错
         error_mapper=_map_demo_error,
     )
+    # 中间件链：Trace / Idempotency / Audit 全局生效，统一响应**只包两个演示端点**。
+    #
+    # 为什么不全局包：统一响应是改对外契约的事（业务字段从顶层挪进 data），
+    # 现有面板全部按原形状解析，一把开会让它们同时挂。宿主该按路径逐个接管。
+    #
+    # 这条链不装 Identity：ApexHttpApp 内部已经认证，再装一次就是验两次签、
+    # 扣两次限流额度（MiddlewareChain 会拒绝共用 RateLimiter，但这里直接不装更省事）。
+    chain: Any = MiddlewareChain(
+        base,
+        [
+            TraceContextMiddleware(),
+            IdempotencyMiddleware(),
+            AuditMiddleware(),
+            UnifiedResponseMiddleware(paths={"/mw/unified", "/mw/idempotent"}),
+        ],
+    )
+    demo_state["middleware_chain"] = chain
+    app: Any = chain
     return DemoBundle(
         app=app,
         gateway=gateway,
@@ -1221,6 +1455,7 @@ def build(
         plugins=plugins,
         sessions=sessions,
         connector=connector,
+        events=events,
         secret=resolved,
     )
 
@@ -1326,6 +1561,35 @@ def _sse_event(event: str, data: Any) -> bytes:
     return f"event: {event}\ndata: {body}\n\n".encode("utf-8")
 
 
+#: 检索演示用的历史：**每轮内容不同**。
+#:
+#: 如果每轮都是同一句话（像压缩那边那样），任何 query 都会命中一堆，面板上就分不出
+#: 「挑得准」与「乱捞一气」——而这恰恰是检索这个能力唯一值得验的东西。
+_RECALL_SEED: tuple[tuple[str, str], ...] = (
+    ("user", "知识库先按标题重排，别的重排以后再说。"),
+    ("assistant", "已按标题重排。"),
+    ("user", "合规要求：审计日志保留 90 天，不能短。"),
+    ("assistant", "已记录：审计日志保留 90 天。"),
+    ("user", "性能目标：压测跑满 200 并发，P99 小于 800ms。"),
+    ("assistant", "已记录：200 并发 / P99 800ms。"),
+    ("user", "发布流程：上线前过一次灰度，灰度满 24 小时。"),
+    ("assistant", "已记录：灰度 24 小时。"),
+    ("user", "回滚预案：出问题先切回上一版镜像。"),
+    ("assistant", "已记录：回滚切上一版镜像。"),
+    ("user", "文档：给每个面板补一段 why。"),
+    ("assistant", "已记录：面板补 why。"),
+)
+
+
+def _recall_history(turns: int) -> list[Message]:
+    """把 ``_RECALL_SEED`` 的前 ``turns`` 轮（每轮 user + assistant）拼成历史。"""
+    picked = _RECALL_SEED[: max(turns * 2, 2)]
+    return [
+        Message.user(text) if role == "user" else Message.assistant(text)
+        for role, text in picked
+    ]
+
+
 def _demo_history(turns: int) -> list[Message]:
     """造一段**可压**的对话：每轮 user 带约束，assistant 确认。
 
@@ -1387,5 +1651,9 @@ def _map_demo_error(exc: BaseException) -> Response:
         return Response.error(400, exc.code, str(exc))
     # 连接器同理：缺 external_id、通道名拼错——都是请求写错了，不是运行期故障
     if isinstance(exc, ConnectorError):
+        return Response.error(400, "bad_request", str(exc))
+    # 事件网关的入参错误（topic 不在白名单、Last-Event-ID 非法）同样是「你传错了」；
+    # 它们继承 ValueError，不单列的话会落到下面的默认 500
+    if isinstance(exc, EventGatewayError):
         return Response.error(400, "bad_request", str(exc))
     return map_error(exc)

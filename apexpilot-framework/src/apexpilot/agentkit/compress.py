@@ -26,7 +26,13 @@ from typing import Optional, Sequence
 from .message import Message, Role
 from .model import ModelProvider
 
-__all__ = ("SUMMARY_PREFIX", "CompressionResult", "SummaryCache", "compress_history")
+__all__ = (
+    "SUMMARY_PREFIX",
+    "CompressionResult",
+    "SummaryCache",
+    "compress_history",
+    "message_text",
+)
 
 #: 摘要消息的固定前缀。人和模型都该一眼看出这段不是原话。
 SUMMARY_PREFIX = "【早期对话摘要】"
@@ -87,8 +93,12 @@ class SummaryCache:
 # ------------------------------------------------------------------ 内部工具
 
 
-def _text_of(message: Message) -> str:
-    """把一条消息摊平成文本。工具调用写成 ``[调用 name(args)]``，便于模型理解发生了什么。"""
+def message_text(message: Message) -> str:
+    """把一条消息摊平成文本。工具调用写成 ``[调用 name(args)]``，便于模型理解发生了什么。
+
+    公开而不是私有：检索式注入（``recall``）要用同一份摊平规则。两处各写一份的话，
+    「压缩时看到的文本」与「检索时匹配的文本」会逐渐分叉，表现成「明明说过却检不到」。
+    """
     parts = [block.text for block in message.content if block.text]
     body = " ".join(part.strip() for part in parts if part.strip())
     if message.tool_calls:
@@ -101,7 +111,7 @@ def _text_of(message: Message) -> str:
 
 
 def _transcript(messages: Sequence[Message]) -> str:
-    lines = [f"{message.role.value}: {_text_of(message)}" for message in messages]
+    lines = [f"{message.role.value}: {message_text(message)}" for message in messages]
     return "\n".join(line for line in lines if line.strip())
 
 
@@ -111,7 +121,7 @@ def _fingerprint(messages: Sequence[Message]) -> str:
     for message in messages:
         digest.update(message.role.value.encode("utf-8"))
         digest.update(b"\x00")
-        digest.update(_text_of(message).encode("utf-8"))
+        digest.update(message_text(message).encode("utf-8"))
         digest.update(b"\x01")
     return digest.hexdigest()
 

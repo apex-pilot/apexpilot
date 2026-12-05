@@ -700,3 +700,296 @@ def test_sse_frames_arrive_while_the_stream_is_still_running() -> None:
     assert last_at - first_at > 0.2, (
         f"首片与末片只差 {last_at - first_at:.3f}s —— 说明响应是攒完再写的，没真推流"
     )
+
+
+# ---------------------------------------------------------------- 事件网关
+def _sse_request(
+    app: Any,
+    path: str,
+    *,
+    query: str = "",
+    headers: dict[str, str] | None = None,
+    timeout: float = 0.3,
+) -> tuple[int, dict[str, str], bytes]:
+    """取 SSE 响应的头与已推出的字节。
+
+    SSE 是**无限流**：直接 await app() 会挂死，所以到点就取消——拿到头和已推的
+    帧已经足够断言了（这也证明它不是「攒完再写」）。
+    """
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": path,
+        "query_string": query.encode("latin-1"),
+        "headers": [
+            (k.lower().encode("latin-1"), v.encode("latin-1"))
+            for k, v in (headers or {}).items()
+        ],
+    }
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    async def run() -> None:
+        try:
+            await asyncio.wait_for(app(scope, receive, send), timeout=timeout)
+        except (TimeoutError, asyncio.TimeoutError):
+            pass
+
+    asyncio.run(run())
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    response_headers = {
+        k.decode("latin-1"): v.decode("latin-1") for k, v in start["headers"]
+    }
+    payload = b"".join(
+        m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+    )
+    return start["status"], response_headers, payload
+
+
+def test_events_publish_returns_offset_and_stats() -> None:
+    """事件网关真的接进 demo 了：发布进总线、统计看得到、白名单拦得住。"""
+    client, _ = make_client()
+    token = login(client, scopes=["event:subscribe", "event:publish"])
+    headers = {"authorization": f"Bearer {token}", "content-type": "application/json"}
+
+    status, _, published = client.request(
+        "POST",
+        "/events/publish",
+        headers=headers,
+        body={"topic": "domain.order.created", "payload": {"id": "o-1"}},
+    )
+    assert status == 200, published
+    assert published["offset"] == 1
+    assert published["replay"] == "offset"
+
+    status, _, stats = client.request(
+        "GET", "/events/stats", headers={"authorization": f"Bearer {token}"}
+    )
+    assert status == 200
+    assert stats["replay"] == "offset"
+    assert stats["allowed_topics"] == ["domain.", "telemetry."]
+
+    # 白名单外的主题：400，且 rejected 计数 +1
+    status, _, error = client.request(
+        "POST", "/events/publish", headers=headers, body={"topic": "internal.tool", "payload": {}}
+    )
+    assert status == 400
+    assert "不允许" in error["error"]["message"]
+
+    _, _, after = client.request(
+        "GET", "/events/stats", headers={"authorization": f"Bearer {token}"}
+    )
+    assert after["rejected"] == 1
+
+
+def test_events_subscribe_replays_history_then_live() -> None:
+    """订阅先补课（历史 offset）再实时——「至少一次」靠的就是这一段。"""
+    client, bundle = make_client()
+    token = login(client, scopes=["event:subscribe", "event:publish"])
+    headers = {"authorization": f"Bearer {token}", "content-type": "application/json"}
+    client.request(
+        "POST",
+        "/events/publish",
+        headers=headers,
+        body={"topic": "domain.order.created", "payload": {"id": "o-1"}},
+    )
+
+    async def collect() -> list[bytes]:
+        stream = bundle.events.stream(topics=("domain.order",), cursor=0)
+        frames: list[bytes] = []
+        try:
+            # 第一帧来自补课：offset=1 是上一段发布的那条
+            frames.append(await asyncio.wait_for(stream.__anext__(), timeout=1.0))
+            # 这里**不能**用 client.request：它在内部 asyncio.run()，而我们已经
+            # 在事件循环里了。走网关的同步 publish 一样会经过白名单与租户注入入口
+            bundle.events.publish("domain.order.paid", {"id": "o-1"})
+            frames.append(await asyncio.wait_for(stream.__anext__(), timeout=2.0))
+        finally:
+            await stream.aclose()
+        return frames
+
+    frames = asyncio.run(collect())
+
+    assert frames[0].startswith(b"id: 1")
+    assert b"domain.order.created" in frames[0]
+    assert b"domain.order.paid" in frames[1]
+
+
+def test_events_endpoint_headers_and_scope() -> None:
+    """真端点的头与 scope：缺 event:subscribe 是 403，而不是一条空流。"""
+    client, bundle = make_client()
+    token = login(client, scopes=["event:subscribe"])
+
+    status, headers, _ = _sse_request(
+        bundle.app,
+        "/events",
+        query="topics=domain.order",
+        headers={"authorization": f"Bearer {token}"},
+    )
+    assert status == 200
+    assert headers["content-type"].startswith("text/event-stream")
+    assert headers["x-event-replay"] == "offset"
+    assert headers["cache-control"] == "no-cache"
+
+    weak = login(client, sub="bob", scopes=["chat"])
+    status, _, _ = _sse_request(
+        bundle.app,
+        "/events",
+        query="topics=domain.order",
+        headers={"authorization": f"Bearer {weak}"},
+    )
+    assert status == 403
+
+
+def test_events_rejects_bad_topic_before_headers() -> None:
+    """非法 topic 必须在发头之前变成 400：头一发出就只剩空流了。"""
+    client, bundle = make_client()
+    token = login(client, scopes=["event:subscribe"])
+
+    status, headers, payload = _sse_request(
+        bundle.app,
+        "/events",
+        query="topics=internal.tool",
+        headers={"authorization": f"Bearer {token}"},
+    )
+
+    assert status == 400
+    assert headers["content-type"].startswith("application/json")
+    assert b"bad_request" in payload
+
+
+def test_agent_recall_picks_the_matching_message() -> None:
+    """换个 query 命中另一条——这才叫检索，不是「取最近 N 条」。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request(
+        "POST", "/agent/recall", headers=headers, body={"query": "审计日志保留多久"}
+    )
+
+    assert status == 200
+    assert payload["injected"] >= 1
+    assert payload["hits"][0]["index"] == 2, "命中的应是「合规要求：审计日志保留 90 天」那条"
+    assert payload["message"].startswith("【相关历史片段】")
+    assert "审计日志保留 90 天" in payload["message"]
+    assert "【早期对话摘要】" not in payload["message"], "注入的是原话，不是摘要"
+
+    # 另一条查询：命中另一处，而不是同一批
+    _, _, other = client.request(
+        "POST", "/agent/recall", headers=headers, body={"query": "回滚预案是什么"}
+    )
+    assert other["hits"][0]["index"] != payload["hits"][0]["index"]
+
+
+def test_agent_recall_returns_nothing_for_unrelated_query() -> None:
+    """没命中是正常结果：大部分普通追问都不需要翻旧账。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/agent/recall",
+        headers={"authorization": f"Bearer {token}"},
+        body={"query": "今天晚上吃什么"},
+    )
+
+    assert status == 200
+    assert payload["injected"] == 0
+    assert payload["message"] is None
+    assert payload["hits"] == []
+    assert payload["note"]
+
+
+def test_agent_recall_rejects_empty_query_and_bad_score() -> None:
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, _ = client.request("POST", "/agent/recall", headers=headers, body={"query": "  "})
+    assert status == 400
+
+    status, _, _ = client.request(
+        "POST", "/agent/recall", headers=headers, body={"query": "x", "min_score": 3}
+    )
+    assert status == 400
+
+
+# ------------------------------------------------------------------ 中间件
+def _mw_client() -> tuple[Client, str]:
+    """每次一个新 app：中间件的幂等表是进程内状态，跨用例共享会互相干扰。"""
+    bundle = build(secret=SECRET, rate_limit=None)
+    token = sign_token(SECRET, subject="alice", tenant="t1", scopes=("chat",))
+    return Client(bundle.app), token
+
+
+def test_middleware_chain_reports_declared_layers_and_order() -> None:
+    """链要能自证：声明 10 层、实装 4 层、执行序把统一响应提到最前。"""
+    client, token = _mw_client()
+    status, _, payload = client.request(
+        "GET", "/mw/chain", headers={"authorization": f"Bearer {token}"}
+    )
+    assert status == 200
+    assert payload["declared"][0] == "trace_context"
+    assert payload["declared"][-1] == "unified_response"
+    assert len(payload["declared"]) == 10
+    assert payload["layers"] == [
+        "trace_context",
+        "idempotency",
+        "audit",
+        "unified_response",
+    ]
+    assert payload["order"][0] == "unified_response"
+
+
+def test_unified_response_wraps_demo_endpoint() -> None:
+    client, token = _mw_client()
+    status, headers, payload = client.request(
+        "GET", "/mw/unified", headers={"authorization": f"Bearer {token}"}
+    )
+    assert status == 200
+    assert payload["code"] == 0
+    assert payload["message"] == "ok"
+    assert payload["data"]["subject"] == "alice"
+    # body 与响应头必须是同一个 trace id，否则排障时不知道该信哪个
+    assert payload["trace_id"]
+    assert headers["x-trace-id"] == payload["trace_id"]
+
+
+def test_unified_response_leaves_legacy_endpoints_alone() -> None:
+    """存量端点没被改形状——这是「按路径接管」的意义所在。"""
+    client, token = _mw_client()
+    status, _, payload = client.request(
+        "GET", "/usage", headers={"authorization": f"Bearer {token}"}
+    )
+    assert status == 200
+    assert "code" not in payload
+    assert "totals" in payload
+
+
+def test_auth_error_on_unified_path_is_also_wrapped() -> None:
+    """Identity 层自己发出的 401 也要进统一体——证明包装在最外层。"""
+    client, _ = _mw_client()
+    status, _, payload = client.request("GET", "/mw/unified")
+    assert status == 401
+    assert payload["code"] == "missing_credential"
+    assert payload["data"] is None
+
+
+def test_idempotent_second_call_replays_without_executing() -> None:
+    client, token = _mw_client()
+    headers = {"authorization": f"Bearer {token}", "idempotency-key": "e2e-1"}
+    first_status, _, first = client.request("POST", "/mw/idempotent", headers=headers)
+    second_status, second_headers, second = client.request(
+        "POST", "/mw/idempotent", headers=headers
+    )
+    assert first_status == second_status == 201
+    assert first["data"]["serial"] == second["data"]["serial"]
+    assert second_headers.get("x-idempotent-replay") == "true"
+    # 业务只跑过一次：serial 是全局序号，第二次不该往上走
+    assert first["data"]["serial"] >= 1

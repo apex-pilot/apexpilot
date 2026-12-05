@@ -20,7 +20,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
@@ -57,6 +57,11 @@ class Event:
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     timestamp: float = field(default_factory=time.time)
     app_id: str = ""
+    #: 在 ``EventStore`` 里的 offset（从 1 起）。
+    #:
+    #: 只有配了 store 时才非 0：对外订阅（事件网关）靠它做 ``Last-Event-ID`` 续推。
+    #: 没配 store 时恒为 0，**不要**拿它当「第几条事件」用——那是另一套语义。
+    offset: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "type", _require_text(self.type, "type"))
@@ -65,6 +70,8 @@ class Event:
         object.__setattr__(self, "payload", MappingProxyType(dict(self.payload)))
         if self.version < 1:
             raise ValueError(f"version 必须 >= 1，当前为 {self.version!r}")
+        if self.offset < 0:
+            raise ValueError(f"offset 不能为负，当前为 {self.offset!r}")
 
 
 @runtime_checkable
@@ -189,7 +196,10 @@ class EventBus:
         永不向上抛业务异常：单个 handler 失败、存储读写失败都只记死信。
         """
         event = Event(type=event_type, payload=payload, app_id=self._app_id)
-        self._append(event)
+        offset = self._append(event)
+        if offset is not None:
+            # 必须在投递前把 offset 填进去：handler 看到的事件要与流里发出去的一致
+            event = replace(event, offset=offset)
         for handler in self._targets(event.type):
             try:
                 handler(event)
@@ -197,11 +207,34 @@ class EventBus:
                 self._record_dead_letter(event, _handler_name(handler), exc)
         return event
 
-    def replay(self, since_offset: int = 0, limit: int = 100) -> tuple[Event, ...]:
-        """从 store 重放事件；没有 store 时返回空元组（不是报错）。"""
+    def has_store(self) -> bool:
+        """是否配了持久化。事件网关据此决定「能不能补课」（不配就只推新事件）。"""
+        return self._store is not None
+
+    def read_with_offsets(
+        self, since_offset: int = 0, limit: int = 100
+    ) -> tuple[Event, ...]:
+        """按 offset 增量读，返回的事件带 ``offset`` 字段。
+
+        **对存储的最小契约**：``EventStore.read_since(offset, limit)`` 返回的顺序就是
+        offset 递增顺序，且第一条的 offset 是 ``offset + 1``。这与 ``append()`` 返回
+        递增 offset 一致，SQL 自增主键与 MQ partition offset 都满足。
+
+        没配 store 时返回空元组（不是报错）——调用方据此判断「补课不可用」。
+        """
         if self._store is None:
             return ()
-        return tuple(self._store.read_since(since_offset, limit))
+        events = self._store.read_since(since_offset, limit)
+        # store 自己填了 offset 就用它的（环形/有保留上限的实现会丢老条目，
+        # 那时按序号推断出来的 offset 是错的）；没填才退回按位置数
+        return tuple(
+            event if event.offset else replace(event, offset=since_offset + 1 + index)
+            for index, event in enumerate(events)
+        )
+
+    def replay(self, since_offset: int = 0, limit: int = 100) -> tuple[Event, ...]:
+        """从 store 重放事件；没有 store 时返回空元组（不是报错）。"""
+        return self.read_with_offsets(since_offset, limit)
 
     def dead_letters(self) -> tuple[DeadLetter, ...]:
         """死信快照（按发生顺序）。"""
@@ -228,14 +261,18 @@ class EventBus:
             exact = tuple(self._handlers.get(event_type, ()))
         return exact + wildcard
 
-    def _append(self, event: Event) -> None:
-        """把事件写进 store（若配置了）。写失败转死信，不影响后续投递。"""
+    def _append(self, event: Event) -> int | None:
+        """把事件写进 store（若配置了），返回 offset。
+
+        写失败转死信并返回 ``None``，不影响后续投递。
+        """
         if self._store is None:
-            return
+            return None
         try:
-            self._store.append(event)
+            return self._store.append(event)
         except Exception as exc:  # noqa: BLE001 - 存储故障不拖垮发布方
             self._record_dead_letter(event, _STORE_HANDLER_NAME, exc)
+            return None
 
     def _record_dead_letter(self, event: Event, handler_name: str, exc: BaseException) -> None:
         entry = DeadLetter(

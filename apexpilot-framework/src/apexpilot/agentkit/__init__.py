@@ -47,6 +47,13 @@ from .model import (
     ModelTimeoutError,
     Usage,
 )
+from .recall import (
+    RECALL_PREFIX,
+    RecallHit,
+    RecallResult,
+    default_scorer,
+    recall_relevant,
+)
 from .sandbox import (
     Enforced,
     InProcessSandbox,
@@ -116,6 +123,12 @@ __all__ = (
     "CompressionResult",
     "SummaryCache",
     "SUMMARY_PREFIX",
+    # 检索式注入（按 query 把早期历史里的原话捞回来）
+    "recall_relevant",
+    "RecallResult",
+    "RecallHit",
+    "RECALL_PREFIX",
+    "default_scorer",
     # 沙箱（可替换的工具执行边界）
     "Sandbox",
     "SandboxError",

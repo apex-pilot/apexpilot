@@ -9,20 +9,61 @@ from apexpilot.adapters.http import create_asgi_app, Router
 app = FastAPI()
 app.mount("/apex", create_asgi_app(router=router, auth=gateway))
 ```
+
+需要中间件链时两种挂法都行：
+
+```python
+from apexpilot.adapters.http import build_default_chain, create_asgi_app
+
+asgi = create_asgi_app(router=router, auth=gateway)
+asgi = build_default_chain(asgi, auth=gateway, public_paths={"/healthz"})
+```
 """
 
 from __future__ import annotations
 
 from .app import ApexHttpApp, create_asgi_app, map_error
+from .middleware import (
+    LAYER_ORDER,
+    AuditMiddleware,
+    CORSMiddleware,
+    IdempotencyMiddleware,
+    IdentityMiddleware,
+    Layer,
+    LayerMiddleware,
+    MiddlewareChain,
+    QuotaMeterMiddleware,
+    RateLimitMiddleware,
+    TenantContextMiddleware,
+    TraceContextMiddleware,
+    UnifiedResponseMiddleware,
+    build_default_chain,
+    execution_order,
+)
 from .router import Route, Router
 from .types import Request, Response
 
 __all__ = (
+    "LAYER_ORDER",
     "ApexHttpApp",
+    "AuditMiddleware",
+    "CORSMiddleware",
+    "IdempotencyMiddleware",
+    "IdentityMiddleware",
+    "Layer",
+    "LayerMiddleware",
+    "MiddlewareChain",
+    "QuotaMeterMiddleware",
+    "RateLimitMiddleware",
     "Request",
     "Response",
     "Route",
     "Router",
+    "TenantContextMiddleware",
+    "TraceContextMiddleware",
+    "UnifiedResponseMiddleware",
+    "build_default_chain",
     "create_asgi_app",
+    "execution_order",
     "map_error",
 )
