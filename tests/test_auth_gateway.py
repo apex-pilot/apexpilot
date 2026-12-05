@@ -77,8 +77,8 @@ def test_valid_token_yields_claims() -> None:
 
     claims = verifier.verify(token)
 
-    assert claims.subject == "u1"
-    assert claims.tenant == "acme"
+    assert claims.subject_id == "u1"
+    assert claims.tenant_id == "acme"
     assert claims.scopes == frozenset({"read", "write"})
 
 
@@ -102,7 +102,7 @@ def test_leeway_tolerates_clock_skew() -> None:
 
     claims = HmacTokenVerifier(SECRET, leeway=10).verify(token)
 
-    assert claims.subject == "u1"
+    assert claims.subject_id == "u1"
 
 
 def test_token_not_yet_valid_is_rejected() -> None:

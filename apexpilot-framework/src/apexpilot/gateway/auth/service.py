@@ -63,9 +63,10 @@ class AuthGateway:
             self._enforce(_anonymous_ip_key(ip))
             raise
 
+        # Claims 与 Principal 字段名一致，这里是纯拷贝，不需要做字段名转换
         principal = Principal(
-            subject_id=claims.subject,
-            tenant_id=claims.tenant,
+            subject_id=claims.subject_id,
+            tenant_id=claims.tenant_id,
             scopes=claims.scopes,
         )
         self._enforce(_subject_key(principal.subject_id))

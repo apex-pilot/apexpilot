@@ -28,10 +28,18 @@ __all__ = ("Claims", "HmacTokenVerifier", "TokenVerifier", "sign_token")
 
 @dataclass(frozen=True)
 class Claims:
-    """验签通过后的声明。"""
+    """验签通过后的声明。
 
-    subject: str
-    tenant: str | None = None
+    字段名用 ``*_id`` 后缀，与下游的 ``kernel.policy.Principal`` 完全一致：
+    这两个类型讲的是同一个概念（谁、哪个租户），两个名字只会让集成方在
+    ``claims.subject`` 与 ``principal.subject_id`` 之间反复确认。
+
+    ``sign_token(subject=...)`` 的参数名保留 ``subject``：那是**对外协议**的
+    叫法（JWT 的 ``sub`` claim），不是 SDK 内部类型。
+    """
+
+    subject_id: str
+    tenant_id: str | None = None
     scopes: frozenset[str] = frozenset()
     expires_at: float | None = None
     issued_at: float | None = None
@@ -109,8 +117,8 @@ class HmacTokenVerifier:
 
         subject = _pick_subject(payload)
         return Claims(
-            subject=subject,
-            tenant=_pick_tenant(payload),
+            subject_id=subject,
+            tenant_id=_pick_tenant(payload),
             scopes=_pick_scopes(payload),
             expires_at=_as_float(payload.get("exp")),
             issued_at=_as_float(payload.get("iat")),
