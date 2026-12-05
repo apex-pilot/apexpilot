@@ -1195,3 +1195,168 @@ def test_sequence_scenario_rejects_unknown() -> None:
 
     assert status == 400
     assert payload["error"]["code"] == "bad_request"
+
+
+# ---------------------------------------------------------------- A2A（智能体间协议）
+def _a2a_headers(client: Client) -> dict[str, str]:
+    return {"authorization": f"Bearer {login(client)}"}
+
+
+def test_a2a_card_is_a_plain_declaration() -> None:
+    client, _ = make_client()
+    headers = _a2a_headers(client)
+
+    status, _, payload = client.request("GET", "/a2a/card", headers=headers)
+
+    assert status == 200
+    assert payload["name"] == "apexpilot-demo"
+    assert payload["skills"][0]["id"] == "explain"
+    # 纯声明：不能出现任何运行时字段，否则这个 card 就没法缓存
+    assert "tasks" not in payload and "status" not in payload
+    # 本批不做流式与推送，必须如实声明
+    assert payload["capabilities"] == {"streaming": False, "pushNotifications": False}
+
+
+def test_a2a_demo_complete_produces_model_artifact() -> None:
+    """executor 真的调了一次模型：artifact 里应是 echo provider 的回显。"""
+    client, _ = make_client()
+    headers = _a2a_headers(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/a2a/demo",
+        headers=headers,
+        body={"scenario": "complete", "text": "把发布顺序讲一遍"},
+    )
+
+    assert status == 200
+    step = payload["steps"][0]
+    assert step["state"] == "completed"
+    task = step["task"]
+    assert task["artifacts"][0]["name"] == "answer"
+    assert "[demo/a2a] 收到：把发布顺序讲一遍" in task["artifacts"][0]["parts"][0]["text"]
+    assert len(task["id"]) == 32
+
+
+def test_a2a_demo_interactive_asks_then_completes() -> None:
+    """input-required 那条消息必须是 agent 角色，且能靠 taskId 续上。"""
+    client, _ = make_client()
+    headers = _a2a_headers(client)
+
+    status, _, payload = client.request(
+        "POST", "/a2a/demo", headers=headers, body={"scenario": "interactive"}
+    )
+
+    assert status == 200
+    first, second = payload["steps"]
+    assert first["state"] == "input-required"
+    asked = first["task"]["status"]["message"]
+    assert asked["role"] == "agent"
+    assert "要多详细" in asked["parts"][0]["text"]
+    # 续跑后是同一个任务、同一 context
+    assert second["state"] == "completed"
+    assert second["task"]["id"] == first["task"]["id"]
+    assert second["task"]["contextId"] == first["task"]["contextId"]
+
+
+def test_a2a_demo_cancel_working_task() -> None:
+    client, _ = make_client()
+    headers = _a2a_headers(client)
+
+    status, _, payload = client.request(
+        "POST", "/a2a/demo", headers=headers, body={"scenario": "cancel"}
+    )
+
+    assert status == 200
+    assert payload["steps"][0]["state"] == "canceled"
+
+
+def test_a2a_demo_cancel_terminal_is_refused() -> None:
+    """对已完成的取消必须报 -32002，而不是返回成功让客户端以为结果不会再有了。"""
+    client, _ = make_client()
+    headers = _a2a_headers(client)
+
+    status, _, payload = client.request(
+        "POST", "/a2a/demo", headers=headers, body={"scenario": "cancel-terminal"}
+    )
+
+    assert status == 200
+    done, refused = payload["steps"]
+    assert done["state"] == "completed"
+    assert refused["code"] == -32002
+    assert "取消没有意义" in refused["error"]
+
+
+def test_a2a_rpc_speaks_jsonrpc() -> None:
+    """真信封：请求体原样交给协议核心，错误码落在实现自定义区间。"""
+    client, _ = make_client()
+    headers = {**_a2a_headers(client), "content-type": "application/json"}
+
+    status, _, payload = client.request(
+        "POST",
+        "/a2a/rpc",
+        headers=headers,
+        body={"jsonrpc": "2.0", "id": 42, "method": "tasks/get", "params": {"id": "nope"}},
+    )
+
+    assert status == 200
+    assert payload["jsonrpc"] == "2.0"
+    assert payload["id"] == 42
+    assert payload["error"]["code"] == -32001
+
+
+def test_a2a_rpc_round_trip_send_then_get() -> None:
+    client, _ = make_client()
+    headers = {**_a2a_headers(client), "content-type": "application/json"}
+
+    _, _, sent = client.request(
+        "POST",
+        "/a2a/rpc",
+        headers=headers,
+        body={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "讲讲发布顺序"}],
+                    "messageId": "m-rpc-1",
+                }
+            },
+        },
+    )
+    task_id = sent["result"]["id"]
+    assert sent["result"]["status"]["state"] == "completed"
+
+    _, _, fetched = client.request(
+        "POST",
+        "/a2a/rpc",
+        headers=headers,
+        body={"jsonrpc": "2.0", "id": 2, "method": "tasks/get", "params": {"id": task_id}},
+    )
+
+    assert fetched["result"]["id"] == task_id
+
+
+def test_a2a_tasks_lists_recent() -> None:
+    client, _ = make_client()
+    headers = _a2a_headers(client)
+    client.request("POST", "/a2a/demo", headers=headers, body={"scenario": "complete"})
+
+    status, _, payload = client.request("GET", "/a2a/tasks", headers=headers)
+
+    assert status == 200
+    assert payload["count"] >= 1
+    assert payload["tasks"][0]["status"]["state"] == "completed"
+
+
+def test_a2a_needs_chat_scope() -> None:
+    client, _ = make_client()
+    token = login(client, scopes=["admin"])
+
+    status, _, _ = client.request(
+        "GET", "/a2a/card", headers={"authorization": f"Bearer {token}"}
+    )
+
+    assert status == 403

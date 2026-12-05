@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 from apexpilot.adapters.http import Request, Response, Router
 
-from .jsonrpc import (
+from ..jsonrpc import (
     ERROR_PARSE,
     JsonRpcError,
     error_response,

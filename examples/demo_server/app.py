@@ -17,6 +17,7 @@ import secrets
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -54,8 +55,36 @@ from apexpilot.agentkit.replay import (
 )
 from apexpilot.agentkit.sandbox import SandboxError, SandboxRegistry
 from apexpilot.agentkit.tool import register_tools, tool
+from apexpilot.gateway.a2a import (
+    A2ARole,
+    A2AServer,
+    AgentCard,
+    AgentSkill,
+)
+from apexpilot.gateway.a2a import (
+    Artifact as A2AArtifact,
+)
+from apexpilot.gateway.a2a import (
+    Message as A2AMessage,
+)
+from apexpilot.gateway.a2a import (
+    Task as A2ATask,
+)
+from apexpilot.gateway.a2a import (
+    TaskState as A2ATaskState,
+)
+from apexpilot.gateway.a2a import (
+    TaskStatus as A2ATaskStatus,
+)
+from apexpilot.gateway.a2a import (
+    TextPart as A2ATextPart,
+)
+from apexpilot.gateway.a2a import (
+    advance as a2a_advance,
+)
 from apexpilot.gateway.auth import AuthGateway, HmacTokenVerifier, RateLimit, sign_token
 from apexpilot.gateway.event import EventGateway, EventGatewayError, mount_events
+from apexpilot.gateway.jsonrpc import JsonRpcError
 from apexpilot.gateway.mcp import MCPServer, mount_sse, mount_streamable
 from apexpilot.gateway.model import (
     MemoryQuotaLedger,
@@ -127,6 +156,64 @@ def demo_now() -> dict[str, Any]:
 #: demo 里注册的工具。MCP 只暴露 manifest 白名单里的那些。
 DEMO_TOOLS = (demo_echo, demo_now)
 
+#: A2A 能力声明。**纯声明**（规格判断点 10）：它要能被缓存、写进静态文件、被索引
+#: 服务抓取；塞进「当前几个任务」这类运行时字段，缓存就永远失效。
+DEMO_AGENT_CARD = AgentCard(
+    name="apexpilot-demo",
+    description="ApexPilot demo 智能体：把收到的话讲一遍（用回显代替真实推理）",
+    version="0.1.0",
+    url="http://localhost:8000/a2a/rpc",
+    skills=(
+        AgentSkill(
+            id="explain",
+            name="解释发布流程",
+            description="把发布顺序讲一遍",
+            tags=("release", "demo"),
+            examples=("把发布顺序讲一遍",),
+        ),
+    ),
+    # 本批不做流式与推送：如实声明，客户端据此决定要不要轮询
+    capabilities={"streaming": False, "pushNotifications": False},
+)
+
+
+class _A2ATaskExecutor:
+    """demo 的 A2A 执行器：真的调一次模型，把回答放进 artifact。
+
+    不是「返回固定字符串」——A2A 的价值是把「另一个智能体」接进来，executor 不真的
+    调模型，面板演示的就是一个空壳。
+
+    消息 ``metadata.interactive`` 为真时先要求补充输入（演示 input-required 链路）。
+    """
+
+    def __init__(self, model: BaseModelProvider) -> None:
+        self._model = model
+        self._asked: set[str] = set()
+
+    async def execute(self, task: A2ATask) -> A2ATask:
+        last = task.history[-1]
+        wants_input = bool(dict(last.metadata).get("interactive")) and task.id not in self._asked
+        if wants_input:
+            self._asked.add(task.id)
+            return a2a_advance(
+                task,
+                A2ATaskState.INPUT_REQUIRED,
+                message=A2AMessage(
+                    role=A2ARole.AGENT,
+                    parts=(A2ATextPart(text="要多详细？一句话还是逐步？"),),
+                    message_id=f"ask-{task.id}",
+                ),
+            )
+        response = await self._model.ainvoke([Message.user(last.text)])
+        return a2a_advance(
+            task,
+            A2ATaskState.COMPLETED,
+            artifacts=(
+                A2AArtifact(name="answer", parts=(A2ATextPart(text=response.message.text),)),
+            ),
+        )
+
+
 DEMO_MODULE_MANIFEST = ModuleManifest(
     id="demo",
     version="0.1.0",
@@ -167,6 +254,8 @@ class DemoBundle:
     #: 执行重放的 tape：落临时目录（录制内容含明文，不写进仓库），进程内共享
     #: 同一个 store，所以「录 → 放 → 未命中」三步是连续的。
     tape_store: FileTapeStore
+    #: A2A 服务端（协议核心 + 三个 JSON-RPC 方法；不做客户端）
+    a2a: A2AServer
     secret: str
 
 
@@ -433,6 +522,10 @@ def build(
     # 那两者都要求外部守护进程与镜像，做进 SDK 就把「零依赖可嵌入」变成假的
     sandboxes = SandboxRegistry()
     plugins = PluginLoader(_Assembly(app_ctx))
+    # A2A：服务端侧。executor 真调一次模型，所以面板上的 artifact 是模型真产出的
+    a2a = A2AServer(
+        card=DEMO_AGENT_CARD, executor=_A2ATaskExecutor(_EchoProvider("demo/a2a"))
+    )
 
     # 会话池：真池，不是数组模拟。``max_size=2`` + ``acquire_timeout=0.2`` 让
     # 「上限真的挡住了」一次点击就能看到（并发 4 个借，2 个成功 2 个超时）；
@@ -1514,6 +1607,133 @@ def build(
             }
         )
 
+    # ------------------------------------------------------------ A2A（智能体间协议）
+    #
+    # 只做服务端侧：card（纯声明）+ JSON-RPC 三个方法 + 一个场景化演示端点。
+    # 不做客户端、不做 message/stream、不做 push notification（见 P3-A2A规格.md §2）。
+    def _a2a_message(
+        text: str,
+        *,
+        task_id: str | None = None,
+        interactive: bool = False,
+    ) -> dict[str, Any]:
+        return A2AMessage(
+            role=A2ARole.USER,
+            parts=(A2ATextPart(text=text),),
+            message_id=f"m-{uuid.uuid4().hex[:8]}",
+            task_id=task_id,
+            metadata={"interactive": True} if interactive else {},
+        ).to_dict()
+
+    def a2a_card(request: Request) -> Response:
+        """能力声明。生产里应挂在 ``/.well-known/agent-card.json``。"""
+        gateway.require_scope(request.principal, "chat")
+        _record(meter, request, ok=True)
+        return Response.json(a2a.card.to_dict())
+
+    async def a2a_rpc(request: Request) -> Response:
+        """标准 JSON-RPC 入口：body 原样交给协议核心，不做二次解析。"""
+        gateway.require_scope(request.principal, "chat")
+        # request.body 是原始字节：A2A 的 client 会按 JSON-RPC 发，多解析一次只会多一层出错点
+        text = await a2a.handle_rpc(request.body)
+        if not text:
+            return Response.json({"note": "notification 按规范不回包"})
+        _record(meter, request, ok=True)
+        return Response.json(json.loads(text))
+
+    def a2a_tasks_list(request: Request) -> Response:
+        """列出本进程里见过的任务（面板观测用；生产里这是平台侧的事）。"""
+        gateway.require_scope(request.principal, "chat")
+        context_id = str(request.query.get("context") or "")
+        tasks = (
+            a2a.store.list_by_context(context_id) if context_id else a2a.store.list_all()
+        )
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "context": context_id or None,
+                "count": len(tasks),
+                "tasks": [task.to_dict() for task in tasks],
+                "note": "内存 store 重启即空；生产必须换持久实现",
+            }
+        )
+
+    async def a2a_demo(request: Request) -> Response:
+        """一次跑完整条链路，返回每一步的任务快照。
+
+        四个场景覆盖 A2A 的四条主要路径：短任务直接完成、需要补充输入、取消进行中的
+        任务、以及取消已终态的任务（必须被拒绝）。
+        """
+        gateway.require_scope(request.principal, "chat")
+        payload = _as_object(request.json())
+        scenario = str(payload.get("scenario") or "complete").strip()
+        text = str(payload.get("text") or "把发布顺序讲一遍").strip()
+        if not text:
+            raise _BadRequest("text 不能为空")
+        allowed = {"complete", "interactive", "cancel", "cancel-terminal"}
+        if scenario not in allowed:
+            raise _BadRequest(f"scenario 只能是 {' / '.join(sorted(allowed))}，当前 {scenario!r}")
+
+        steps: list[dict[str, Any]] = []
+
+        def _step(
+            call: str,
+            task: dict[str, Any] | None = None,
+            *,
+            error: str = "",
+            code: int | None = None,
+        ) -> None:
+            item: dict[str, Any] = {"call": call}
+            if task is not None:
+                item["state"] = task["status"]["state"]
+                item["task"] = task
+            if error:
+                item["error"] = error
+            if code is not None:
+                item["code"] = code
+            steps.append(item)
+
+        if scenario == "complete":
+            task = await a2a.handle("message/send", {"message": _a2a_message(text)})
+            _step("message/send", task)
+        elif scenario == "interactive":
+            first = await a2a.handle(
+                "message/send", {"message": _a2a_message(text, interactive=True)}
+            )
+            _step("message/send", first)
+            second = await a2a.handle(
+                "message/send",
+                {"message": _a2a_message("要逐步的", task_id=first["id"])},
+            )
+            _step("message/send（补输入）", second)
+        elif scenario == "cancel":
+            # complete 场景下任务立刻终态，取消不到；这里显式造一个进行中的任务
+            running = A2ATask(
+                id=f"cancel-{uuid.uuid4().hex[:8]}",
+                context_id=f"ctx-{uuid.uuid4().hex[:8]}",
+                status=A2ATaskStatus(A2ATaskState.WORKING),
+            )
+            a2a.store.put(running)
+            _step("tasks/cancel", (await a2a.handle("tasks/cancel", {"id": running.id})))
+        else:  # cancel-terminal
+            done = await a2a.handle("message/send", {"message": _a2a_message(text)})
+            _step("message/send", done)
+            try:
+                await a2a.handle("tasks/cancel", {"id": done["id"]})
+            except JsonRpcError as exc:
+                _step("tasks/cancel", error=exc.message, code=exc.code)
+            else:  # pragma: no cover - 拦住了才说明判断点 8 生效
+                _step("tasks/cancel", error="本应被拒绝却成功了")
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "scenario": scenario,
+                "steps": steps,
+                "note": "A2A 只做服务端：message/stream 与 push notification 不在本批",
+            }
+        )
+
     def connector_inbound(request: Request) -> Response:
         """收一条入站消息。同一个 ``external_id`` 再投一次会得到 ``duplicate=true``。"""
         payload = _as_object(request.json())
@@ -1643,6 +1863,11 @@ def build(
     router.get("/agent/replay/tapes", agent_replay_tapes)
     # A 层：工具调用序列对比（四种分歧各一个场景）
     router.post("/agent/replay/sequence", agent_replay_sequence)
+    # A2A：能力声明 + 标准 JSON-RPC 入口 + 场景化演示（四场景）
+    router.get("/a2a/card", a2a_card)
+    router.post("/a2a/rpc", a2a_rpc)
+    router.get("/a2a/tasks", a2a_tasks_list)
+    router.post("/a2a/demo", a2a_demo)
     # 连接器：入站（幂等）+ 出站（凭证/熔断）+ 复位熔断
     router.post("/connector/inbound", connector_inbound)
     router.post("/connector/send", connector_send)
@@ -1716,6 +1941,7 @@ def build(
         connector=connector,
         events=events,
         tape_store=tape_store,
+        a2a=a2a,
         secret=resolved,
     )
 

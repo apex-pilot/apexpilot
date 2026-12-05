@@ -19,7 +19,7 @@ import json
 import sys
 from typing import IO, Any, Mapping
 
-from .jsonrpc import JsonRpcError, error_response, parse_message
+from ..jsonrpc import JsonRpcError, error_response, parse_message
 from .server import MCPServer
 
 __all__ = ("serve_stdio",)

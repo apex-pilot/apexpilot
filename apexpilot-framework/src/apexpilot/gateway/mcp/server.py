@@ -19,7 +19,7 @@ from apexpilot.agentkit.tool import ToolSpec
 from apexpilot.kernel import Action, ModuleRegistry, PolicyEngine, Principal, ToolRegistry
 from apexpilot.kernel.context import flatten_tool_name
 
-from .jsonrpc import (
+from ..jsonrpc import (
     ERROR_INTERNAL,
     ERROR_INVALID_PARAMS,
     ERROR_METHOD_NOT_FOUND,

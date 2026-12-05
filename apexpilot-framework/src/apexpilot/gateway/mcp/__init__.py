@@ -7,8 +7,8 @@
 
 from __future__ import annotations
 
+from ..jsonrpc import JsonRpcError, error_response, parse_message, response
 from .http import mount_sse, mount_streamable
-from .jsonrpc import JsonRpcError, error_response, parse_message, response
 from .server import LATEST_PROTOCOL_VERSION, PROTOCOL_VERSIONS, MCPServer
 from .stdio import serve_stdio
 
