@@ -31,10 +31,12 @@ from .stores import (
     InterruptStore,
     MemoryCheckpointStore,
     MemoryInterruptStore,
+    PrunableCheckpointStore,
     ResumePlan,
     SqlCheckpointStore,
     SqlInterruptStore,
     plan_resume,
+    prune_with_interrupts,
 )
 
 __all__ = (
@@ -49,10 +51,12 @@ __all__ = (
     "InterruptStore",
     "MemoryCheckpointStore",
     "MemoryInterruptStore",
+    "PrunableCheckpointStore",
     "ResumePlan",
     "SqlCheckpointStore",
     "SqlInterruptStore",
     "plan_resume",
+    "prune_with_interrupts",
     # 错误
     "CheckpointError",
     "UnknownApprovalError",

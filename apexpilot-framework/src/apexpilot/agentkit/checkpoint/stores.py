@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from ...kernel import RelationalStore
 from .errors import (
@@ -31,8 +31,10 @@ __all__ = (
     "MemoryInterruptStore",
     "SqlCheckpointStore",
     "SqlInterruptStore",
+    "PrunableCheckpointStore",
     "ResumePlan",
     "plan_resume",
+    "prune_with_interrupts",
 )
 
 
@@ -49,6 +51,27 @@ class CheckpointStore(Protocol):
 
     def latest(self, thread_id: str) -> Checkpoint:
         """取该线程最新的一个版本；没有抛 :class:`UnknownThreadError`。"""
+
+
+@runtime_checkable
+class PrunableCheckpointStore(Protocol):
+    """能按保留数清理历史的检查点存储。
+
+    独立于 ``CheckpointStore`` 而不是给它加一个方法：宿主可能实现只写不删的
+    存储（比如把检查点归档到对象存储），强行要求 ``prune`` 会让它无法满足协议。
+    调用方按需 ``isinstance(store, PrunableCheckpointStore)`` 判断能力。
+
+    ``protected`` 是「这一版不许删」的判定。清理绝不能只看版本新旧——恢复一次
+    待审批的中断时，要按 ``checkpoint_version`` 把检查点读回来，那个版本被清掉
+    就等于把一条正常审批弄坏了。
+    """
+
+    def prune(
+        self,
+        keep_per_thread: int = 10,
+        *,
+        protected: Callable[[str, int], bool] | None = None,
+    ) -> int: ...
 
 
 @runtime_checkable
@@ -114,6 +137,35 @@ class MemoryCheckpointStore:
             versions = self._by_thread.get(thread_id) or {}
             ordered = tuple(versions[key] for key in sorted(versions))
         return ordered
+
+    def prune(
+        self,
+        keep_per_thread: int = 10,
+        *,
+        protected: Callable[[str, int], bool] | None = None,
+    ) -> int:
+        if keep_per_thread < 1:
+            raise ValueError(
+                f"keep_per_thread 至少为 1，当前为 {keep_per_thread}："
+                "保留 0 个会让 latest() 找不到任何版本，等于把线程删了"
+            )
+        removed = 0
+        with self._lock:
+            for thread_id, versions in list(self._by_thread.items()):
+                if len(versions) <= keep_per_thread:
+                    continue
+                ordered = sorted(versions)
+                keep = set(ordered[-keep_per_thread:])
+                for version in ordered:
+                    if version in keep:
+                        continue
+                    if protected is not None and protected(thread_id, version):
+                        continue
+                    del versions[version]
+                    removed += 1
+                if not versions:
+                    del self._by_thread[thread_id]
+        return removed
 
     def clear(self) -> None:
         with self._lock:
@@ -287,6 +339,44 @@ class SqlCheckpointStore:
         )
         return tuple(_row_to_checkpoint(row) for row in rows)
 
+    def prune(
+        self,
+        keep_per_thread: int = 10,
+        *,
+        protected: Callable[[str, int], bool] | None = None,
+    ) -> int:
+        if keep_per_thread < 1:
+            raise ValueError(
+                f"keep_per_thread 至少为 1，当前为 {keep_per_thread}："
+                "保留 0 个会让 latest() 找不到任何版本，等于把线程删了"
+            )
+        threads = self._store.query(f"SELECT DISTINCT thread_id FROM {self._table}")
+        removed = 0
+        for row in threads:
+            thread_id = str(row["thread_id"])
+            # 分界点：倒序第 keep_per_thread 个版本的号；它和更新的都保留
+            boundary = self._store.query(
+                f"SELECT version FROM {self._table} WHERE thread_id = ?"
+                " ORDER BY version DESC LIMIT 1 OFFSET ?",
+                (thread_id, keep_per_thread - 1),
+            )
+            if not boundary:
+                continue  # 该线程版本数不足 keep_per_thread，一个都不删
+            cutoff = int(boundary[0]["version"])
+            candidates = self._store.query(
+                f"SELECT version FROM {self._table} WHERE thread_id = ? AND version < ?",
+                (thread_id, cutoff),
+            )
+            for item in candidates:
+                version = int(item["version"])
+                if protected is not None and protected(thread_id, version):
+                    continue
+                removed += self._store.execute(
+                    f"DELETE FROM {self._table} WHERE thread_id = ? AND version = ?",
+                    (thread_id, version),
+                )
+        return removed
+
     def clear(self) -> None:
         self._store.execute(f"DELETE FROM {self._table}")
 
@@ -441,6 +531,27 @@ def _row_to_interrupt(row: Any) -> PendingInterrupt:
 
 
 # ---------------------------------------------------------------- 恢复编排
+def prune_with_interrupts(
+    checkpoints: PrunableCheckpointStore,
+    interrupts: InterruptStore,
+    *,
+    keep_per_thread: int = 10,
+) -> int:
+    """清理旧检查点，但跳过还有待审批中断的版本。
+
+    为什么必须跳过：恢复审批时按 ``checkpoint_version`` 把检查点读回来。那个
+    版本一旦被清掉，用户点「同意」只会拿到「查不到检查点」——而这条审批本来
+    完全正常，坏的只是清理策略。这个组合函数存在的唯一理由就是把这条保护默认
+    接上，不让每个调用方各自记得传 ``protected``。
+    """
+    pending = interrupts.pending()
+    frozen = {(record.thread_id, record.checkpoint_version) for record in pending}
+    return checkpoints.prune(
+        keep_per_thread,
+        protected=lambda thread_id, version: (thread_id, version) in frozen,
+    )
+
+
 @dataclass(frozen=True)
 class ResumePlan:
     """一次恢复所需要的一切：检查点 + 触发它的那条审批。"""
