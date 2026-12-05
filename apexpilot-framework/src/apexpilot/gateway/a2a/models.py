@@ -359,6 +359,40 @@ class Task:
             "metadata": dict(self.metadata),
         }
 
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> Task:
+        """``to_dict()`` 的逆，持久化实现用它把库里的一行还原成任务。
+
+        与 ``Message.from_dict`` 对称：有序列化就该有反序列化，否则每个宿主都要自己写
+        一遍，而漏掉某层嵌套的后果很隐蔽——``TaskStatus`` 的 ``__post_init__`` 会兜住
+        ``input-required`` 必须带消息这条，但 ``artifacts`` 或 ``metadata`` 丢了不会报错。
+        """
+        return cls(
+            id=str(raw.get("id") or ""),
+            context_id=str(raw.get("contextId") or ""),
+            status=_status_from_dict(raw.get("status") or {}),
+            history=tuple(Message.from_dict(item) for item in raw.get("history") or ()),
+            artifacts=tuple(_artifact_from_dict(item) for item in raw.get("artifacts") or ()),
+            metadata=raw.get("metadata") or {},
+        )
+
+
+def _artifact_from_dict(raw: Mapping[str, Any]) -> Artifact:
+    return Artifact(
+        name=str(raw.get("name") or ""),
+        parts=tuple(parse_part(item) for item in raw.get("parts") or ()),
+        artifact_id=str(raw.get("artifactId") or ""),
+    )
+
+
+def _status_from_dict(raw: Mapping[str, Any]) -> TaskStatus:
+    message_raw = raw.get("message")
+    return TaskStatus(
+        state=TaskState(str(raw.get("state") or "")),
+        message=Message.from_dict(message_raw) if isinstance(message_raw, Mapping) else None,
+        timestamp=str(raw.get("timestamp") or _now()),
+    )
+
 
 def push_message(task: Task, message: Message) -> Task:
     """把一条消息并入 ``history``（不动状态）。
