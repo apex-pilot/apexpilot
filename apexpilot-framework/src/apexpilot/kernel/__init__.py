@@ -70,6 +70,16 @@ from .graph import (
     Router,
 )
 from .logging import get_logger
+from .metering import (
+    Meter,
+    MeterEntry,
+    MeteringError,
+    Quota,
+    QuotaExceededError,
+    Recorder,
+    UsageEvent,
+    UsageTotal,
+)
 from .module import ModuleManifest, ModuleRegistry, NodeDecl, RouterSpec
 from .policy import Action, Decision, PolicyEngine, PolicyRule, Principal
 from .scheduler import (
@@ -123,6 +133,15 @@ __all__ = (
     "At",
     "Cron",
     "MisfirePolicy",
+    # 用量计量
+    "Meter",
+    "MeterEntry",
+    "MeteringError",
+    "Quota",
+    "QuotaExceededError",
+    "Recorder",
+    "UsageEvent",
+    "UsageTotal",
     "SessionProvider",
     # 事件
     "Event",
