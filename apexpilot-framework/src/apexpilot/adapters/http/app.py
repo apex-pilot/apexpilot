@@ -29,6 +29,11 @@ from ...gateway.auth.errors import (
     MissingCredentialError,
     RateLimitedError,
 )
+from ...gateway.model.errors import (
+    ModelRouteNotFoundError,
+    ModelScopeForbiddenError,
+    QuotaExceededError,
+)
 from .router import Router
 from .types import Request, Response
 
@@ -174,6 +179,17 @@ def map_error(exc: BaseException) -> Response:
             str(exc),
             headers={"retry-after": f"{exc.retry_after:.2f}"},
         )
+    if isinstance(exc, ModelRouteNotFoundError):
+        return Response.error(404, "model_not_found", str(exc))
+    if isinstance(exc, ModelScopeForbiddenError):
+        return Response.error(403, "forbidden", str(exc))
+    if isinstance(exc, QuotaExceededError):
+        # 累计口径的 retry_after 是 None：永远不恢复，给个 Retry-After 只会诱导
+        # 调用方无意义地重试
+        headers = (
+            {"retry-after": f"{exc.retry_after:.2f}"} if exc.retry_after is not None else {}
+        )
+        return Response.error(429, "quota_exceeded", str(exc), headers=headers)
     return Response.error(500, "internal_error", "内部错误")
 
 
