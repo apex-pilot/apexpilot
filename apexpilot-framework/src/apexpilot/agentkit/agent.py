@@ -27,6 +27,7 @@ from typing import Any, AsyncIterator, Iterable, Mapping, Optional
 
 from .message import Message, Role, ToolCall
 from .model import ModelProvider, Usage
+from .sandbox import Sandbox, SandboxError
 from .tool import ToolResult, ToolSpec
 
 __all__ = (
@@ -167,6 +168,9 @@ class Agent:
     tools: tuple[ToolSpec, ...] = ()
     limits: AgentLimits = field(default_factory=AgentLimits)
     memory: MemoryPolicy = field(default_factory=MemoryPolicy)
+    #: 工具执行器。``None``（默认）= 旧行为：直接在进程内调 ``spec.ainvoke``。
+    #: 要隔离就显式注入 ``InProcessSandbox`` / ``SubprocessSandbox`` / 宿主实现。
+    sandbox: Optional[Sandbox] = None
     # 索引由构造期算好：模型回传的是扁平名，运行时不该再遍历工具列表
     _by_flat: Mapping[str, ToolSpec] = field(default_factory=dict, repr=False, compare=False)
     _by_id: Mapping[str, ToolSpec] = field(default_factory=dict, repr=False, compare=False)
@@ -372,6 +376,20 @@ class Agent:
                 arguments=dict(call.arguments),
                 tool_call_id=call.id,
             )
+        if self.sandbox is not None:
+            # 沙箱拒绝（不可跨进程、限额配置错）也是「这次调用没成」，不该让整条
+            # 执行链崩掉：回填给模型，它通常能换个工具或换个参数重试。
+            try:
+                return await self.sandbox.execute(
+                    spec, call.arguments, tool_call_id=call.id
+                )
+            except SandboxError as exc:
+                return ToolResult(
+                    ok=False,
+                    error=f"沙箱拒绝执行：{exc}",
+                    arguments=dict(call.arguments),
+                    tool_call_id=call.id,
+                )
         return await spec.ainvoke(call.arguments, tool_call_id=call.id)
 
 

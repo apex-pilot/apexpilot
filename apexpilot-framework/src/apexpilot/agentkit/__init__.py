@@ -46,6 +46,16 @@ from .model import (
     ModelTimeoutError,
     Usage,
 )
+from .sandbox import (
+    Enforced,
+    InProcessSandbox,
+    IsolationLevel,
+    Limits,
+    Sandbox,
+    SandboxError,
+    SandboxRegistry,
+    SubprocessSandbox,
+)
 from .tool import (
     ToolArgumentError,
     ToolError,
@@ -100,4 +110,13 @@ __all__ = (
     "register_tools",
     "build_schema",
     "validate_arguments",
+    # 沙箱（可替换的工具执行边界）
+    "Sandbox",
+    "SandboxError",
+    "SandboxRegistry",
+    "InProcessSandbox",
+    "SubprocessSandbox",
+    "Limits",
+    "Enforced",
+    "IsolationLevel",
 )

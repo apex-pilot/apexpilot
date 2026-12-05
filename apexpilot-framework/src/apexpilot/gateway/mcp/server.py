@@ -14,6 +14,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
+from apexpilot.agentkit.sandbox import Sandbox, SandboxError
 from apexpilot.agentkit.tool import ToolSpec
 from apexpilot.kernel import Action, ModuleRegistry, PolicyEngine, Principal, ToolRegistry
 from apexpilot.kernel.context import flatten_tool_name
@@ -67,6 +68,8 @@ class MCPServer:
     :param modules: 模块注册表，取 ``McpExposure`` 白名单。
     :param registry: 工具注册表，执行时用（也用于校验「声明的工具确实存在」）。
     :param policy: 可选。装配了就按 ``Action(tool_id, "call", ...)`` 判定。
+    :param sandbox: 可选。装配了就走它执行工具（隔离边界由实现决定，
+        ``capabilities()`` 如实报告实际防住了什么）；不装配则直接 ``spec.ainvoke``。
     """
 
     __slots__ = (
@@ -76,6 +79,7 @@ class MCPServer:
         "_modules",
         "_policy",
         "_registry",
+        "_sandbox",
         "_server_name",
         "_server_version",
         "_specs",
@@ -89,6 +93,7 @@ class MCPServer:
         modules: ModuleRegistry,
         registry: ToolRegistry,
         policy: PolicyEngine | None = None,
+        sandbox: Sandbox | None = None,
         server_name: str = "apexpilot",
         server_version: str = "0.1.0",
         instructions: str | None = None,
@@ -97,6 +102,7 @@ class MCPServer:
         self._modules = modules
         self._registry = registry
         self._policy = policy
+        self._sandbox = sandbox
         self._server_name = server_name
         self._server_version = server_version
         self._instructions = instructions
@@ -280,7 +286,18 @@ class MCPServer:
                     "isError": True,
                 }
 
-        result = await item.spec.ainvoke(arguments)
+        if self._sandbox is not None:
+            # 沙箱拒绝（工具不可跨进程、限额配错）属于「业务上不允许」，
+            # 用 isError 而不是 JSON-RPC error——后者是「你调错了协议」。
+            try:
+                result = await self._sandbox.execute(item.spec, arguments)
+            except SandboxError as exc:
+                return {
+                    "content": [{"type": "text", "text": f"沙箱拒绝执行：{exc}"}],
+                    "isError": True,
+                }
+        else:
+            result = await item.spec.ainvoke(arguments)
         if result.ok:
             return {
                 "content": [{"type": "text", "text": _to_text(result.value)}],

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -28,6 +29,7 @@ from apexpilot.adapters.memory import InMemoryStore
 from apexpilot.adapters.vector import MemoryVectorStore
 from apexpilot.agentkit.message import Message
 from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
+from apexpilot.agentkit.sandbox import SandboxError, SandboxRegistry
 from apexpilot.agentkit.tool import register_tools, tool
 from apexpilot.gateway.auth import AuthGateway, HmacTokenVerifier, RateLimit, sign_token
 from apexpilot.gateway.mcp import MCPServer, mount_sse, mount_streamable
@@ -115,6 +117,8 @@ class DemoBundle:
     meter: Meter
     models: ModelGateway
     router: Router
+    #: 沙箱实现的名字表。内置 inprocess / subprocess，Docker / microVM 由宿主注册。
+    sandboxes: SandboxRegistry
     secret: str
 
 
@@ -268,6 +272,11 @@ def build(
         server_name="apexpilot-demo",
         instructions="demo 工具：echo 回显文本，now 返回服务器时间",
     )
+
+    # 沙箱实现的名字表。demo 只装了内置两项（inprocess / subprocess）；
+    # 宿主在这里 register 自己的 Docker / microVM —— SDK 不内置它们，
+    # 那两者都要求外部守护进程与镜像，做进 SDK 就把「零依赖可嵌入」变成假的
+    sandboxes = SandboxRegistry()
 
     router = Router()
 
@@ -628,6 +637,58 @@ def build(
             }
         )
 
+    async def sandboxes_capabilities(request: Request) -> Response:
+        """各沙箱实现**实际**防住了什么。
+
+        换实现之后这是上层唯一的依据：四个实现的 ``execute()`` 签名一模一样，
+        但子进程做不到网络隔离、macOS 连内存上限都设不上。只报「配了沙箱」
+        等于让调用方去猜。
+        """
+        _record(meter, request, ok=True)
+        payload: list[dict[str, Any]] = []
+        for name in sandboxes.names():
+            caps = sandboxes.resolve(name).capabilities()
+            payload.append(
+                {
+                    "name": name,
+                    "isolation": str(caps.isolation),
+                    "summary": caps.summary(),
+                    "enforced": {
+                        "cpu_seconds": caps.cpu_seconds,
+                        "wall_seconds": caps.wall_seconds,
+                        "memory_bytes": caps.memory_bytes,
+                        "max_output_bytes": caps.max_output_bytes,
+                        "max_file_bytes": caps.max_file_bytes,
+                        "max_processes": caps.max_processes,
+                        "network_isolated": caps.network_isolated,
+                        "filesystem_isolated": caps.filesystem_isolated,
+                    },
+                    "notes": list(caps.notes),
+                }
+            )
+        return Response.json({"sandboxes": payload})
+
+    async def sandbox_probe(request: Request) -> Response:
+        """实测一次跨进程：subprocess 把 demo.echo 搬到另一个进程里跑。"""
+        _record(meter, request, ok=True)
+        sandbox = sandboxes.resolve("subprocess")
+        started = time.perf_counter()
+        try:
+            result = await sandbox.execute(demo_echo, {"text": "从另一个进程回来"})
+        except SandboxError as exc:
+            return Response.json(
+                {"sandbox": sandbox.name, "ok": False, "error": f"沙箱拒绝执行：{exc}"}
+            )
+        return Response.json(
+            {
+                "sandbox": sandbox.name,
+                "ok": result.ok,
+                "value": result.value,
+                "error": result.error,
+                "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+            }
+        )
+
     def admin_panel(request: Request) -> Response:
         """一条受 admin scope 保护的路由：没 scope 就是 403，用来演示策略真的在拦。
 
@@ -687,6 +748,9 @@ def build(
     router.add("DELETE", "/memory/{kind}/{key}", memory_forget)
     router.post("/policy/check", policy_check)
     router.get("/policy/tenant", policy_tenant)
+    # 沙箱：能力矩阵（GET，无副作用）+ 实测跨进程（POST）
+    router.get("/sandbox", sandboxes_capabilities)
+    router.post("/sandbox/probe", sandbox_probe)
     router.get("/admin/panel", admin_panel)
     # MCP 三种传输：Streamable（新一代，推荐）与旧版 HTTP+SSE 并存
     mount_streamable(router, mcp, path="/mcp")
@@ -703,6 +767,7 @@ def build(
             "models": models,
             "knowledge": knowledge,
             "memory": memory,
+            "sandboxes": sandboxes,
         },
         # demo 自己的参数错误映射成 400；不映射的话会落到默认的 500——
         # 「客户端传错了」和「服务端炸了」是两回事，混在一起会让排障方向完全错
@@ -719,6 +784,7 @@ def build(
         meter=meter,
         models=models,
         router=router,
+        sandboxes=sandboxes,
         secret=resolved,
     )
 
