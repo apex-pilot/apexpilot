@@ -65,7 +65,7 @@ SKIP_INSTALL=1 ./scripts/ci.sh     # 只跑 lint + 测试
 
 未开始：`agentkit/{prompt,state,graph,memory}` / `gateway` 其余 8 个接入包 / `adapters`。
 
-`modules`：`schedule`（定时任务管理：任务定义持久化 + 执行记录 + 重启恢复）。
+`modules`：`schedule`（定时任务管理：任务定义持久化 + 执行记录 + 重启恢复）；`app`（多 agent 编排：`app.agent` 图节点 + `app.supervisor` 动态调度 + `app.planner`/`app.aggregate` 任务分解与汇总 + `app.group` 角色协作，四种编排共用 engine 的检查点/流式/审批）。
 
 `gateway`：`tool_bridge`（HTTP 接口 → 工具：白名单策略 + 凭证注入 + 超时/重试 + 六类失败语义 + 观测回调；W-1~W-6 网关最小合格集，限流留待后续）。
 
