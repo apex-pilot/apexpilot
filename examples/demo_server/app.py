@@ -20,6 +20,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -40,9 +41,10 @@ from apexpilot.adapters.http import (
 from apexpilot.adapters.memory import InMemoryStore
 from apexpilot.adapters.session import PooledSessionProvider, SessionPoolError
 from apexpilot.adapters.vector import MemoryVectorStore
+from apexpilot.agentkit import Agent, AgentBudgetExceededError, AgentInputError, AgentLimits
 from apexpilot.agentkit.compress import SUMMARY_PREFIX, SummaryCache, compress_history
-from apexpilot.agentkit.message import Message, ToolCall
-from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
+from apexpilot.agentkit.message import Message, Role, ToolCall
+from apexpilot.agentkit.model import BaseModelProvider, ModelCapabilities, ModelChunk, Usage
 from apexpilot.agentkit.recall import recall_relevant
 from apexpilot.agentkit.replay import (
     TAPE_SCHEMA_VERSION,
@@ -256,6 +258,9 @@ class DemoBundle:
     tape_store: FileTapeStore
     #: A2A 服务端（协议核心 + 三个 JSON-RPC 方法；不做客户端）
     a2a: A2AServer
+    #: 单 Agent：模型是「先调工具」的假供应商，工具是真函数，
+    #: 所以面板点一次能走完 tool_call → tool_result → final
+    agent: Agent
     secret: str
 
 
@@ -369,6 +374,62 @@ class _EchoProvider(BaseModelProvider):
                 ),
                 finish_reason="stop" if last else None,
             )
+
+
+class _ToolFirstProvider(BaseModelProvider):
+    """先发起一次工具调用、拿到结果再作答的假模型。
+
+    职责只有一个：让 Agent 的 ``tool_call → tool_result → final`` 三条路径在 demo 里
+    被**真实驱动**。不做推理，也不模拟任何供应商的 HTTP 协议（那是适配器的事）。
+
+    判断「第几轮」用历史里有没有 ``role=tool``，不用计数器：计数器会在并发点击时
+    串台，而历史是每次调用的入参，天然自带上下文。
+    """
+
+    def __init__(self, model_id: str, *, tool_id: str, arguments: dict[str, Any]) -> None:
+        self._model_id = model_id
+        self._tool_id = tool_id
+        self._arguments = dict(arguments)
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        # 基类默认「不支持工具」；这台假模型要发起调用，必须如实覆写，
+        # 否则 Agent 把 tools 传下来时会被能力校验直接拒掉
+        return ModelCapabilities(supports_tools=True)
+
+    async def _astream(self, messages, *, tools=(), **options) -> Any:
+        tool_message = next((m for m in reversed(messages) if m.role is Role.TOOL), None)
+        if tool_message is None:
+            # 第一轮只发起调用、不给文本：模型同时给文本和调用时，多数实现会
+            # 把文本当最终答复而丢掉调用
+            yield ModelChunk(
+                delta_tool_calls=(
+                    ToolCall(
+                        id="call-demo-1",
+                        name=self._tool_id,
+                        arguments=dict(self._arguments),
+                    ),
+                ),
+                finish_reason="tool_calls",
+            )
+            return
+        answer = f"[demo/agent] 工具返回：{tool_message.text}"
+        for start in range(0, len(answer), 12):
+            yield ModelChunk(delta_text=answer[start : start + 12])
+        yield ModelChunk(
+            usage=Usage(input_tokens=24, output_tokens=len(answer)),
+            finish_reason="stop",
+        )
+
+
+@tool(id="demo.clock")
+def demo_clock() -> str:
+    """返回服务端当前的 UTC 时间（RFC 3339）。"""
+    return datetime.now(UTC).isoformat()
 
 
 class _DemoSession:
@@ -525,6 +586,15 @@ def build(
     # A2A：服务端侧。executor 真调一次模型，所以面板上的 artifact 是模型真产出的
     a2a = A2AServer(
         card=DEMO_AGENT_CARD, executor=_A2ATaskExecutor(_EchoProvider("demo/a2a"))
+    )
+    # 单 Agent。模型是假的（发起一次工具调用就够），但执行链是真的：
+    # 工具由 Agent 自己解析、执行、把结果回灌给模型，再拿最终答复。
+    agent_demo = Agent(
+        name="demo-agent",
+        instructions="你是 demo 智能体：先用 demo.clock 查到当前时间，再用一句话回答用户。",
+        model=_ToolFirstProvider("demo/agent", tool_id="demo.clock", arguments={}),
+        tools=(demo_clock,),
+        limits=AgentLimits(max_steps=4),
     )
 
     # 会话池：真池，不是数组模拟。``max_size=2`` + ``acquire_timeout=0.2`` 让
@@ -1734,6 +1804,52 @@ def build(
             }
         )
 
+    # ------------------------------------------------------------ 单 Agent 运行
+    #
+    # 与 /model/invoke 的区别：这里走完整执行链——模型发起工具调用、Agent 解析并执行、
+    # 结果回灌、模型给出最终答复。面板要看的「几轮、调了哪个工具、每轮多少 token」
+    # 只有真跑一遍才存在，直接回显给不出来。
+    async def agent_run(request: Request) -> Response:
+        gateway.require_scope(request.principal, "chat")
+        payload = _as_object(request.json())
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            raise _BadRequest("text 不能为空：给 agent 一句话它才有活可干")
+        agent = agent_demo
+        limit = payload.get("max_steps")
+        if limit is not None:
+            if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+                raise _BadRequest(f"max_steps 必须是正整数，收到 {limit!r}")
+            # 只改本次预算，不动共享实例：面板点一次不该影响下一次
+            agent = replace(agent_demo, limits=AgentLimits(max_steps=limit))
+        result = await agent.run([Message.user(text)])
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "text": result.message.text,
+                "steps": result.steps,
+                "usage": {
+                    "input": result.usage.input_tokens,
+                    "output": result.usage.output_tokens,
+                    "total": result.usage.total_tokens,
+                },
+                "tools": [
+                    {
+                        "call_id": item.tool_call_id,
+                        "ok": item.ok,
+                        "value": item.value,
+                        "error": item.error,
+                    }
+                    for item in result.tool_results
+                ],
+                "events": [
+                    {"type": event.type.value, "step": event.step, "text": event.text}
+                    for event in result.events
+                ],
+                "note": "模型是 demo 的假供应商：先发起一次工具调用，再据结果作答",
+            }
+        )
+
     def connector_inbound(request: Request) -> Response:
         """收一条入站消息。同一个 ``external_id`` 再投一次会得到 ``duplicate=true``。"""
         payload = _as_object(request.json())
@@ -1855,6 +1971,7 @@ def build(
     router.post("/session/borrow", session_borrow)
     router.post("/session/burst", session_burst)
     # 上下文压缩：真跑 compress_history（含降级与缓存）
+    router.post("/agent/run", agent_run)
     router.post("/agent/compress", agent_compress)
     # 检索式注入：真跑 recall_relevant（换个 query 命中另一条）
     router.post("/agent/recall", agent_recall)
@@ -1942,6 +2059,7 @@ def build(
         events=events,
         tape_store=tape_store,
         a2a=a2a,
+        agent=agent_demo,
         secret=resolved,
     )
 
@@ -2144,6 +2262,12 @@ def _map_demo_error(exc: BaseException) -> Response:
         return Response.error(400, "bad_request", str(exc))
     # 执行重放的未命中：是「这条请求不在 tape 里」（请求与固件不匹配），不是服务端故障。
     # 映射成 400 而不是 500：调用方需要看到「去重录一条」，而 500 会把人引向查日志。
+    # 预算不够 / 入参不合法：都是「调用方给的参数不合适」，不是服务端故障。
+    # 500 会把人引向查日志，而这里该做的是调大 max_steps 或修输入
+    if isinstance(exc, AgentBudgetExceededError):
+        return Response.error(400, "AGENT_BUDGET_EXCEEDED", str(exc))
+    if isinstance(exc, AgentInputError):
+        return Response.error(400, "AGENT_INPUT_INVALID", str(exc))
     if isinstance(exc, TapeMissError):
         return Response.error(400, "TAPE_MISS", str(exc))
     return map_error(exc)

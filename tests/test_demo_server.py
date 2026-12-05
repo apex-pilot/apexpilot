@@ -1360,3 +1360,83 @@ def test_a2a_needs_chat_scope() -> None:
     )
 
     assert status == 403
+
+
+# ---------------------------------------------------------------- 单 Agent 运行
+def test_agent_run_walks_tool_call_then_final() -> None:
+    """一次 run 必须真的把工具调用走完：调一次工具、拿结果、再给最终答复。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/agent/run",
+        headers={"authorization": f"Bearer {token}"},
+        body={"text": "现在几点？"},
+    )
+
+    assert status == 200
+    # 第一轮发起调用、第二轮据结果作答
+    assert payload["steps"] == 2
+    assert len(payload["tools"]) == 1
+    assert payload["tools"][0]["ok"] is True
+    assert payload["tools"][0]["call_id"] == "call-demo-1"
+    assert payload["text"].startswith("[demo/agent] 工具返回：")
+    # 工具真执行了：回灌的内容是 RFC3339 时间，不是空串
+    assert "T" in str(payload["tools"][0]["value"])
+
+    kinds = [event["type"] for event in payload["events"]]
+    # 每轮都以 model_start 开头，最后一条是 final
+    assert kinds[0] == "model_start"
+    assert "tool_call" in kinds
+    assert "tool_result" in kinds
+    assert kinds[-1] == "final"
+    # usage 按轮计量，两轮各一份
+    assert payload["usage"]["total"] > 0
+
+
+def test_agent_run_budget_is_per_request() -> None:
+    """max_steps=1 只够发起调用、不够拿最终答复，必须报错而不是静默返回半截。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/agent/run",
+        headers={"authorization": f"Bearer {token}"},
+        body={"text": "现在几点？", "max_steps": 1},
+    )
+
+    assert status == 400
+    error = payload["error"] if isinstance(payload.get("error"), dict) else payload
+    assert error["code"] == "AGENT_BUDGET_EXCEEDED"
+    assert "1 轮内未收敛" in error["message"]
+
+    # 上一次的失败不该污染下一次：默认预算仍是 4
+    status, _, payload = client.request(
+        "POST",
+        "/agent/run",
+        headers={"authorization": f"Bearer {token}"},
+        body={"text": "现在几点？"},
+    )
+    assert status == 200
+    assert payload["steps"] == 2
+
+
+def test_agent_run_needs_chat_scope_and_text() -> None:
+    client, _ = make_client()
+    other = login(client, scopes=["admin"])
+
+    status, _, _ = client.request(
+        "POST",
+        "/agent/run",
+        headers={"authorization": f"Bearer {other}"},
+        body={"text": "hi"},
+    )
+    assert status == 403
+
+    token = login(client)
+    status, _, _ = client.request(
+        "POST", "/agent/run", headers={"authorization": f"Bearer {token}"}, body={"text": "  "}
+    )
+    assert status == 400
