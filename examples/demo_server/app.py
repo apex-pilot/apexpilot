@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import os
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -36,7 +37,17 @@ from apexpilot.gateway.model import (
     StaticQuotaPolicy,
     grant_with,
 )
-from apexpilot.kernel import MemoryError, MemoryScope, Meter
+from apexpilot.kernel import (
+    Action,
+    AppContext,
+    MemoryError,
+    MemoryScope,
+    Meter,
+    PolicyEngine,
+    Principal,
+    Settings,
+)
+from apexpilot.kernel.policy_rules import DenyAnonymous, RequireScope, TenantMatch
 from apexpilot.modules.knowledge import (
     ChunkingError,
     Document,
@@ -62,6 +73,8 @@ class DemoBundle:
     gateway: AuthGateway
     knowledge: KnowledgeBase
     memory: MemoryService
+    policy: PolicyEngine
+    ctx: AppContext
     meter: Meter
     models: ModelGateway
     router: Router
@@ -70,6 +83,19 @@ class DemoBundle:
 
 class _BadRequest(Exception):
     """demo 内部的参数错误，由 handler 自己翻译成 400。"""
+
+
+class _Forbidden(Exception):
+    """策略拒绝了这次操作，由 handler 翻译成 403。
+
+    单独一类而不是复用 ``gateway`` 的 scope 异常：这里的拒绝可能来自任意规则
+    （匿名 / scope / 租户归属），而理由文本由规则给出，不该被截成一句「无权限」。
+    """
+
+
+def _principal_of(request: Request) -> Principal:
+    """取当前请求的发起方。未携带凭证时 ``Request.principal`` 已是一个匿名主体。"""
+    return request.principal
 
 
 class _EchoProvider(BaseModelProvider):
@@ -178,6 +204,22 @@ def build(
         embeddings=HashingEmbedding(dim=256),
         vectors=MemoryVectorStore(),
     )
+
+    # 策略：三规则组合演示「与」语义。admin 路由用它挡，/policy/check 也用它。
+    policy = PolicyEngine("demo")
+    policy.add_rule(DenyAnonymous())
+    policy.add_rule(RequireScope("admin"))
+    policy.add_rule(TenantMatch())
+
+    # AppContext 只为验证 Q-12 的 tenant_key：isolation 可由环境变量切到 shared，
+    # 切过去后 /policy/tenant 就会返回主体租户而不是 app_id
+    isolation = (os.environ.get("APEX_DEMO_ISOLATION") or "isolated").strip().lower()
+    settings = Settings(
+        app_name="apexpilot-demo",
+        isolation=isolation,
+        tenant_isolation="app_managed" if isolation == "shared" else None,
+    ).validate()
+    app_ctx = AppContext(app_id="apexpilot-demo", settings=settings)
 
     router = Router()
 
@@ -487,6 +529,77 @@ def build(
         _record(meter, request, ok=True)
         return Response.json({"removed": removed})
 
+    def policy_check(request: Request) -> Response:
+        """演示三规则的判定：匿名 → scope → 租户归属。"""
+        payload = _as_object(request.json())
+        principal = _principal_of(request)
+        action = Action(
+            resource=str(payload.get("resource") or "order"),
+            verb=str(payload.get("verb") or "read"),
+            context=(
+                {"resource_tenant": payload["resource_tenant"]}
+                if "resource_tenant" in payload
+                else {}
+            ),
+        )
+        decision = policy.evaluate(principal, action)
+        _record(meter, request, ok=decision.allowed)
+        return Response.json(
+            {
+                "allowed": decision.allowed,
+                "policy": decision.policy_name,
+                "reason": decision.reason,
+                "principal": {
+                    "subject": principal.subject_id,
+                    "tenant": principal.tenant_id,
+                    "scopes": sorted(principal.scopes),
+                    "anonymous": principal.is_anonymous,
+                },
+            }
+        )
+
+    def policy_tenant(request: Request) -> Response:
+        """演示 Q-12 的 tenant_key：isolated 返回 app_id，shared 返回主体租户。"""
+        principal = _principal_of(request)
+        _record(meter, request, ok=True)
+        try:
+            key = app_ctx.tenant_key(None if principal.is_anonymous else principal)
+        except Exception as exc:  # shared 下没 principal 时 AppStateError
+            return Response.json(
+                {
+                    "isolation": app_ctx.isolation,
+                    "tenant_key": None,
+                    "error": str(exc),
+                }
+            )
+        return Response.json(
+            {
+                "isolation": app_ctx.isolation,
+                "tenant_key": key,
+                "subject": principal.subject_id,
+            }
+        )
+
+    def admin_panel(request: Request) -> Response:
+        """一条受 admin scope 保护的路由：没 scope 就是 403，用来演示策略真的在拦。
+
+        Action 带上本主体的租户：admin 面板也是「属于某个租户的资源」，
+        不填就会先被 ``TenantMatch`` 拒——那条规则拒的是「没声明归属」，
+        而不是「你没权限」，两者在运维上指向完全不同的处理。
+        """
+        principal = _principal_of(request)
+        action = Action(
+            "admin",
+            "read",
+            {"resource_tenant": principal.tenant_id} if principal.tenant_id else {},
+        )
+        decision = policy.evaluate(principal, action)
+        if not decision.allowed:
+            _record(meter, request, ok=False)
+            raise _Forbidden(decision.reason)
+        _record(meter, request, ok=True)
+        return Response.json({"ok": True, "policy": decision.policy_name})
+
     def knowledge_stats(request: Request) -> Response:
         stats = knowledge.stats()
         _record(meter, request, ok=True)
@@ -524,6 +637,9 @@ def build(
     # Router 只给 get/post 便捷方法，其余方法走 add——为 DELETE 加个便捷方法
     # 只服务一个调用点，不值得往公开 API 里塞
     router.add("DELETE", "/memory/{kind}/{key}", memory_forget)
+    router.post("/policy/check", policy_check)
+    router.get("/policy/tenant", policy_tenant)
+    router.get("/admin/panel", admin_panel)
 
     app = create_asgi_app(
         router=router,
@@ -546,6 +662,8 @@ def build(
         gateway=gateway,
         knowledge=knowledge,
         memory=memory,
+        policy=policy,
+        ctx=app_ctx,
         meter=meter,
         models=models,
         router=router,
@@ -653,6 +771,10 @@ def _record(meter: Meter, request: Request, *, ok: bool) -> None:
 def _map_demo_error(exc: BaseException) -> Response:
     if isinstance(exc, _BadRequest):
         return Response.error(400, "bad_request", str(exc))
+    # 策略拒绝是「你无权做这件事」，不是「你传错了」——404/400 会让调用方
+    # 去查参数，而实际需要的是去申请权限
+    if isinstance(exc, _Forbidden):
+        return Response.error(403, "forbidden", str(exc))
     # 知识库这两类是「调用方传错了」：切分参数非法、查询为空。映射在 demo 而不是
     # adapters/http —— 那是通用 HTTP 层（L0），不该认识业务模块的错误类型
     if isinstance(exc, (ChunkingError, EmptyQueryError)):

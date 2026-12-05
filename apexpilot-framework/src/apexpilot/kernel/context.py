@@ -45,11 +45,11 @@ import re
 import threading
 from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
-from .errors import DuplicateToolError, ToolNotFoundError
+from .errors import AppStateError, DuplicateToolError, ToolNotFoundError
 from .event import EventBus
 from .logging import get_logger
 from .module import ModuleRegistry
-from .policy import PolicyEngine
+from .policy import PolicyEngine, Principal
 from .scheduler import Scheduler
 from .settings import Settings
 from .trace import Metrics, Tracer
@@ -414,6 +414,41 @@ class AppContext:
     def settings(self) -> Settings:
         """本实例的不可变配置。"""
         return self._settings
+
+    # ------------------------------------------------------------ 租户拓扑（Q-12）
+    @property
+    def isolation(self) -> str:
+        """当前 app 的租户拓扑：``isolated`` 或 ``shared``。"""
+        return self._settings.isolation.strip().lower()
+
+    def tenant_key(self, principal: Principal | None = None) -> str:
+        """取当前请求的分域键：``shared`` 用主体租户，``isolated`` 用 app_id。
+
+        这是 Q-12 两种拓扑的收敛点——业务代码不必写 ``if isolation == "shared"``：
+        ``shared`` 下的那个分支会出现在几十个地方，而漏写一处就是串数据。
+        收敛成一个函数后，「漏写」不可能发生。::
+
+            scope = MemoryScope("tenant", ctx.tenant_key(principal))
+
+        :param principal: 当前请求的发起方；``isolated`` 拓扑下不传也行
+
+        **``shared`` 下不返回空串**：空串会变成一张所有租户共享的表，那是这种
+        设计能造成的最坏结果。宁可直接报错。
+        """
+        if self.isolation != "shared":
+            return self._app_id
+        if principal is None:
+            raise AppStateError(
+                "isolation=shared 时 tenant_key() 必须传入 principal："
+                "租户来自请求身份，app 级上下文里没有这个信息"
+            )
+        tenant_id = principal.tenant_id
+        if not tenant_id or not tenant_id.strip():
+            raise AppStateError(
+                f"主体 {principal.subject_id} 没有 tenant_id，无法定位租户分域："
+                "shared 拓扑下这必须由认证层保证，不能退回空串"
+            )
+        return tenant_id.strip()
 
     # ------------------------------------------------------------------ 展示
     def describe(self) -> dict[str, Any]:

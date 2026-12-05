@@ -93,6 +93,15 @@ from .metering import (
 )
 from .module import ModuleManifest, ModuleRegistry, NodeDecl, RouterSpec
 from .policy import Action, Decision, PolicyEngine, PolicyRule, Principal
+from .policy_rules import (
+    AllowAll,
+    DenyAll,
+    DenyAnonymous,
+    RequireAnyScope,
+    RequireScope,
+    RequireTenant,
+    TenantMatch,
+)
 from .scheduler import (
     At,
     Cron,
@@ -103,7 +112,7 @@ from .scheduler import (
     Schedule,
     Scheduler,
 )
-from .settings import Settings
+from .settings import TENANT_ISOLATION_APP_MANAGED, VALID_ISOLATIONS, Settings
 from .storage import (
     FileStore,
     ObjectStore,
@@ -183,6 +192,17 @@ __all__ = (
     "Decision",
     "PolicyRule",
     "PolicyEngine",
+    # 内置策略规则（Q-12 的运行时落点）
+    "RequireScope",
+    "RequireAnyScope",
+    "DenyAnonymous",
+    "RequireTenant",
+    "TenantMatch",
+    "AllowAll",
+    "DenyAll",
+    # 租户拓扑（Q-12）
+    "VALID_ISOLATIONS",
+    "TENANT_ISOLATION_APP_MANAGED",
     # 图结构
     "NodeSpec",
     "EdgeSpec",

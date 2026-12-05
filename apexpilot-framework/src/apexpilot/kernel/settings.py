@@ -27,6 +27,20 @@ __all__ = ("Settings", "SettingsError", "VALID_ENVS", "ENV_PREFIX")
 #: 合法的运行环境取值。
 VALID_ENVS: tuple[str, ...] = ("dev", "test", "prod")
 
+#: 合法的租户拓扑（Q-12 裁决）。
+#:
+#: - ``isolated``：一租户一 app 实例，租户边界即 app 边界（默认，面向企业内应用）
+#: - ``shared``：一实例服务多租户，租户隔离由宿主自管（面向 C 端智能体平台）
+VALID_ISOLATIONS: tuple[str, ...] = ("isolated", "shared")
+
+#: ``isolation="shared"`` 时必须显式声明的租户隔离归属。
+#:
+#: 这不是形式主义：``shared`` 意味着「一个实例服务多个租户」，而 SDK 不承诺往裸
+#: SQL 自动注入租户条件（Q-12）。既然自动隔离做不到，就必须让装配的人用一个显式
+#: 字段承认「租户隔离由我自己负责」——那个字段是这句话的书面凭证，出现在 code
+#: review 里比一句口头约定有用。
+TENANT_ISOLATION_APP_MANAGED: str = "app_managed"
+
 #: ``from_env()`` 默认读取的环境变量前缀。
 ENV_PREFIX: str = "APEXPILOT_"
 
@@ -81,6 +95,10 @@ class Settings:
     log_level: str = "INFO"
     abi_version: str = "1.0"
     db_url: Optional[str] = None
+    #: 租户拓扑：``isolated``（默认）或 ``shared``（Q-12）
+    isolation: str = "isolated"
+    #: ``isolation="shared"`` 时必须为 ``"app_managed"``；``isolated`` 时必须为空
+    tenant_isolation: Optional[str] = None
 
     # ------------------------------------------------------------------ 校验
     def validate(self) -> "Settings":
@@ -111,9 +129,53 @@ class Settings:
         ):
             problems.append("db_url 为 None 表示无 DB 启动；显式传入时不能为空串")
 
+        problems.extend(self._check_isolation())
+
         if problems:
             raise SettingsError("Settings 校验失败：" + "；".join(problems))
         return self
+
+    def _check_isolation(self) -> list[str]:
+        """校验 Q-12 的两种租户拓扑。
+
+        三条规则：
+
+        1. ``isolation`` 必须是 ``isolated`` / ``shared``；
+        2. ``shared`` 必须显式声明 ``tenant_isolation="app_managed"``——SDK 不承诺
+           往裸 SQL 自动注入租户条件，那就得让装配的人签字承认这件事；
+        3. ``isolated`` 不允许声明 ``tenant_isolation``——那是矛盾配置
+           （isolated 下租户就是 app 本身，没有「app 自管租户」这回事）。
+        """
+        problems: list[str] = []
+        isolation = self.isolation.strip().lower() if isinstance(self.isolation, str) else ""
+        if isolation not in VALID_ISOLATIONS:
+            problems.append(
+                f"isolation 必须是 {VALID_ISOLATIONS} 之一，当前为 {self.isolation!r}"
+            )
+            return problems
+
+        declared = self.tenant_isolation
+        if isolation == "shared":
+            if declared is None:
+                problems.append(
+                    "isolation=shared 必须显式声明 tenant_isolation="
+                    f"{TENANT_ISOLATION_APP_MANAGED!r}：SDK 不承诺自动注入租户条件，"
+                    "需要装配方明确承认「租户隔离由我自己负责」"
+                )
+            elif (
+                not isinstance(declared, str)
+                or declared.strip().lower() != TENANT_ISOLATION_APP_MANAGED
+            ):
+                problems.append(
+                    "isolation=shared 时 tenant_isolation 只能是 "
+                    f"{TENANT_ISOLATION_APP_MANAGED!r}，当前为 {declared!r}"
+                )
+        elif declared is not None:
+            problems.append(
+                "isolation=isolated 时不能声明 tenant_isolation："
+                "isolated 下租户即 app 本身，不存在「app 自管租户」"
+            )
+        return problems
 
     # ------------------------------------------------------------------ 读取
     @classmethod
