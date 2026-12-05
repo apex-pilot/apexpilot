@@ -41,6 +41,7 @@ from .context import (
     flatten_tool_name,
     split_tool_id,
 )
+from .embedding import EmbeddingError, EmbeddingProvider
 from .errors import (
     AbiIncompatibleError,
     ApexPilotError,
@@ -102,6 +103,14 @@ from .storage import (
     unavailable,
 )
 from .trace import Metrics, Span, SpanExporter, TraceContext, Tracer
+from .vector import (
+    DimensionMismatchError,
+    VectorError,
+    VectorHit,
+    VectorRecord,
+    VectorStore,
+    cosine_similarity,
+)
 
 __all__ = (
     # 工厂与外壳
@@ -178,6 +187,15 @@ __all__ = (
     "StorageError",
     "StorageNotConfiguredError",
     "unavailable",
+    # 嵌入与向量（SPI）
+    "EmbeddingProvider",
+    "EmbeddingError",
+    "VectorStore",
+    "VectorRecord",
+    "VectorHit",
+    "VectorError",
+    "DimensionMismatchError",
+    "cosine_similarity",
     # 配置、日志与异常
     "Settings",
     "SettingsError",

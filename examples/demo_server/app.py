@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from apexpilot.adapters.embedding import HashingEmbedding
 from apexpilot.adapters.http import (
     ApexHttpApp,
     Request,
@@ -22,6 +23,7 @@ from apexpilot.adapters.http import (
     create_asgi_app,
     map_error,
 )
+from apexpilot.adapters.vector import MemoryVectorStore
 from apexpilot.agentkit.message import Message
 from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
 from apexpilot.gateway.auth import AuthGateway, HmacTokenVerifier, RateLimit, sign_token
@@ -34,8 +36,17 @@ from apexpilot.gateway.model import (
     grant_with,
 )
 from apexpilot.kernel import Meter
+from apexpilot.modules.knowledge import (
+    ChunkingError,
+    Document,
+    EmptyQueryError,
+    KnowledgeBase,
+    MemoryChunkStore,
+    chunker_by_name,
+    reranker_by_name,
+)
 
-__all__ = ("DemoBundle", "build")
+__all__ = ("DemoBundle", "build", "seed_demo")
 
 #: 默认速率：突发 20 次，稳态 5 次/秒。小到能演示 429，大到不阻碍手工调试。
 DEFAULT_RATE_LIMIT = RateLimit(capacity=20, refill_per_second=5.0)
@@ -47,6 +58,7 @@ class DemoBundle:
 
     app: ApexHttpApp
     gateway: AuthGateway
+    knowledge: KnowledgeBase
     meter: Meter
     models: ModelGateway
     router: Router
@@ -138,6 +150,23 @@ def build(
         ledger=MemoryQuotaLedger(),
         meter=meter,
     )
+    # 知识库：嵌入与向量都用零依赖实现。共享同一套存储，策略（切分/重排）按请求
+    # 现建——KnowledgeBase 只持有引用，不持有状态，所以换策略不用重建索引。
+    knowledge_stores = {
+        "embeddings": HashingEmbedding(dim=256),
+        "vectors": MemoryVectorStore(),
+        "chunks": MemoryChunkStore(),
+    }
+    knowledge = KnowledgeBase(meter=meter, **knowledge_stores)
+
+    def _knowledge(chunker: str = "structure", reranker: str = "keyword") -> KnowledgeBase:
+        return KnowledgeBase(
+            chunker=chunker_by_name(chunker),
+            reranker=reranker_by_name(reranker),
+            meter=meter,
+            **knowledge_stores,
+        )
+
     router = Router()
 
     def healthz(_request: Request) -> Response:
@@ -276,6 +305,90 @@ def build(
             }
         )
 
+    async def knowledge_ingest(request: Request) -> Response:
+        """入库一篇纯文本。同 doc_id 重复入库是整体替换。"""
+        payload = _as_object(request.json())
+        doc_id = str(payload.get("doc_id") or "").strip()
+        text = str(payload.get("text") or "")
+        if not doc_id:
+            raise _BadRequest("doc_id 不能为空")
+        if not text.strip():
+            raise _BadRequest("text 不能为空")
+        chunker_name = str(payload.get("chunker") or "structure")
+        kb = _knowledge(chunker=chunker_name)
+        result = await kb.ingest(
+            Document(
+                doc_id=doc_id,
+                title=str(payload.get("title") or doc_id),
+                text=text,
+            ),
+            max_chars=int(payload.get("max_chars") or 800),
+            overlap=int(payload.get("overlap") or 100),
+        )
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "doc_id": result.doc_id,
+                "chunks": result.chunks,
+                "dimension": result.dimension,
+                "chunker": chunker_name,
+            }
+        )
+
+    async def knowledge_search(request: Request) -> Response:
+        """检索。重排策略按请求现选，用来对比三套策略的排序差异。"""
+        payload = _as_object(request.json())
+        query = str(payload.get("query") or "")
+        top_k = int(payload.get("top_k") or 3)
+        reranker_name = str(payload.get("reranker") or "keyword")
+        kb = _knowledge(reranker=reranker_name)
+        hits = await kb.search(query, top_k=top_k)
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "query": query,
+                "reranker": reranker_name,
+                "hits": [
+                    {
+                        "chunk_id": hit.chunk.chunk_id,
+                        "doc_id": hit.chunk.doc_id,
+                        "index": hit.chunk.index,
+                        "title": hit.chunk.meta.get("title", ""),
+                        "heading": hit.chunk.meta.get("heading"),
+                        "text": hit.chunk.text,
+                        "score": round(hit.score, 6),
+                        "vector_score": (
+                            None if hit.vector_score is None else round(hit.vector_score, 6)
+                        ),
+                        "rerank_score": (
+                            None if hit.rerank_score is None else round(hit.rerank_score, 6)
+                        ),
+                    }
+                    for hit in hits
+                ],
+            }
+        )
+
+    def knowledge_stats(request: Request) -> Response:
+        stats = knowledge.stats()
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "documents": stats.documents,
+                "chunks": stats.chunks,
+                "vectors": stats.vectors,
+                "consistent": stats.consistent,
+                "dimension": stats.dimension,
+                "embedding_model": stats.embedding_model,
+                "chunker": stats.chunker,
+                "reranker": stats.reranker,
+                "docs": [
+                    {"doc_id": doc.doc_id, "title": doc.title, "chunks": doc.chunks}
+                    for doc in stats.docs
+                ],
+            }
+        )
+
     router.get("/healthz", healthz)
     router.post("/auth/dev-token", dev_token)
     router.get("/auth/whoami", whoami)
@@ -284,20 +397,74 @@ def build(
     router.post("/model/invoke", model_invoke)
     router.post("/model/stream", model_stream)
     router.get("/model/quota", model_quota)
+    router.post("/knowledge/ingest", knowledge_ingest)
+    router.post("/knowledge/search", knowledge_search)
+    router.get("/knowledge/stats", knowledge_stats)
 
     app = create_asgi_app(
         router=router,
         auth=gateway,
         # dev-token 必须匿名可达，否则面板无从拿到第一个 token
         public_paths=("/auth/dev-token",),
-        state={"meter": meter, "gateway": gateway, "models": models},
+        state={"meter": meter, "gateway": gateway, "models": models, "knowledge": knowledge},
         # demo 自己的参数错误映射成 400；不映射的话会落到默认的 500——
         # 「客户端传错了」和「服务端炸了」是两回事，混在一起会让排障方向完全错
         error_mapper=_map_demo_error,
     )
     return DemoBundle(
-        app=app, gateway=gateway, meter=meter, models=models, router=router, secret=resolved
+        app=app,
+        gateway=gateway,
+        knowledge=knowledge,
+        meter=meter,
+        models=models,
+        router=router,
+        secret=resolved,
     )
+
+
+#: 预置语料：让面板一打开就有东西可搜。内容刻意围绕本项目——用户看到的第一条
+#: 检索结果就是他正在读的这套设计，比塞一堆 lorem ipsum 有用。
+SEED_DOCUMENTS = (
+    (
+        "apex-model-gateway",
+        "模型网关设计",
+        "## 路由\n路由表把调用方请求的名字映射到具体 provider。调用方不该知道供应商"
+        "叫什么，换供应商时调用方代码不用动。\n\n"
+        "## 配额\n配额按 token 计数，窗口与累计两档同时生效，任一超限即拒绝。"
+        "配额是软上限：预检只知道已用多少，结算才知道本次用了多少。",
+    ),
+    (
+        "apex-knowledge",
+        "知识库设计",
+        "## 切分\n默认按段落与标题切分，单段超长时才退化为带重叠的窗口。"
+        "从句子中间硬切会让两个片段都不像原意。\n\n"
+        "## 检索\n先向量粗召回，再关键词重排。关键词重排能救回型号名称这类"
+        "向量不敏感的查询，比如区分 GPT-4 与 GPT-4o。",
+    ),
+    (
+        "apex-checkpoint",
+        "检查点与审批",
+        "## 清理策略\n按线程保留最近若干版本，但有待审批中断的版本一个都不能删——"
+        "恢复审批时要按版本号把检查点读回来。\n\n"
+        "## 恢复\ncheckpoint_version 同时充当 fencing token，版本对不上说明状态"
+        "已被推进，那条审批作废。",
+    ),
+)
+
+
+async def seed_demo(bundle: DemoBundle) -> int:
+    """往知识库灌预置语料，返回入库的块数。
+
+    单独一个函数而不是塞进 ``build()``：``build`` 是同步的，而入库要跑嵌入。
+    在 ``build`` 里 ``asyncio.run`` 会在已有事件循环时炸——装配与写数据是两件事。
+    """
+    total = 0
+    for doc_id, title, text in SEED_DOCUMENTS:
+        result = await bundle.knowledge.ingest(
+            Document(doc_id=doc_id, title=title, text=text)
+        )
+        total += result.chunks
+    return total
 
 
 def _enforce_public_limit(gateway: AuthGateway, request: Request) -> None:
@@ -341,4 +508,8 @@ def _record(meter: Meter, request: Request, *, ok: bool) -> None:
 def _map_demo_error(exc: BaseException) -> Response:
     if isinstance(exc, _BadRequest):
         return Response.error(400, "bad_request", str(exc))
+    # 知识库这两类是「调用方传错了」：切分参数非法、查询为空。映射在 demo 而不是
+    # adapters/http —— 那是通用 HTTP 层（L0），不该认识业务模块的错误类型
+    if isinstance(exc, (ChunkingError, EmptyQueryError)):
+        return Response.error(400, exc.code, str(exc))
     return map_error(exc)
