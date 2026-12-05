@@ -32,6 +32,23 @@ from .abi import (
     parse_abi,
 )
 from .app import App, create_app
+from .chat import (
+    DEFAULT_PAGE_SIZE as CHAT_DEFAULT_PAGE_SIZE,
+)
+from .chat import (
+    MAX_PAGE_SIZE as CHAT_MAX_PAGE_SIZE,
+)
+from .chat import (
+    MESSAGE_ROLES,
+    ChatError,
+    ChatInvalidError,
+    ChatMessage,
+    ChatScope,
+    ChatStore,
+    Conversation,
+    ConversationNotFoundError,
+    InMemoryChatStore,
+)
 from .context import (
     AppContext,
     Policy,
@@ -154,6 +171,18 @@ __all__ = (
     # 工具命名
     "split_tool_id",
     "flatten_tool_name",
+    # 会话与消息（只追加的账本 + 游标翻页）
+    "ChatScope",
+    "ChatMessage",
+    "ChatStore",
+    "Conversation",
+    "ConversationNotFoundError",
+    "ChatError",
+    "ChatInvalidError",
+    "InMemoryChatStore",
+    "MESSAGE_ROLES",
+    "CHAT_DEFAULT_PAGE_SIZE",
+    "CHAT_MAX_PAGE_SIZE",
     # 上下文与容器
     "AppContext",
     "EventBus",

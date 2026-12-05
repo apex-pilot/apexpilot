@@ -97,9 +97,14 @@ from apexpilot.gateway.model import (
     grant_with,
 )
 from apexpilot.kernel import (
+    CHAT_DEFAULT_PAGE_SIZE,
     SUPPORTED_ABI,
     Action,
     AppContext,
+    ChatInvalidError,
+    ChatScope,
+    ConversationNotFoundError,
+    InMemoryChatStore,
     McpExposure,
     MemoryError,
     MemoryScope,
@@ -112,6 +117,7 @@ from apexpilot.kernel import (
 )
 from apexpilot.kernel.event import Event, EventBus
 from apexpilot.kernel.policy_rules import DenyAnonymous, RequireScope, TenantMatch
+from apexpilot.modules.chat import ChatService
 from apexpilot.modules.connector import (
     CircuitBreaker,
     ConnectorError,
@@ -261,6 +267,8 @@ class DemoBundle:
     #: 单 Agent：模型是「先调工具」的假供应商，工具是真函数，
     #: 所以面板点一次能走完 tool_call → tool_result → final
     agent: Agent
+    #: 会话与消息：只追加的账本（内存实现），一轮对话会把 user 与 assistant 各落一条
+    chat: ChatService
     secret: str
 
 
@@ -596,6 +604,8 @@ def build(
         tools=(demo_clock,),
         limits=AgentLimits(max_steps=4),
     )
+    # 会话与消息：账本是内存实现，重启即空（生产换一张表，协议只有五个方法）
+    chat = ChatService(InMemoryChatStore())
 
     # 会话池：真池，不是数组模拟。``max_size=2`` + ``acquire_timeout=0.2`` 让
     # 「上限真的挡住了」一次点击就能看到（并发 4 个借，2 个成功 2 个超时）；
@@ -1850,6 +1860,84 @@ def build(
             }
         )
 
+    # ------------------------------------------------------------ 会话与消息（chat）
+    #
+    # 只追加：没有「编辑/删除某条消息」的接口（P3-Chat规格.md 判断点 1）。
+    # 分页用 seq 游标而不是 offset：并发写入时 offset 会重（重复上一页末尾）或漏。
+    def _chat_scope(request: Request) -> ChatScope:
+        """归属 = 租户 + 主体。
+
+        dev-token 不带 tenant 时归到 ``demo``：**不能**用空串——空串会让所有
+        「没填租户」的用户共享同一个账本。
+        """
+        principal = request.principal
+        return ChatScope(
+            tenant_id=principal.tenant_id or "demo",
+            owner_id=principal.subject_id,
+        )
+
+    def chat_conversations(request: Request) -> Response:
+        gateway.require_scope(request.principal, "chat")
+        rows = chat.list(_chat_scope(request))
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "count": len(rows),
+                "conversations": [conversation.to_dict() for conversation in rows],
+                "note": "只列你自己的会话（租户与主体都得匹配；别人问你「不存在」）",
+            }
+        )
+
+    def chat_create(request: Request) -> Response:
+        gateway.require_scope(request.principal, "chat")
+        payload = _as_object(request.json())
+        conversation = chat.create(
+            _chat_scope(request), title=str(payload.get("title") or "")
+        )
+        _record(meter, request, ok=True)
+        return Response.json(conversation.to_dict())
+
+    def chat_messages(request: Request) -> Response:
+        """按 ``after_seq`` 游标翻页。``seq`` 连续，所以 has_more 不必多取一条。"""
+        gateway.require_scope(request.principal, "chat")
+        after_raw = request.query.get("after_seq")
+        limit_raw = request.query.get("limit")
+        try:
+            after_seq = int(after_raw) if after_raw else 0
+            limit = int(limit_raw) if limit_raw else CHAT_DEFAULT_PAGE_SIZE
+        except ValueError as exc:
+            raise _BadRequest(f"after_seq / limit 必须是整数：{exc}") from exc
+        page = chat.page(
+            _chat_scope(request),
+            request.params["conversation_id"],
+            after_seq=after_seq,
+            limit=limit,
+        )
+        _record(meter, request, ok=True)
+        return Response.json(page.to_dict())
+
+    async def chat_turn(request: Request) -> Response:
+        """一轮对话：追加用户消息 → 跑 agent → 落库答复，全过程以事件轨迹返回。"""
+        gateway.require_scope(request.principal, "chat")
+        payload = _as_object(request.json())
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            raise _BadRequest("text 不能为空：空消息落库后只会让下一轮模型困惑")
+        scope = _chat_scope(request)
+        conversation_id = request.params["conversation_id"]
+        events: list[dict[str, Any]] = []
+        async for event in chat.stream_chat(scope, conversation_id, text, agent=agent_demo):
+            events.append(event.to_dict())
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "conversation_id": conversation_id,
+                "events": events,
+                "page": chat.page(scope, conversation_id).to_dict(),
+                "note": "只追加：没有编辑/删除单条消息；分页用 seq 游标（offset 会重/漏）",
+            }
+        )
+
     def connector_inbound(request: Request) -> Response:
         """收一条入站消息。同一个 ``external_id`` 再投一次会得到 ``duplicate=true``。"""
         payload = _as_object(request.json())
@@ -1972,6 +2060,10 @@ def build(
     router.post("/session/burst", session_burst)
     # 上下文压缩：真跑 compress_history（含降级与缓存）
     router.post("/agent/run", agent_run)
+    router.get("/chat/conversations", chat_conversations)
+    router.post("/chat/conversations", chat_create)
+    router.get("/chat/conversations/{conversation_id}/messages", chat_messages)
+    router.post("/chat/conversations/{conversation_id}/turn", chat_turn)
     router.post("/agent/compress", agent_compress)
     # 检索式注入：真跑 recall_relevant（换个 query 命中另一条）
     router.post("/agent/recall", agent_recall)
@@ -2060,6 +2152,7 @@ def build(
         tape_store=tape_store,
         a2a=a2a,
         agent=agent_demo,
+        chat=chat,
         secret=resolved,
     )
 
@@ -2264,6 +2357,11 @@ def _map_demo_error(exc: BaseException) -> Response:
     # 映射成 400 而不是 500：调用方需要看到「去重录一条」，而 500 会把人引向查日志。
     # 预算不够 / 入参不合法：都是「调用方给的参数不合适」，不是服务端故障。
     # 500 会把人引向查日志，而这里该做的是调大 max_steps 或修输入
+    # 会话相关：不存在与越权共用 404（403 等于承认「存在但无权」，可被枚举）
+    if isinstance(exc, ConversationNotFoundError):
+        return Response.error(404, exc.code, str(exc))
+    if isinstance(exc, ChatInvalidError):
+        return Response.error(400, exc.code, str(exc))
     if isinstance(exc, AgentBudgetExceededError):
         return Response.error(400, "AGENT_BUDGET_EXCEEDED", str(exc))
     if isinstance(exc, AgentInputError):

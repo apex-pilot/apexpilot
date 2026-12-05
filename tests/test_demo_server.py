@@ -38,11 +38,18 @@ class Client:
         body: Any = None,
     ) -> tuple[int, dict[str, str], Any]:
         raw = b"" if body is None else json.dumps(body).encode()
+        # 真实 ASGI 里 query 不在 path 里：带 ? 的写法要拆到 query_string，
+        # 否则路由匹配拿到的是「带问号的 path」，永远 404
+        if "?" in path:
+            path, _, raw_query = path.partition("?")
+            query_string = raw_query.encode()
+        else:
+            query_string = b""
         scope = {
             "type": "http",
             "method": method,
             "path": path,
-            "query_string": b"",
+            "query_string": query_string,
             "headers": [
                 (k.lower().encode("latin-1"), v.encode("latin-1"))
                 for k, v in (headers or {}).items()
@@ -1440,3 +1447,142 @@ def test_agent_run_needs_chat_scope_and_text() -> None:
         "POST", "/agent/run", headers={"authorization": f"Bearer {token}"}, body={"text": "  "}
     )
     assert status == 400
+
+
+# ---------------------------------------------------------------- 会话与消息（chat）
+def _auth(token: str) -> dict[str, str]:
+    return {"authorization": f"Bearer {token}"}
+
+
+def test_chat_create_and_list() -> None:
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, created = client.request(
+        "POST", "/chat/conversations", headers=_auth(token), body={"title": "发布流程"}
+    )
+    assert status == 200
+    assert created["seq"] == 0
+    assert created["title"] == "发布流程"
+
+    status, _, listed = client.request("GET", "/chat/conversations", headers=_auth(token))
+    assert status == 200
+    assert listed["count"] == 1
+    assert listed["conversations"][0]["id"] == created["id"]
+
+
+def test_chat_turn_appends_user_then_assistant() -> None:
+    """一轮对话落两条：用户那句先落（模型挂了也不丢输入），答复只在流跑完时落。"""
+    client, _ = make_client()
+    token = login(client)
+    _, _, created = client.request(
+        "POST", "/chat/conversations", headers=_auth(token), body={"title": "t"}
+    )
+    conversation_id = created["id"]
+
+    status, _, payload = client.request(
+        "POST",
+        f"/chat/conversations/{conversation_id}/turn",
+        headers=_auth(token),
+        body={"text": "现在几点？"},
+    )
+
+    assert status == 200
+    kinds = [event["kind"] for event in payload["events"]]
+    assert kinds[0] == "user_appended"
+    assert kinds[-1] == "assistant_appended"
+    assert "agent_event" in kinds
+
+    messages = payload["page"]["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+    assert messages[0]["text"] == "现在几点？"
+    # agent 真的调了工具：答复里带工具返回
+    assert "工具返回" in messages[1]["text"]
+    assert [message["seq"] for message in messages] == [1, 2]
+
+
+def test_chat_pagination_uses_seq_cursor() -> None:
+    client, _ = make_client()
+    token = login(client)
+    _, _, created = client.request(
+        "POST", "/chat/conversations", headers=_auth(token), body={}
+    )
+    conversation_id = created["id"]
+    for index in range(12):  # 每轮 2 条 → 24 条
+        client.request(
+            "POST",
+            f"/chat/conversations/{conversation_id}/turn",
+            headers=_auth(token),
+            body={"text": f"第 {index} 句"},
+        )
+
+    _, _, first = client.request(
+        "GET",
+        f"/chat/conversations/{conversation_id}/messages?limit=10",
+        headers=_auth(token),
+    )
+    assert [message["seq"] for message in first["messages"]] == list(range(1, 11))
+    assert first["next_after"] == 10
+    assert first["has_more"] is True
+
+    _, _, second = client.request(
+        "GET",
+        f"/chat/conversations/{conversation_id}/messages?limit=10&after_seq=10",
+        headers=_auth(token),
+    )
+    assert [message["seq"] for message in second["messages"]] == list(range(11, 21))
+    assert second["has_more"] is True
+
+
+def test_chat_foreign_conversation_is_404_not_403() -> None:
+    """403 等于承认「这个 id 存在但无权」，那就是个可枚举的接口。"""
+    client, _ = make_client()
+    alice = login(client, sub="alice")
+    bob = login(client, sub="bob")
+    _, _, created = client.request(
+        "POST", "/chat/conversations", headers=_auth(alice), body={}
+    )
+    conversation_id = created["id"]
+
+    status, _, _ = client.request(
+        "GET", f"/chat/conversations/{conversation_id}/messages", headers=_auth(bob)
+    )
+    assert status == 404
+
+    status, _, _ = client.request(
+        "POST",
+        f"/chat/conversations/{conversation_id}/turn",
+        headers=_auth(bob),
+        body={"text": "插一句"},
+    )
+    assert status == 404
+
+
+def test_chat_rejects_bad_limit_and_missing_conversation() -> None:
+    client, _ = make_client()
+    token = login(client)
+    _, _, created = client.request(
+        "POST", "/chat/conversations", headers=_auth(token), body={}
+    )
+    conversation_id = created["id"]
+
+    status, _, _ = client.request(
+        "GET",
+        f"/chat/conversations/{conversation_id}/messages?limit=999",
+        headers=_auth(token),
+    )
+    assert status == 400
+
+    status, _, _ = client.request(
+        "GET", "/chat/conversations/conv-nope/messages", headers=_auth(token)
+    )
+    assert status == 404
+
+
+def test_chat_needs_chat_scope() -> None:
+    client, _ = make_client()
+    other = login(client, scopes=["admin"])
+
+    status, _, _ = client.request("GET", "/chat/conversations", headers=_auth(other))
+
+    assert status == 403
