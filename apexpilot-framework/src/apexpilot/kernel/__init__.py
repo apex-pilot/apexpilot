@@ -71,6 +71,16 @@ from .graph import (
     Router,
 )
 from .logging import get_logger
+from .memory import (
+    SCOPE_TYPES,
+    MemoryEntry,
+    MemoryError,
+    MemoryHit,
+    MemoryInvalidError,
+    MemoryScope,
+    MemoryStore,
+    StaleMemoryError,
+)
 from .metering import (
     Meter,
     MeterEntry,
@@ -196,6 +206,15 @@ __all__ = (
     "VectorError",
     "DimensionMismatchError",
     "cosine_similarity",
+    # 长期记忆（SPI）
+    "MemoryStore",
+    "MemoryEntry",
+    "MemoryScope",
+    "MemoryHit",
+    "MemoryError",
+    "MemoryInvalidError",
+    "StaleMemoryError",
+    "SCOPE_TYPES",
     # 配置、日志与异常
     "Settings",
     "SettingsError",
