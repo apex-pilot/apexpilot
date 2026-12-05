@@ -23,6 +23,7 @@ from .agent import (
     EventType,
     MemoryPolicy,
 )
+from .compress import SUMMARY_PREFIX, CompressionResult, SummaryCache, compress_history
 from .message import (
     MESSAGE_SCHEMA_VERSION,
     BlockKind,
@@ -110,6 +111,11 @@ __all__ = (
     "register_tools",
     "build_schema",
     "validate_arguments",
+    # 上下文压缩（超窗口时把早期对话压成摘要）
+    "compress_history",
+    "CompressionResult",
+    "SummaryCache",
+    "SUMMARY_PREFIX",
     # 沙箱（可替换的工具执行边界）
     "Sandbox",
     "SandboxError",

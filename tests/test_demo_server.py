@@ -218,3 +218,189 @@ def test_rate_limit_returns_retry_after() -> None:
     assert status == 429
     assert "retry-after" in headers
     assert payload["error"]["code"] == "rate_limited"
+
+
+# ---------------------------------------------------------------- 会话池
+def test_session_stats_starts_empty() -> None:
+    """池刚建好时没有任何会话：``created=0`` 说明统计不是编出来的。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "GET", "/session/stats", headers={"authorization": f"Bearer {token}"}
+    )
+
+    assert status == 200
+    assert payload == {
+        "idle": 0,
+        "in_use": 0,
+        "max_size": 2,
+        "closed": False,
+        "created": 0,
+        "borrowed": 0,
+    }
+
+
+def test_session_borrow_reuses_the_same_session() -> None:
+    """连借两次：``created`` 不涨、``session_id`` 相同 —— 复用是真的，不是每次新建。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    first = client.request("POST", "/session/borrow", headers=headers, body={})[2]
+    second = client.request("POST", "/session/borrow", headers=headers, body={})[2]
+
+    assert first["session_id"] == second["session_id"]
+    assert first["reused"] is False
+    assert second["reused"] is True
+    assert second["created"] == 1
+    assert second["hits"] == 2
+
+    stats = client.request("GET", "/session/stats", headers=headers)[2]
+    assert stats["created"] == 1
+    assert stats["borrowed"] == 2
+    assert stats["idle"] == 1
+    assert stats["in_use"] == 0
+
+
+def test_session_burst_hits_the_cap() -> None:
+    """并发 4 个、每个持有 300ms：上限 2 + 等 0.2s，必然是 2 成功 2 超时。
+
+    这条测的是「上限真的挡住了」。如果 ``asyncio.to_thread`` 被写成直接串行，
+    4 个都会成功——那面板就会把「上限生效」演示成「上限没生效」。
+    """
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/session/burst",
+        headers={"authorization": f"Bearer {token}"},
+        body={"n": 4, "hold_ms": 300},
+    )
+
+    assert status == 200
+    assert payload["n"] == 4
+    assert payload["ok"] == 2
+    assert payload["timeout"] == 2
+    assert payload["max_size"] == 2
+    failures = [item for item in payload["results"] if not item["ok"]]
+    assert all("超时" in item["error"] for item in failures)
+
+
+def test_session_borrow_validates_input() -> None:
+    """``hold_ms`` 传成字符串是 400（客户端传错），不是 500（服务端炸了）。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/session/borrow",
+        headers={"authorization": f"Bearer {token}"},
+        body={"hold_ms": "abc"},
+    )
+
+    assert status == 400
+    assert payload["error"]["code"] == "bad_request"
+
+
+# ---------------------------------------------------------------- 上下文压缩
+def test_agent_compress_summarizes_early_turns() -> None:
+    """真跑一次压缩：8 轮（16 条）在 threshold=6 下被压成「1 条摘要 + 保留段」。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request(
+        "POST",
+        "/agent/compress",
+        headers=headers,
+        body={"turns": 8, "threshold": 6, "keep_recent": 2},
+    )
+
+    assert status == 200
+    assert payload["before"] == 16
+    assert payload["after"] < payload["before"]
+    assert payload["summarized"] > 0
+    assert payload["used_model"] is True
+    assert payload["model_calls"] == 1
+    assert payload["summary"].startswith("【早期对话摘要】")
+    assert "方案 A" in payload["summary"]
+
+
+def test_agent_compress_cache_avoids_second_model_call() -> None:
+    """同样的历史再来一次：命中缓存，不再调模型 —— 长对话里这就是省钱的那一步。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+    body = {"turns": 8, "threshold": 6, "keep_recent": 2}
+
+    client.request("POST", "/agent/compress", headers=headers, body=body)
+    status, _, payload = client.request("POST", "/agent/compress", headers=headers, body=body)
+
+    assert status == 200
+    assert payload["cached"] is True
+    assert payload["used_model"] is False
+    assert payload["model_calls"] == 0
+
+
+def test_agent_compress_failure_degrades_to_truncation() -> None:
+    """供应商挂了也只能降级：对话不能因为摘要失败而中断。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/agent/compress",
+        headers={"authorization": f"Bearer {token}"},
+        body={"turns": 8, "threshold": 6, "keep_recent": 2, "fail": True},
+    )
+
+    assert status == 200
+    assert payload["summarized"] == 0
+    assert payload["used_model"] is False
+    assert payload["summary"] is None
+    assert "降级" in payload["note"]
+    assert payload["after"] < payload["before"]
+
+
+def test_agent_compress_rejects_keep_recent_not_below_threshold() -> None:
+    """``keep_recent >= threshold`` 意味着永不触发压缩，必须在入口拒掉而不是静默不压。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/agent/compress",
+        headers={"authorization": f"Bearer {token}"},
+        body={"turns": 4, "threshold": 2, "keep_recent": 2},
+    )
+
+    assert status == 400
+    assert payload["error"]["code"] == "bad_request"
+
+
+def test_agent_compress_fail_bypasses_cache() -> None:
+    """勾了 ``fail`` 就必须真的走到降级路径，不能因为上次成功而被缓存挡掉。
+
+    这是个真实的演示陷阱：缓存键只看「被压掉那段的内容」，与供应商是否失败无关。
+    先点一次成功、再勾 fail，如果不绕过缓存，面板上永远看不到「降级到截断」——
+    而那个开关存在的唯一理由就是看它。
+    """
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+    body = {"turns": 8, "threshold": 6, "keep_recent": 2}
+
+    warm = client.request("POST", "/agent/compress", headers=headers, body=body)[2]
+    assert warm["used_model"] is True
+
+    status, _, payload = client.request(
+        "POST", "/agent/compress", headers=headers, body={**body, "fail": True}
+    )
+
+    assert status == 200
+    assert payload["cached"] is False
+    assert payload["used_model"] is False
+    assert payload["summarized"] == 0
+    assert "降级" in payload["note"]

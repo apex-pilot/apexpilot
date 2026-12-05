@@ -23,8 +23,9 @@ import json
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, AsyncIterator, Iterable, Mapping, Optional
+from typing import Any, AsyncIterator, Iterable, Mapping, Optional, Sequence
 
+from .compress import SummaryCache, compress_history
 from .message import Message, Role, ToolCall
 from .model import ModelProvider, Usage
 from .sandbox import Sandbox, SandboxError
@@ -73,10 +74,23 @@ class AgentLimits:
 
 @dataclass(frozen=True)
 class MemoryPolicy:
-    """历史窗口策略。只做截断，不做摘要（摘要是记忆包的活且需要额外的模型调用）。"""
+    """历史窗口策略：硬截断 + 可选的摘要压缩。
+
+    截断和压缩是两件事，都得有：截断是**最后防线**（保证不超窗口），压缩是**减少损失**
+    （把早期对话压成一条摘要而不是直接丢）。只截断不压缩的代价不报错，只表现为
+    「模型突然不遵守一开始的约束」。
+    """
 
     #: 进入模型的历史条数上限；``None`` 表示不截断。
     max_history_messages: Optional[int] = None
+    #: 是否把超窗口的早期对话压成摘要。**默认关**：要多花一次模型调用，属成本决策。
+    summarize: bool = False
+    #: 超过这么多条才压。
+    summarize_threshold: int = 20
+    #: 最近这么多条保留原文。摘要是有损的，而最近轮次对当前轮最关键。
+    summarize_keep_recent: int = 6
+    #: 单次摘要调用的上限（秒）。超时即降级为截断，不阻塞对话。
+    summarize_timeout: float = 20.0
 
 
 class EventType(StrEnum):
@@ -172,6 +186,8 @@ class Agent:
     #: 要隔离就显式注入 ``InProcessSandbox`` / ``SubprocessSandbox`` / 宿主实现。
     sandbox: Optional[Sandbox] = None
     # 索引由构造期算好：模型回传的是扁平名，运行时不该再遍历工具列表
+    #: 摘要缓存。按「被压掉那段的指纹」命中，避免长对话每轮都花一次模型调用。
+    _summary_cache: SummaryCache = field(default_factory=SummaryCache, repr=False, compare=False)
     _by_flat: Mapping[str, ToolSpec] = field(default_factory=dict, repr=False, compare=False)
     _by_id: Mapping[str, ToolSpec] = field(default_factory=dict, repr=False, compare=False)
 
@@ -192,6 +208,24 @@ class Agent:
         if self.memory.max_history_messages is not None and self.memory.max_history_messages < 1:
             raise AgentError(
                 f"max_history_messages 必须是正整数或 None，当前 {self.memory.max_history_messages}"
+            )
+        if self.memory.summarize_threshold < 2:
+            raise AgentError(
+                f"summarize_threshold 至少为 2，当前 {self.memory.summarize_threshold}；"
+                "小于 2 等于每轮都压，而每次都至少要保留一轮原文"
+            )
+        if self.memory.summarize_keep_recent < 1:
+            raise AgentError(
+                f"summarize_keep_recent 至少为 1，当前 {self.memory.summarize_keep_recent}"
+            )
+        if self.memory.summarize_keep_recent >= self.memory.summarize_threshold:
+            raise AgentError(
+                f"summarize_keep_recent({self.memory.summarize_keep_recent}) 必须小于 "
+                f"summarize_threshold({self.memory.summarize_threshold})，否则永远不会触发压缩"
+            )
+        if self.memory.summarize_timeout <= 0:
+            raise AgentError(
+                f"summarize_timeout 必须为正数，当前 {self.memory.summarize_timeout}"
             )
 
         by_id: dict[str, ToolSpec] = {}
@@ -232,7 +266,7 @@ class Agent:
             step_usage = Usage()
 
             async for chunk in self.model.astream(
-                [self._system_message(), *_trim(history, self.memory.max_history_messages)],
+                [self._system_message(), *await self._prepare_history(history)],
                 tools=schemas,
                 **options,
             ):
@@ -317,6 +351,24 @@ class Agent:
         )
 
     # ------------------------------------------------------------------ 内部
+    async def _prepare_history(self, history: Sequence[Message]) -> tuple[Message, ...]:
+        """组装发给模型的历史：先压缩（减少损失），再硬截断（最后防线）。
+
+        顺序不能反：先截断的话早段已经丢了，压缩就没东西可压。
+        """
+        messages = tuple(history)
+        if self.memory.summarize:
+            result = await compress_history(
+                messages,
+                model=self.model,
+                threshold=self.memory.summarize_threshold,
+                keep_recent=self.memory.summarize_keep_recent,
+                timeout=self.memory.summarize_timeout,
+                cache=self._summary_cache,
+            )
+            messages = result.messages
+        return _trim(list(messages), self.memory.max_history_messages)
+
     def _system_message(self) -> Message:
         return Message.system(self.instructions, name=self.name)
 

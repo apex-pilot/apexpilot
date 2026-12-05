@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 import os
 import secrets
 import time
@@ -26,7 +28,9 @@ from apexpilot.adapters.http import (
     map_error,
 )
 from apexpilot.adapters.memory import InMemoryStore
+from apexpilot.adapters.session import PooledSessionProvider, SessionPoolError
 from apexpilot.adapters.vector import MemoryVectorStore
+from apexpilot.agentkit.compress import SUMMARY_PREFIX, SummaryCache, compress_history
 from apexpilot.agentkit.message import Message
 from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
 from apexpilot.agentkit.sandbox import SandboxError, SandboxRegistry
@@ -122,6 +126,8 @@ class DemoBundle:
     sandboxes: SandboxRegistry
     #: 插件加载器（装配是事务：预检 + 回滚）。
     plugins: PluginLoader
+    #: 会话池（有上限 + 空闲回收 + 异常丢弃）。面板会真的从它这里借会话。
+    sessions: PooledSessionProvider
     secret: str
 
 
@@ -197,6 +203,58 @@ class _EchoProvider(BaseModelProvider):
                 ),
                 finish_reason="stop" if last else None,
             )
+
+
+class _DemoSession:
+    """一条假会话。``hits`` 记录它被借过几次，面板据此判断「复用了还是新建了」。
+
+    为什么不是真连接：demo 里没有数据库。池的行为（上限 / 复用 / 回收 / 异常丢弃）
+    与连接是什么无关，用一个带计数的对象就能把这些行为全部驱动出来；换成真连接
+    只是把 factory 换掉，池本身不动。
+    """
+
+    __slots__ = ("closed", "hits", "id")
+
+    def __init__(self, session_id: int) -> None:
+        self.id = session_id
+        self.hits = 0
+        self.closed = False
+
+
+class _SummaryProvider(BaseModelProvider):
+    """demo 用的摘要供应商：不接真模型，但**真的走一遍** compress 的调用链。
+
+    面板要看的是「压缩有没有发生、走了几次模型、失败了怎么降级」，不是摘要文笔。
+    所以它只做三件事：能被计数、能按需失败、能按需变慢（触发超时降级）。
+    """
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.fail = False
+        self.delay = 0.0
+
+    @property
+    def model_id(self) -> str:
+        return "demo/summarizer"
+
+    async def _astream(
+        self, messages, *, tools=(), **options: Any
+    ) -> Any:
+        self.calls += 1
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.fail:
+            raise RuntimeError("摘要供应商返回 500（demo 故意制造）")
+        # transcript 每行形如 ``user: …``：按它数一下有几轮，让摘要看起来像真的读过
+        transcript = messages[0].text if messages else ""
+        turns = transcript.count("\nuser: ") + (1 if transcript.startswith("user: ") else 0)
+        yield ModelChunk(
+            delta_text=(
+                f"用户先后提出 {max(turns, 1)} 条要求；已确定按方案 A 推进，审计日志保留；"
+                "未完成：上线前补压测。"
+            ),
+            finish_reason="stop",
+        )
 
 
 def build(
@@ -293,6 +351,32 @@ def build(
     # 那两者都要求外部守护进程与镜像，做进 SDK 就把「零依赖可嵌入」变成假的
     sandboxes = SandboxRegistry()
     plugins = PluginLoader(_Assembly(app_ctx))
+
+    # 会话池：真池，不是数组模拟。``max_size=2`` + ``acquire_timeout=0.2`` 让
+    # 「上限真的挡住了」一次点击就能看到（并发 4 个借，2 个成功 2 个超时）；
+    # 空闲回收 30s —— 比面板一次操作长，不至于你还在看就被回收了。
+    session_seq = itertools.count(1)
+    session_created = [0]
+    session_borrowed = [0]
+
+    def _open_session() -> _DemoSession:
+        session_created[0] += 1
+        return _DemoSession(next(session_seq))
+
+    def _close_session(conn: _DemoSession) -> None:
+        conn.closed = True
+
+    sessions = PooledSessionProvider(
+        _open_session,
+        max_size=2,
+        idle_timeout=30.0,
+        acquire_timeout=0.2,
+        closer=_close_session,
+    )
+
+    # 摘要供应商 + 缓存：缓存是「连点两次，第二次不再调模型」的证明点。
+    summarizer = _SummaryProvider()
+    summary_cache = SummaryCache(capacity=4)
 
     router = Router()
 
@@ -763,6 +847,134 @@ def build(
         _record(meter, request, ok=True)
         return Response.json({"ok": True, "policy": decision.policy_name})
 
+    def _borrow_once(hold_ms: int) -> dict[str, Any]:
+        """真借一条会话，持有 ``hold_ms`` 后归还。单次与并发两个端点共用它。"""
+        started = time.perf_counter()
+        with sessions.session() as session:
+            session.hits += 1
+            session_borrowed[0] += 1
+            if hold_ms:
+                time.sleep(hold_ms / 1000.0)
+            stats = sessions.stats()
+            return {
+                "session_id": session.id,
+                "hits": session.hits,
+                "reused": session.hits > 1,
+                "created": session_created[0],
+                "idle": stats["idle"],
+                "in_use": stats["in_use"],
+                "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+            }
+
+    def session_stats(request: Request) -> Response:
+        """池的实时快照。GET 无副作用，可反复点。"""
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                **sessions.stats(),
+                "created": session_created[0],
+                "borrowed": session_borrowed[0],
+            }
+        )
+
+    def session_borrow(request: Request) -> Response:
+        """借一条会话：第一次是新建，后面是复用——面板上能亲眼看到 ``created`` 不涨。"""
+        payload = _as_object(request.json())
+        hold_ms = _integer_in_range(payload.get("hold_ms"), "hold_ms", 0, 5000, default=0)
+        try:
+            result = _borrow_once(hold_ms)
+        except SessionPoolError as exc:
+            # 409 而不是 400：参数没错，是资源忙——这两类在客户端该走的恢复动作不同。
+            _record(meter, request, ok=False)
+            return Response.error(409, "SESSION_POOL_BUSY", str(exc))
+        _record(meter, request, ok=True)
+        return Response.json(result)
+
+    async def session_burst(request: Request) -> Response:
+        """并发借 n 条，用来看上限是否真的挡住了。
+
+        每个借用在**线程**里跑：``hold_ms`` 是 ``time.sleep``，直接在事件循环里 gather
+        等于串行，面板上就永远等不到超时——那会把「上限生效」演示成「上限没生效」。
+        """
+        payload = _as_object(request.json())
+        count = _integer_in_range(payload.get("n"), "n", 1, 8, default=4)
+        hold_ms = _integer_in_range(payload.get("hold_ms"), "hold_ms", 0, 5000, default=300)
+
+        def _attempt() -> dict[str, Any]:
+            try:
+                return {"ok": True, **_borrow_once(hold_ms)}
+            except SessionPoolError as exc:
+                return {"ok": False, "error": str(exc)}
+
+        results = await asyncio.gather(*(asyncio.to_thread(_attempt) for _ in range(count)))
+        succeeded = sum(1 for item in results if item["ok"])
+        _record(meter, request, ok=succeeded == count)
+        return Response.json(
+            {
+                "n": count,
+                "hold_ms": hold_ms,
+                "ok": succeeded,
+                "timeout": count - succeeded,
+                "results": results,
+                **sessions.stats(),
+            }
+        )
+
+    async def agent_compress(request: Request) -> Response:
+        """真跑一次 ``compress_history``：改 ``turns`` 看压了几条，连点两次看缓存命中。"""
+        payload = _as_object(request.json())
+        turns = _integer_in_range(payload.get("turns"), "turns", 2, 40, default=8)
+        threshold = _integer_in_range(payload.get("threshold"), "threshold", 2, 100, default=6)
+        keep_recent = _integer_in_range(
+            payload.get("keep_recent"), "keep_recent", 1, 50, default=2
+        )
+        if keep_recent >= threshold:
+            raise _BadRequest(
+                f"keep_recent({keep_recent}) 必须小于 threshold({threshold})，"
+                "否则永远不会触发压缩"
+            )
+        summarizer.fail = bool(payload.get("fail") or False)
+        summarizer.delay = float(payload.get("delay_s") or 0.0)
+
+        history = _demo_history(turns)
+        calls_before = summarizer.calls
+        result = await compress_history(
+            history,
+            model=summarizer,
+            threshold=threshold,
+            keep_recent=keep_recent,
+            timeout=0.5,
+            # ``fail`` 时不走缓存：缓存键只看「被压掉那段的内容」，与供应商是否失败无关。
+            # 不绕过的话，先点一次成功、再勾 fail 会直接命中缓存，面板上永远看不到降级——
+            # 而「降级」恰恰是这个开关存在的唯一理由。
+            cache=None if summarizer.fail else summary_cache,
+        )
+        _record(meter, request, ok=True)
+        summary = next(
+            (
+                message.text
+                for message in result.messages
+                if message.text and message.text.startswith(SUMMARY_PREFIX)
+            ),
+            None,
+        )
+        return Response.json(
+            {
+                "turns": turns,
+                "threshold": threshold,
+                "keep_recent": keep_recent,
+                "before": len(history),
+                "after": len(result.messages),
+                "summarized": result.summarized,
+                "used_model": result.used_model,
+                "cached": result.cached,
+                "model_calls": summarizer.calls - calls_before,
+                "cache_size": len(summary_cache),
+                "note": result.note,
+                "summary": summary,
+            }
+        )
+
     def knowledge_stats(request: Request) -> Response:
         stats = knowledge.stats()
         _record(meter, request, ok=True)
@@ -809,6 +1021,12 @@ def build(
     router.get("/plugins", plugins_list)
     router.post("/plugins/load", plugins_load)
     router.get("/admin/panel", admin_panel)
+    # 会话池：统计（GET 无副作用）+ 借一条（看复用）+ 并发借 n 条（看上限）
+    router.get("/session/stats", session_stats)
+    router.post("/session/borrow", session_borrow)
+    router.post("/session/burst", session_burst)
+    # 上下文压缩：真跑 compress_history（含降级与缓存）
+    router.post("/agent/compress", agent_compress)
     # MCP 三种传输：Streamable（新一代，推荐）与旧版 HTTP+SSE 并存
     mount_streamable(router, mcp, path="/mcp")
     mount_sse(router, mcp, sse_path="/sse", message_path="/messages")
@@ -825,6 +1043,7 @@ def build(
             "knowledge": knowledge,
             "memory": memory,
             "sandboxes": sandboxes,
+            "sessions": sessions,
         },
         # demo 自己的参数错误映射成 400；不映射的话会落到默认的 500——
         # 「客户端传错了」和「服务端炸了」是两回事，混在一起会让排障方向完全错
@@ -843,6 +1062,7 @@ def build(
         router=router,
         sandboxes=sandboxes,
         plugins=plugins,
+        sessions=sessions,
         secret=resolved,
     )
 
@@ -911,6 +1131,42 @@ def _enforce_public_limit(gateway: AuthGateway, request: Request) -> None:
     limiter = gateway.limiter
     if limiter is not None:
         limiter.allow(gateway.rate_key(None, ip=request.client_ip()))
+
+
+def _integer_in_range(
+    value: Any, name: str, low: int, high: int, *, default: int | None = None
+) -> int:
+    """把面板传来的数字收成范围内的整数。
+
+    面板的输入是字符串，HTTP 的输入是任意 JSON —— 直接 ``int()`` 会在 ``"abc"``
+    上抛 ValueError，落到默认映射里就成了 500。那会让「用户传错」看起来像「服务端炸了」，
+    排障方向完全错。
+    """
+    if value is None or value == "":
+        if default is None:
+            raise _BadRequest(f"{name} 不能为空")
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise _BadRequest(f"{name} 必须是整数，当前 {value!r}") from None
+    if not low <= parsed <= high:
+        raise _BadRequest(f"{name} 必须在 {low}..{high}，当前 {parsed}")
+    return parsed
+
+
+def _demo_history(turns: int) -> list[Message]:
+    """造一段**可压**的对话：每轮 user 带约束，assistant 确认。
+
+    刻意让 user 消息夹在中间：压缩的切分点只能落在 user 消息上（不能拆散
+    ``assistant(tool_calls)`` 与随后的 ``tool``），所以历史里必须真有 user 消息，
+    否则面板永远看到「找不到安全切分点」——那是输入造得不对，不是实现的问题。
+    """
+    history: list[Message] = []
+    for index in range(1, turns + 1):
+        history.append(Message.user(f"第 {index} 轮：继续按方案 A 推进，审计日志必须保留。"))
+        history.append(Message.assistant(f"已按方案 A 处理第 {index} 轮，审计日志已保留。"))
+    return history
 
 
 def _as_object(payload: Any) -> Mapping[str, Any]:
