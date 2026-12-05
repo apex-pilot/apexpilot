@@ -50,6 +50,18 @@ SKIP_INSTALL=1 ./scripts/ci.sh     # 只跑 lint + 测试
 `ci.sh` 四步的顺序有理由：lint 最快放在最前，测试其次，wheel 与洁净安装放最后 ——
 **后两步必须离开源码树**，只有这样才能暴露"源码能跑、装完就废"的问题。
 
+跨 `sdk` 与 `workbench` 的全量门禁在仓库根：
+
+```bash
+./scripts/gate.sh              # sdk 四步 + workbench（docs:check/G-COVER → vitest → build）
+./scripts/gate.sh sdk          # 只跑 sdk
+./scripts/gate.sh workbench    # 只跑 workbench
+```
+
+**别指望 pre-commit**：`core.hooksPath` 指向本机全局目录（别的项目装的 lefthook），
+lefthook 未装时那个钩子只打印提示并 `exit 0` —— 不跑门禁也能提交。所以“提交前跑什么”
+得靠自己：`gate.sh` 是仓库自带的入口，不依赖任何人的全局配置。
+
 复跑历史 spike（不在门禁内）：
 
 ```bash
