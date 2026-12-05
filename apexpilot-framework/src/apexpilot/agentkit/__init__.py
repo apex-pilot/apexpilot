@@ -54,6 +54,16 @@ from .recall import (
     default_scorer,
     recall_relevant,
 )
+from .replay import (
+    FileTapeStore,
+    MemoryTapeStore,
+    TapeEntry,
+    TapeError,
+    TapeMissError,
+    TapeMode,
+    TapeProvider,
+    tape_key,
+)
 from .sandbox import (
     Enforced,
     InProcessSandbox,
@@ -127,6 +137,14 @@ __all__ = (
     "recall_relevant",
     "RecallResult",
     "RecallHit",
+    "FileTapeStore",
+    "MemoryTapeStore",
+    "TapeEntry",
+    "TapeError",
+    "TapeMissError",
+    "TapeMode",
+    "TapeProvider",
+    "tape_key",
     "RECALL_PREFIX",
     "default_scorer",
     # 沙箱（可替换的工具执行边界）
