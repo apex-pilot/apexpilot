@@ -33,6 +33,14 @@ SUPERVISOR_NODE_TYPE = "app.supervisor"
 #: 塞进提示词的状态摘要上限。全文塞进去会把上下文撑爆，而调度决策通常只看开头。
 _STATE_PREVIEW = 2000
 
+#: state 里「框架内部记账字段」的前缀。摘要时排除它们——模型看到 `__steps` 这类数字
+#: 容易照着编，而它对决策没有帮助。
+#:
+#: 这是**约定而非 API**：宿主往 state 里塞自己的 `__xxx` 键会被静默过滤掉。是有意为之
+#: （内部键本来就不该进提示词），但也意味着不能靠 `__` 前缀去藏业务数据。显式写成常量
+#: 而不是散落的字面量，就是为了让这条约定有地方被读到。
+_INTERNAL_KEY_PREFIX = "__"
+
 
 @dataclass(frozen=True)
 class SupervisorNodeConfig:
@@ -153,7 +161,11 @@ def _preview(state: Mapping[str, Any]) -> str:
     """状态摘要。截断是必要的：整段对话塞进提示词会挤掉真正有用的指令。"""
     try:
         text = json.dumps(
-            {key: value for key, value in state.items() if not key.startswith("__")},
+            {
+                key: value
+                for key, value in state.items()
+                if not key.startswith(_INTERNAL_KEY_PREFIX)
+            },
             ensure_ascii=False,
             default=str,
         )

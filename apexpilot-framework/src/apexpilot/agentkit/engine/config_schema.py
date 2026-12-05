@@ -12,7 +12,7 @@ import dataclasses
 import inspect
 import types
 from enum import Enum
-from typing import Any, Mapping, Union, get_args, get_origin, get_type_hints
+from typing import Any, Literal, Mapping, Union, get_args, get_origin, get_type_hints
 
 __all__ = ("config_schema", "validate_config")
 
@@ -58,7 +58,10 @@ def _schema_for(annotation: Any, *, where: str) -> tuple[_JSON, bool]:
             value_schema, _ = _schema_for(args[1], where=f"{where}{{}}")
         return {"type": "object", "additionalProperties": value_schema}, False
 
-    if origin is not None and str(origin).endswith("Literal"):
+    # 用 `is Literal` 而不是 `str(origin).endswith("Literal")`：后者靠 typing 的
+    # repr 表示来判定语义，换个 Python 版本（或任何名字以 Literal 结尾的 origin）
+    # 就会静默错判——枚举约束会悄悄消失，配置校验随之变松。
+    if origin is Literal:
         values = list(get_args(annotation))
         schema: _JSON = {"enum": values}
         if values and all(type(v) is type(values[0]) for v in values):
