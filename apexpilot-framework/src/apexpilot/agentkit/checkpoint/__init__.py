@@ -32,6 +32,8 @@ from .stores import (
     MemoryCheckpointStore,
     MemoryInterruptStore,
     ResumePlan,
+    SqlCheckpointStore,
+    SqlInterruptStore,
     plan_resume,
 )
 
@@ -48,6 +50,8 @@ __all__ = (
     "MemoryCheckpointStore",
     "MemoryInterruptStore",
     "ResumePlan",
+    "SqlCheckpointStore",
+    "SqlInterruptStore",
     "plan_resume",
     # 错误
     "CheckpointError",

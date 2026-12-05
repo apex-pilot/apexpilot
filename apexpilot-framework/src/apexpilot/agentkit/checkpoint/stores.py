@@ -7,10 +7,12 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
+from ...kernel import RelationalStore
 from .errors import (
     AlreadyResolvedError,
     CannotResumeError,
@@ -20,13 +22,15 @@ from .errors import (
     UnknownApprovalError,
     UnknownThreadError,
 )
-from .models import Checkpoint, InterruptStatus, PendingInterrupt
+from .models import Checkpoint, InterruptStatus, PendingInterrupt, utc_now
 
 __all__ = (
     "CheckpointStore",
     "InterruptStore",
     "MemoryCheckpointStore",
     "MemoryInterruptStore",
+    "SqlCheckpointStore",
+    "SqlInterruptStore",
     "ResumePlan",
     "plan_resume",
 )
@@ -174,6 +178,266 @@ class MemoryInterruptStore:
     def clear(self) -> None:
         with self._lock:
             self._records.clear()
+
+
+# ---------------------------------------------------------------- 关系库实现
+def _dump_json(value: Any, field: str) -> str:
+    """把状态存成 JSON 文本。
+
+    序列化失败要立刻报错并指出字段：静默 ``default=str`` 会把不可还原的对象
+    悄悄变成字符串，恢复时得到一个**看起来正常但内容已经错了**的状态。
+    """
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError) as exc:
+        raise CheckpointError(
+            f"{field} 无法序列化为 JSON（检查是否混入了非 JSON 类型）：{exc}"
+        ) from exc
+
+
+def _load_json(text: str, field: str) -> Any:
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise CheckpointError(f"{field} 的存储内容不是合法 JSON：{exc}") from exc
+
+
+class SqlCheckpointStore:
+    """关系库实现。
+
+    只依赖 ``kernel.RelationalStore`` 的三个动作（``execute`` / ``query`` /
+    ``transaction``），不 import 任何数据库驱动。表名带前缀，便于同一个库里按
+    「app 实例即租户」分表。
+
+    **版本号不可覆盖**：``save`` 用 ``INSERT ... WHERE NOT EXISTS`` 而不是
+    ``INSERT OR REPLACE``——后者是 SQLite 扩展语法，换 Postgres 就要改实现，
+    违背「只认协议」的初衷；更重要的是检查点覆盖会让 fencing token 失效。
+    """
+
+    def __init__(self, store: RelationalStore, *, table_prefix: str = "agentkit") -> None:
+        if not isinstance(table_prefix, str) or not table_prefix.strip():
+            raise ValueError(f"table_prefix 必须是非空字符串，当前为 {table_prefix!r}")
+        self._store = store
+        self._table = f"{table_prefix.strip()}_checkpoints"
+        self._ensure_schema()
+
+    @property
+    def table(self) -> str:
+        return self._table
+
+    def _ensure_schema(self) -> None:
+        self._store.execute(
+            f"CREATE TABLE IF NOT EXISTS {self._table} ("
+            " thread_id TEXT NOT NULL,"
+            " version INTEGER NOT NULL,"
+            " stack TEXT NOT NULL,"
+            " state TEXT NOT NULL,"
+            " created_at TEXT NOT NULL,"
+            " event_offset INTEGER NOT NULL DEFAULT -1,"
+            " PRIMARY KEY (thread_id, version)"
+            ")"
+        )
+
+    def save(self, checkpoint: Checkpoint) -> None:
+        affected = self._store.execute(
+            f"INSERT INTO {self._table}"
+            " (thread_id, version, stack, state, created_at, event_offset)"
+            " SELECT ?, ?, ?, ?, ?, ?"
+            f" WHERE NOT EXISTS (SELECT 1 FROM {self._table}"
+            " WHERE thread_id = ? AND version = ?)",
+            (
+                checkpoint.thread_id,
+                checkpoint.version,
+                _dump_json([dict(frame) for frame in checkpoint.stack], "stack"),
+                _dump_json(dict(checkpoint.state), "state"),
+                checkpoint.created_at,
+                checkpoint.event_offset,
+                checkpoint.thread_id,
+                checkpoint.version,
+            ),
+        )
+        if affected == 0:
+            raise CheckpointError(
+                f"线程 {checkpoint.thread_id!r} 的检查点 v{checkpoint.version} 已存在"
+                "（版本号必须唯一，不能覆盖历史）"
+            )
+
+    def load(self, thread_id: str, version: int) -> Checkpoint:
+        rows = self._store.query(
+            f"SELECT * FROM {self._table} WHERE thread_id = ? AND version = ?",
+            (thread_id, version),
+        )
+        if not rows:
+            raise MissingCheckpointError(thread_id, version)
+        return _row_to_checkpoint(rows[0])
+
+    def latest(self, thread_id: str) -> Checkpoint:
+        rows = self._store.query(
+            f"SELECT * FROM {self._table} WHERE thread_id = ? ORDER BY version DESC LIMIT 1",
+            (thread_id,),
+        )
+        if not rows:
+            raise UnknownThreadError(thread_id)
+        return _row_to_checkpoint(rows[0])
+
+    def history(self, thread_id: str) -> tuple[Checkpoint, ...]:
+        rows = self._store.query(
+            f"SELECT * FROM {self._table} WHERE thread_id = ? ORDER BY version",
+            (thread_id,),
+        )
+        return tuple(_row_to_checkpoint(row) for row in rows)
+
+    def clear(self) -> None:
+        self._store.execute(f"DELETE FROM {self._table}")
+
+
+def _row_to_checkpoint(row: Any) -> Checkpoint:
+    stack = _load_json(str(row["stack"]), "stack")
+    state = _load_json(str(row["state"]), "state")
+    return Checkpoint(
+        thread_id=str(row["thread_id"]),
+        version=int(row["version"]),
+        stack=tuple(stack),
+        state=state,
+        created_at=str(row["created_at"]),
+        event_offset=int(row["event_offset"]),
+    )
+
+
+class SqlInterruptStore:
+    """关系库实现。
+
+    ``resolve`` 的原子性靠 **条件更新**：``UPDATE ... WHERE status = 'pending'``，
+    行数为 0 就说明有人先处理了。这比「先查再改」可靠——后者在默认隔离级别下
+    两个请求能同时读到 pending。
+    """
+
+    def __init__(self, store: RelationalStore, *, table_prefix: str = "agentkit") -> None:
+        if not isinstance(table_prefix, str) or not table_prefix.strip():
+            raise ValueError(f"table_prefix 必须是非空字符串，当前为 {table_prefix!r}")
+        self._store = store
+        self._table = f"{table_prefix.strip()}_interrupts"
+        self._ensure_schema()
+
+    @property
+    def table(self) -> str:
+        return self._table
+
+    def _ensure_schema(self) -> None:
+        self._store.execute(
+            f"CREATE TABLE IF NOT EXISTS {self._table} ("
+            " approval_id TEXT PRIMARY KEY,"
+            " thread_id TEXT NOT NULL,"
+            " checkpoint_version INTEGER NOT NULL,"
+            " node_id TEXT NOT NULL,"
+            " request TEXT NOT NULL,"
+            " payload TEXT NOT NULL,"
+            " status TEXT NOT NULL,"
+            " deadline TEXT,"
+            " assigned_to TEXT,"
+            " resolved_at TEXT,"
+            " resolved_by TEXT,"
+            " reason TEXT NOT NULL DEFAULT ''"
+            ")"
+        )
+
+    def create(self, record: PendingInterrupt) -> None:
+        affected = self._store.execute(
+            f"INSERT INTO {self._table}"
+            " (approval_id, thread_id, checkpoint_version, node_id, request, payload,"
+            "  status, deadline, assigned_to, resolved_at, resolved_by, reason)"
+            " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+            f" WHERE NOT EXISTS (SELECT 1 FROM {self._table} WHERE approval_id = ?)",
+            (
+                record.approval_id,
+                record.thread_id,
+                record.checkpoint_version,
+                record.node_id,
+                record.request,
+                _dump_json(dict(record.payload), "payload"),
+                record.status.value,
+                record.deadline,
+                record.assigned_to,
+                record.resolved_at,
+                record.resolved_by,
+                record.reason,
+                record.approval_id,
+            ),
+        )
+        if affected == 0:
+            raise CheckpointError(f"审批 {record.approval_id!r} 已存在，不能重复创建")
+
+    def get(self, approval_id: str) -> PendingInterrupt:
+        rows = self._store.query(
+            f"SELECT * FROM {self._table} WHERE approval_id = ?", (approval_id,)
+        )
+        if not rows:
+            raise UnknownApprovalError(approval_id)
+        return _row_to_interrupt(rows[0])
+
+    def resolve(
+        self,
+        approval_id: str,
+        status: InterruptStatus,
+        *,
+        by: str,
+        reason: str = "",
+    ) -> PendingInterrupt:
+        current = self.get(approval_id)
+        if current.is_terminal:
+            raise AlreadyResolvedError(approval_id, current.status, current.resolved_by)
+
+        resolved_at = utc_now()
+        affected = self._store.execute(
+            f"UPDATE {self._table}"
+            " SET status = ?, resolved_at = ?, resolved_by = ?, reason = ?"
+            " WHERE approval_id = ? AND status = ?",
+            (status.value, resolved_at, by, reason, approval_id, InterruptStatus.PENDING.value),
+        )
+        if affected == 0:
+            # 读完到写之间被人抢先了：重新读一次，如实报冲突而不是假装成功
+            latest = self.get(approval_id)
+            raise AlreadyResolvedError(approval_id, latest.status, latest.resolved_by)
+        return self.get(approval_id)
+
+    def pending(self, thread_id: str | None = None) -> tuple[PendingInterrupt, ...]:
+        if thread_id is None:
+            rows = self._store.query(
+                f"SELECT * FROM {self._table} WHERE status = ?"
+                " ORDER BY thread_id, approval_id",
+                (InterruptStatus.PENDING.value,),
+            )
+        else:
+            rows = self._store.query(
+                f"SELECT * FROM {self._table} WHERE status = ? AND thread_id = ?"
+                " ORDER BY thread_id, approval_id",
+                (InterruptStatus.PENDING.value, thread_id),
+            )
+        return tuple(_row_to_interrupt(row) for row in rows)
+
+    def all_records(self) -> tuple[PendingInterrupt, ...]:
+        rows = self._store.query(f"SELECT * FROM {self._table} ORDER BY approval_id")
+        return tuple(_row_to_interrupt(row) for row in rows)
+
+    def clear(self) -> None:
+        self._store.execute(f"DELETE FROM {self._table}")
+
+
+def _row_to_interrupt(row: Any) -> PendingInterrupt:
+    return PendingInterrupt(
+        approval_id=str(row["approval_id"]),
+        thread_id=str(row["thread_id"]),
+        checkpoint_version=int(row["checkpoint_version"]),
+        node_id=str(row["node_id"]),
+        request=str(row["request"]),
+        payload=_load_json(str(row["payload"]), "payload"),
+        status=InterruptStatus(str(row["status"])),
+        deadline=(str(row["deadline"]) if row["deadline"] is not None else None),
+        assigned_to=(str(row["assigned_to"]) if row["assigned_to"] is not None else None),
+        resolved_at=(str(row["resolved_at"]) if row["resolved_at"] is not None else None),
+        resolved_by=(str(row["resolved_by"]) if row["resolved_by"] is not None else None),
+        reason=str(row["reason"] or ""),
+    )
 
 
 # ---------------------------------------------------------------- 恢复编排

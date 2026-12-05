@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import sqlite3
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -35,37 +33,9 @@ from apexpilot.modules.schedule import (
     parse_schedule,
     register,
 )
+from sqlite_support import SqliteRelationalStore
 
 BASE = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
-
-
-class SqliteRelationalStore:
-    """``kernel.RelationalStore`` 的最小实现，只为测试 SQL 后端。
-
-    用标准库 sqlite3：既证明协议可被真实驱动满足，又不给 SDK 增加依赖。
-    """
-
-    def __init__(self) -> None:
-        self._conn = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
-        self._conn.row_factory = sqlite3.Row
-
-    def execute(self, sql: str, params: tuple = ()) -> int:  # noqa: ANN401
-        cursor = self._conn.execute(sql, tuple(params))
-        return max(cursor.rowcount, 0)
-
-    def query(self, sql: str, params: tuple = ()) -> list[dict]:  # noqa: ANN401
-        return [dict(row) for row in self._conn.execute(sql, tuple(params))]
-
-    @contextmanager
-    def transaction(self):  # noqa: ANN201
-        self._conn.execute("BEGIN")
-        try:
-            yield
-        except Exception:
-            self._conn.execute("ROLLBACK")
-            raise
-        else:
-            self._conn.execute("COMMIT")
 
 
 def make_service(store=None, *, now=None):  # noqa: ANN001, ANN201

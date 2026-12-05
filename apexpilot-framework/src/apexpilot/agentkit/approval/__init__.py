@@ -28,7 +28,7 @@ from .models import (
 )
 from .policy import approved_approvers, evaluate
 from .service import SYSTEM_TIMEOUT, ApprovalService
-from .stores import ApprovalStore, MemoryApprovalStore
+from .stores import ApprovalStore, MemoryApprovalStore, SqlApprovalStore
 
 __all__ = (
     # 服务
@@ -50,6 +50,7 @@ __all__ = (
     # 存储
     "ApprovalStore",
     "MemoryApprovalStore",
+    "SqlApprovalStore",
     # 错误
     "ApprovalError",
     "UnauthorizedApproverError",
