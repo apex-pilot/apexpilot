@@ -63,9 +63,11 @@ SKIP_INSTALL=1 ./scripts/ci.sh     # 只跑 lint + 测试
 - `kernel`：`app`、`context`、`settings`、`logging`、`errors`、`module`、`event`、`trace`、`policy`、`graph`、`storage`、`abi`、`scheduler`
 - `agentkit`：`message`（多模态消息与带版本序列化）、`tool`（Schema 生成 + 参数校验 + 调用封装）、`model`（适配抽象，流式与非流式一套实现）、`agent`（单 agent 定义 + ReAct 循环 + 预算 + 历史窗口）、`engine`（图执行器 + 事件埋点）、`checkpoint`（检查点持久化 + 审批中断 + fencing token）、`stream`（后台执行体 + 断线续推 + 节点级检查点原子提交）、`approval`（多签策略 + 超时结算 + 驳回回退）
 
-未开始：`agentkit/{prompt,state,graph,memory}` / `gateway` / `adapters`。
+未开始：`agentkit/{prompt,state,graph,memory}` / `gateway` 其余 8 个接入包 / `adapters`。
 
 `modules`：`schedule`（定时任务管理：任务定义持久化 + 执行记录 + 重启恢复）。
+
+`gateway`：`tool_bridge`（HTTP 接口 → 工具：白名单策略 + 凭证注入 + 超时/重试 + 六类失败语义 + 观测回调；W-1~W-6 网关最小合格集，限流留待后续）。
 
 ## 约束（违反即返工）
 
