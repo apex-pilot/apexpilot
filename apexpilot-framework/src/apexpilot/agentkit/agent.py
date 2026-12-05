@@ -1,0 +1,382 @@
+"""单 agent：定义 + 一次会话的 ReAct 循环。
+
+边界刻意收在「一个 agent 能独立跑完一轮对话」：
+
+- **做**：系统提示、工具集、模型调用、工具执行与结果回填、停止条件与预算、历史窗口；
+- **不做**：图节点调度、并发分支、``interrupt`` 挂起恢复、状态持久化——那些属于
+  图与执行器。这里把单 agent 的语义跑顺，执行器才有可编排的单元。
+
+三条取舍写死在这里，因为它们决定了故障长什么样：
+
+1. **超预算抛异常而不是返回已有结果**——静默截断会让上层以为任务完成（拿到的可能
+   只是「我这就去查」），把「没收敛」这个事实藏起来。
+2. **工具失败不中断循环**——在 ReAct 里「缺参数 / 无权限 / 目标不存在」是正常信息，
+   回填给模型它就能自我纠正；中断等于把可自愈的失败变成整轮失败。
+3. **默认串行执行工具**——多个调用的先后是否重要，从调用本身看不出来（「先写后读」
+   与「同时查两个城市」长得一样），并发会在前一种情况下制造难复现的竞态。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Any, AsyncIterator, Iterable, Mapping, Optional
+
+from .message import Message, Role, ToolCall
+from .model import ModelProvider, Usage
+from .tool import ToolResult, ToolSpec
+
+__all__ = (
+    "AgentLimits",
+    "MemoryPolicy",
+    "EventType",
+    "AgentEvent",
+    "AgentResult",
+    "Agent",
+    "AgentError",
+    "AgentInputError",
+    "AgentBudgetExceededError",
+)
+
+
+# -------------------------------------------------------------------------- 异常
+class AgentError(Exception):
+    """agent 层错误基类。
+
+    继承 ``Exception`` 而非 ``ValueError``：这些是运行时语义错误（没收敛、输入与角色
+    设定冲突），不是参数类型错误。
+    """
+
+
+class AgentInputError(AgentError, ValueError):
+    """输入不满足 agent 的约定（空消息、自带 system 消息等）。"""
+
+
+class AgentBudgetExceededError(AgentError):
+    """循环轮数超过 ``max_steps`` 仍未收敛。"""
+
+
+# ------------------------------------------------------------------------ 定义
+@dataclass(frozen=True)
+class AgentLimits:
+    """一次运行的上限。"""
+
+    #: 最多问几次模型（每轮可能包含多个工具调用）。
+    max_steps: int = 10
+    #: 同一轮内同时执行几个工具；1 表示串行。
+    max_parallel_tools: int = 1
+
+
+@dataclass(frozen=True)
+class MemoryPolicy:
+    """历史窗口策略。只做截断，不做摘要（摘要是记忆包的活且需要额外的模型调用）。"""
+
+    #: 进入模型的历史条数上限；``None`` 表示不截断。
+    max_history_messages: Optional[int] = None
+
+
+class EventType(StrEnum):
+    """事件类型。给试验台展示、日志与审计、上层进度提示共用。"""
+
+    MODEL_START = "model_start"
+    TEXT_DELTA = "text_delta"
+    TOOL_CALL = "tool_call"
+    TOOL_RESULT = "tool_result"
+    STEP_END = "step_end"
+    FINAL = "final"
+
+
+@dataclass(frozen=True)
+class AgentEvent:
+    """一次运行中的可观察事实。
+
+    ``message`` 只出现在 ``FINAL`` 上（最终答复需要有完整结构，不能只有文本）；
+    ``usage`` 只出现在 ``STEP_END`` 上（按轮计量，便于定位哪一轮特别贵）。
+    """
+
+    type: EventType
+    step: int
+    text: str = ""
+    tool_call: Optional[ToolCall] = None
+    tool_result: Optional[ToolResult] = None
+    message: Optional[Message] = None
+    usage: Optional[Usage] = None
+    error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class AgentResult:
+    """一次运行的完整结果。"""
+
+    message: Message
+    steps: int
+    usage: Usage
+    tool_results: tuple[ToolResult, ...] = ()
+    events: tuple[AgentEvent, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.message.role is not Role.ASSISTANT:
+            raise AgentError(f"最终消息必须是 assistant，当前 role={self.message.role.value}")
+
+
+def _text_of(value: Any) -> str:
+    """把工具返回值变成模型好读的文本。
+
+    字符串原样返回；其余序列化成 JSON 而不是用 ``str()``——``str({'a': 1})`` 是 Python
+    的 repr（单引号、可能含 ``None``），模型对合法 JSON 的解析要稳得多。
+    """
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _trim(history: list[Message], limit: Optional[int]) -> tuple[Message, ...]:
+    """按窗口截断历史，且**绝不留下孤立的 tool 消息**。
+
+    截断后第一条若是 ``role=tool``，它对应的 assistant 工具调用已不在窗口里：多数
+    模型的 API 会直接拒绝（``tool_call_id`` 找不到调用），或者把结果误读成新输入。
+    """
+    if limit is None or limit <= 0 or len(history) <= limit:
+        return tuple(history)
+    window = list(history[-limit:])
+    while window and window[0].role is Role.TOOL:
+        window.pop(0)
+    if window:
+        return tuple(window)
+    # 窗口小到只剩工具结果：退化为最后一条非 tool 消息，至少让模型有话可接
+    for message in reversed(history):
+        if message.role is not Role.TOOL:
+            return (message,)
+    return ()
+
+
+# ------------------------------------------------------------------------ 主体
+@dataclass(frozen=True)
+class Agent:
+    """一个单 agent：角色设定 + 模型 + 工具集 + 预算 + 记忆窗口。"""
+
+    name: str
+    instructions: str
+    model: ModelProvider
+    tools: tuple[ToolSpec, ...] = ()
+    limits: AgentLimits = field(default_factory=AgentLimits)
+    memory: MemoryPolicy = field(default_factory=MemoryPolicy)
+    # 索引由构造期算好：模型回传的是扁平名，运行时不该再遍历工具列表
+    _by_flat: Mapping[str, ToolSpec] = field(default_factory=dict, repr=False, compare=False)
+    _by_id: Mapping[str, ToolSpec] = field(default_factory=dict, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tools", tuple(self.tools))
+
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise AgentError("agent 的 name 必须是非空字符串")
+        if not isinstance(self.instructions, str) or not self.instructions.strip():
+            raise AgentError(
+                f"agent {self.name!r} 的 instructions 必须是非空字符串；"
+                "空系统提示等于没有角色设定，通常是想漏了"
+            )
+        if self.limits.max_steps < 1:
+            raise AgentError(f"max_steps 至少为 1，当前 {self.limits.max_steps}")
+        if self.limits.max_parallel_tools < 1:
+            raise AgentError(f"max_parallel_tools 至少为 1，当前 {self.limits.max_parallel_tools}")
+        if self.memory.max_history_messages is not None and self.memory.max_history_messages < 1:
+            raise AgentError(
+                f"max_history_messages 必须是正整数或 None，当前 {self.memory.max_history_messages}"
+            )
+
+        by_id: dict[str, ToolSpec] = {}
+        by_flat: dict[str, ToolSpec] = {}
+        for spec in self.tools:
+            if spec.id in by_id:
+                raise AgentError(f"agent {self.name!r} 的工具 id {spec.id!r} 重复")
+            if spec.name in by_flat:
+                raise AgentError(
+                    f"agent {self.name!r} 里工具 {by_flat[spec.name].id!r} 与 {spec.id!r} "
+                    f"压成模型函数名后都是 {spec.name!r}，会导致调错工具"
+                )
+            by_id[spec.id] = spec
+            by_flat[spec.name] = spec
+
+        object.__setattr__(self, "_by_id", MappingProxyType(by_id))
+        object.__setattr__(self, "_by_flat", MappingProxyType(by_flat))
+
+    # ------------------------------------------------------------------ 对外
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        """给模型的工具描述列表。"""
+        return [spec.schema() for spec in self.tools]
+
+    async def astream(self, messages: Iterable[Any], **options: Any) -> AsyncIterator[AgentEvent]:
+        """跑一轮会话，逐个产出事件。
+
+        事件如实反映发生的事：工具失败也会产 ``TOOL_RESULT``；异常时不产 ``FINAL``
+        ——先给一个「完成」再报错会让上层误判。
+        """
+        history = list(self._normalize_input(messages))
+        schemas = self.tool_schemas()
+
+        for step in range(1, self.limits.max_steps + 1):
+            yield AgentEvent(type=EventType.MODEL_START, step=step)
+
+            texts: list[str] = []
+            calls: list[ToolCall] = []
+            step_usage = Usage()
+
+            async for chunk in self.model.astream(
+                [self._system_message(), *_trim(history, self.memory.max_history_messages)],
+                tools=schemas,
+                **options,
+            ):
+                if chunk.delta_text:
+                    texts.append(chunk.delta_text)
+                    yield AgentEvent(type=EventType.TEXT_DELTA, step=step, text=chunk.delta_text)
+                if chunk.delta_tool_calls:
+                    calls.extend(chunk.delta_tool_calls)
+                if chunk.usage is not None:
+                    step_usage = chunk.usage
+
+            assistant = Message.assistant("".join(texts) or None, tool_calls=calls)
+
+            if not calls:
+                # FINAL 也要带本轮用量：最后一轮直接结束，不会再有 STEP_END，
+                # 而长文本通常产生在这一轮，丢了它会让计量系统性偏低
+                yield AgentEvent(
+                    type=EventType.FINAL, step=step, message=assistant, usage=step_usage
+                )
+                return
+
+            for call in calls:
+                yield AgentEvent(type=EventType.TOOL_CALL, step=step, tool_call=call)
+
+            results = await self._execute_tools(calls)
+            for call, result in zip(calls, results):
+                yield AgentEvent(
+                    type=EventType.TOOL_RESULT, step=step, tool_call=call, tool_result=result
+                )
+
+            history.append(assistant)
+            history.extend(
+                Message.tool_result(result.tool_call_id or call.id, _text_of_result(result))
+                for call, result in zip(calls, results)
+            )
+
+            yield AgentEvent(type=EventType.STEP_END, step=step, usage=step_usage)
+
+        raise AgentBudgetExceededError(
+            f"agent {self.name!r} 在 {self.limits.max_steps} 轮内未收敛；"
+            "可能是模型反复调用工具或工具始终失败，请检查轨迹后调整预算或工具"
+        )
+
+    async def run(self, messages: Iterable[Any], **options: Any) -> AgentResult:
+        """非流式入口：消费 ``astream`` 聚合成完整结果。
+
+        与手动消费 ``astream`` 得到的最终消息一致——和「流式与非流式只维护一套」
+        是同一条原则。
+        """
+        events: list[AgentEvent] = []
+        final: Optional[Message] = None
+        steps = 0
+        usage = Usage()
+        tool_results: list[ToolResult] = []
+
+        async for event in self.astream(messages, **options):
+            events.append(event)
+            steps = max(steps, event.step)
+            if event.type is EventType.STEP_END and event.usage is not None:
+                usage = Usage(
+                    input_tokens=usage.input_tokens + event.usage.input_tokens,
+                    output_tokens=usage.output_tokens + event.usage.output_tokens,
+                )
+            elif event.type is EventType.FINAL and event.usage is not None:
+                usage = Usage(
+                    input_tokens=usage.input_tokens + event.usage.input_tokens,
+                    output_tokens=usage.output_tokens + event.usage.output_tokens,
+                )
+            if event.type is EventType.TOOL_RESULT and event.tool_result is not None:
+                tool_results.append(event.tool_result)
+            if event.type is EventType.FINAL:
+                final = event.message
+
+        if final is None:  # 生成器已结束却又没有 FINAL，说明实现有缺口
+            raise AgentError(f"agent {self.name!r} 的流结束但没有 FINAL 事件")
+        return AgentResult(
+            message=final,
+            steps=steps,
+            usage=usage,
+            tool_results=tuple(tool_results),
+            events=tuple(events),
+        )
+
+    # ------------------------------------------------------------------ 内部
+    def _system_message(self) -> Message:
+        return Message.system(self.instructions, name=self.name)
+
+    def _normalize_input(self, messages: Iterable[Any]) -> tuple[Message, ...]:
+        items: list[Message] = []
+        for item in messages:
+            if isinstance(item, Message):
+                items.append(item)
+            elif isinstance(item, Mapping):
+                items.append(Message.from_dict(item))
+            else:
+                raise AgentInputError(
+                    f"messages 只能是 Message 或序列化后的映射，当前为 {type(item).__name__}"
+                )
+        if not items:
+            raise AgentInputError("messages 不能为空")
+        for message in items:
+            if message.role is Role.SYSTEM:
+                # instructions 是唯一的系统提示；两条 system 会让不同模型的优先级表现不一致
+                raise AgentInputError(
+                    f"agent {self.name!r} 自己提供系统提示；传入的 messages 不要含 "
+                    "role=system，否则会出现两条系统提示"
+                )
+        return tuple(items)
+
+    def _resolve(self, name: str) -> Optional[ToolSpec]:
+        """先按扁平名（模型通常回传这个）再按工具 id 解析。"""
+        spec = self._by_flat.get(name)
+        if spec is not None:
+            return spec
+        return self._by_id.get(name)
+
+    async def _execute_tools(self, calls: list[ToolCall]) -> list[ToolResult]:
+        """执行一轮里的全部工具调用。
+
+        并发时结果顺序仍与调用顺序一致——否则同一份对话在两次运行里会产生不同的
+        历史，模型行为随之漂移。
+        """
+        limit = self.limits.max_parallel_tools
+        if limit == 1 or len(calls) <= 1:
+            return [await self._run_one(call) for call in calls]
+
+        results: list[ToolResult] = []
+        for start in range(0, len(calls), limit):
+            batch = calls[start : start + limit]
+            results.extend(await asyncio.gather(*(self._run_one(call) for call in batch)))
+        return results
+
+    async def _run_one(self, call: ToolCall) -> ToolResult:
+        spec = self._resolve(call.name)
+        if spec is None:
+            # 名字写错是可自愈的错误：回填给模型，它通常会改用正确名字
+            available = "、".join(sorted(self._by_flat)) or "（无）"
+            return ToolResult(
+                ok=False,
+                error=f"工具 {call.name!r} 不存在（可用工具：{available}）",
+                arguments=dict(call.arguments),
+                tool_call_id=call.id,
+            )
+        return await spec.ainvoke(call.arguments, tool_call_id=call.id)
+
+
+def _text_of_result(result: ToolResult) -> str:
+    """工具结果回填成文本：成功给序列化后的值，失败给错误。"""
+    if result.ok:
+        return _text_of(result.value)
+    return f"工具执行失败：{result.error}"

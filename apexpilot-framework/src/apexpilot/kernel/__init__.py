@@ -1,0 +1,182 @@
+"""ApexPilot Kernel —— 零第三方依赖的内核，必装。
+
+对外暴露四类东西：
+
+- :func:`create_app`：工厂，构建 ``App``（不启动服务、不连库、不读 env）
+- :class:`~apexpilot.kernel.app.App`：实例外壳（ctx / router / startup / shutdown）
+- :class:`~apexpilot.kernel.context.AppContext`：实例隔离的唯一载体
+- :class:`~apexpilot.kernel.settings.Settings`：配置 + fail-fast 校验
+
+其余是**能力件**，按需取用，不必全用：模块清单（``module``）、事件与死信（``event``）、
+追踪与指标（``trace``）、策略与配额（``policy``）、图结构与校验（``graph``）、
+存储接口（``storage``）。
+
+依赖纪律：
+
+- 本包不 import agentkit / gateway / adapters / modules；
+- 本包不 import 任何第三方库（fastapi 只在 ``app._build_http_router`` 函数体内惰性 import）；
+- import 本包零副作用：不读 env、不建连接、不建 logger、不写全局；
+- 任何能力件的状态都挂在实例上，没有模块级单例。
+"""
+
+from __future__ import annotations
+
+from .abi import (
+    DEPRECATED_SINCE,
+    REMOVED_WHEN_HOST_MAJOR,
+    SUPPORTED_ABI,
+    SUPPORTED_MAJORS,
+    AbiCompat,
+    audit_supported_majors,
+    check_compat,
+    parse_abi,
+)
+from .app import App, create_app
+from .context import (
+    AppContext,
+    Policy,
+    SessionProvider,
+    TaskQueue,
+    ToolRegistry,
+    flatten_tool_name,
+    split_tool_id,
+)
+from .errors import (
+    AbiIncompatibleError,
+    ApexPilotError,
+    AppStateError,
+    CircularDependencyError,
+    CronError,
+    DuplicateJobError,
+    DuplicateModuleError,
+    DuplicateNodeError,
+    DuplicateToolError,
+    GraphSchemaTooNewError,
+    GraphValidationError,
+    MissingDependencyError,
+    ScheduleError,
+    SettingsError,
+    ToolNotFoundError,
+    UnknownModuleError,
+    UnreachableNodeError,
+)
+from .event import DeadLetter, Event, EventBus, EventStore
+from .graph import (
+    SUPPORTED_SCHEMA_VERSION,
+    EdgeSpec,
+    GraphSpec,
+    GraphValidator,
+    NodeSpec,
+    Router,
+)
+from .logging import get_logger
+from .module import ModuleManifest, ModuleRegistry, NodeDecl, RouterSpec
+from .policy import Action, Decision, PolicyEngine, PolicyRule, Principal
+from .scheduler import (
+    At,
+    Cron,
+    Interval,
+    Job,
+    MisfirePolicy,
+    RunRecord,
+    Schedule,
+    Scheduler,
+)
+from .settings import Settings
+from .storage import (
+    FileStore,
+    ObjectStore,
+    RelationalStore,
+    StorageError,
+    StorageNotConfiguredError,
+    unavailable,
+)
+from .trace import Metrics, Span, SpanExporter, TraceContext, Tracer
+
+__all__ = (
+    # 工厂与外壳
+    "create_app",
+    "App",
+    # ABI 与版本兼容
+    "SUPPORTED_ABI",
+    "SUPPORTED_MAJORS",
+    "DEPRECATED_SINCE",
+    "REMOVED_WHEN_HOST_MAJOR",
+    "AbiCompat",
+    "check_compat",
+    "parse_abi",
+    "audit_supported_majors",
+    # 工具命名
+    "split_tool_id",
+    "flatten_tool_name",
+    # 上下文与容器
+    "AppContext",
+    "EventBus",
+    "ToolRegistry",
+    "Policy",
+    "TaskQueue",
+    "Scheduler",
+    "Job",
+    "RunRecord",
+    "Schedule",
+    "Interval",
+    "At",
+    "Cron",
+    "MisfirePolicy",
+    "SessionProvider",
+    # 事件
+    "Event",
+    "EventStore",
+    "DeadLetter",
+    # 模块清单
+    "ModuleManifest",
+    "RouterSpec",
+    "NodeDecl",
+    "ModuleRegistry",
+    # 追踪与指标
+    "TraceContext",
+    "Span",
+    "SpanExporter",
+    "Tracer",
+    "Metrics",
+    # 策略与配额
+    "Principal",
+    "Action",
+    "Decision",
+    "PolicyRule",
+    "PolicyEngine",
+    # 图结构
+    "NodeSpec",
+    "EdgeSpec",
+    "GraphSpec",
+    "Router",
+    "GraphValidator",
+    "SUPPORTED_SCHEMA_VERSION",
+    # 存储
+    "RelationalStore",
+    "FileStore",
+    "ObjectStore",
+    "StorageError",
+    "StorageNotConfiguredError",
+    "unavailable",
+    # 配置、日志与异常
+    "Settings",
+    "SettingsError",
+    "get_logger",
+    "ApexPilotError",
+    "AbiIncompatibleError",
+    "AppStateError",
+    "ToolNotFoundError",
+    "DuplicateToolError",
+    "MissingDependencyError",
+    "CircularDependencyError",
+    "DuplicateModuleError",
+    "UnknownModuleError",
+    "GraphValidationError",
+    "UnreachableNodeError",
+    "GraphSchemaTooNewError",
+    "DuplicateNodeError",
+    "ScheduleError",
+    "CronError",
+    "DuplicateJobError",
+)

@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apexpilot-framework"
+version = "0.1.0"
+description = "ApexPilot Framework 内核：零第三方依赖的 SDK 内核骨架，支持一进程多实例隔离"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+keywords = ["agent", "sdk", "kernel", "embedded"]
+classifiers = [
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+# 硬性约束：核心依赖必须为空。
+# 任何第三方依赖只能出现在下面的 optional-dependencies 里，由使用方按需安装。
+dependencies = []
+
+# CLI 只用标准库实现，装完包即可用 `apex`
+[project.scripts]
+apex = "apexpilot.cli:main"
+
+[project.optional-dependencies]
+# gateway 才需要；嵌入式形态（无 fastapi）必须仍可 import apexpilot.kernel
+http = ["fastapi>=0.110", "uvicorn>=0.27"]
+# 标准库 sqlite3 即可，无需额外依赖
+sqlite = []
+test = ["pytest>=7.4", "pytest-asyncio>=0.23"]
+# 开发侧检查工具；不属于运行时依赖，安装本包的人不会拿到它
+dev = ["ruff>=0.6"]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["apexpilot*"]
+
+# 带上类型标记：装下去之后 IDE 与 mypy 才肯把包当已标注类型看待
+[tool.setuptools.package-data]
+apexpilot = ["py.typed"]

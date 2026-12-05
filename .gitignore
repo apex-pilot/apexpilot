@@ -1,0 +1,16 @@
+# 开发环境：venv 属于本机，不属于仓库
+.venv/
+# sdk/pyproject.toml 没有 [project] 段（只是工具配置锚点），uv 生成的锁文件是空的，无保留价值
+uv.lock
+
+# 工具与测试缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 包构建产物（真正的发布物是 src/，wheel 是可再生的中间产物）
+apexpilot-framework/build/
+apexpilot-framework/dist/
+*.egg-info/
