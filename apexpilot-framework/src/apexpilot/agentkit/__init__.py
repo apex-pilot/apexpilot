@@ -55,14 +55,24 @@ from .recall import (
     recall_relevant,
 )
 from .replay import (
+    ArgumentChange,
+    ArgumentDiff,
+    DiffKind,
     FileTapeStore,
     MemoryTapeStore,
+    SequenceDiff,
+    SequenceError,
+    SequenceReport,
     TapeEntry,
     TapeError,
     TapeMissError,
     TapeMode,
     TapeProvider,
+    ToolStep,
+    compare_sequences,
     tape_key,
+    tool_sequence,
+    tool_sequence_from_chunks,
 )
 from .sandbox import (
     Enforced,
@@ -145,6 +155,17 @@ __all__ = (
     "TapeMode",
     "TapeProvider",
     "tape_key",
+    # 执行重放 A 层（工具调用序列对比）
+    "ToolStep",
+    "ArgumentDiff",
+    "ArgumentChange",
+    "SequenceDiff",
+    "SequenceReport",
+    "SequenceError",
+    "DiffKind",
+    "compare_sequences",
+    "tool_sequence",
+    "tool_sequence_from_chunks",
     "RECALL_PREFIX",
     "default_scorer",
     # 沙箱（可替换的工具执行边界）

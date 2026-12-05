@@ -15,17 +15,39 @@ from __future__ import annotations
 from .errors import TapeError, TapeMissError
 from .models import TAPE_SCHEMA_VERSION, TapeEntry
 from .provider import TapeMode, TapeProvider, tape_key
+from .sequence import (
+    ArgumentChange,
+    ArgumentDiff,
+    DiffKind,
+    SequenceDiff,
+    SequenceError,
+    SequenceReport,
+    ToolStep,
+    compare_sequences,
+    tool_sequence,
+    tool_sequence_from_chunks,
+)
 from .store import FileTapeStore, MemoryTapeStore, TapeStore
 
 __all__ = (
     "TAPE_SCHEMA_VERSION",
+    "ArgumentChange",
+    "ArgumentDiff",
+    "DiffKind",
     "FileTapeStore",
     "MemoryTapeStore",
+    "SequenceDiff",
+    "SequenceError",
+    "SequenceReport",
     "TapeEntry",
     "TapeError",
     "TapeMissError",
     "TapeMode",
     "TapeProvider",
     "TapeStore",
+    "ToolStep",
+    "compare_sequences",
     "tape_key",
+    "tool_sequence",
+    "tool_sequence_from_chunks",
 )
