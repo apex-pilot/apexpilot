@@ -20,9 +20,23 @@ from .errors import (
     EmptyQueryError,
     KnowledgeError,
     MissingChunkError,
+    ParserUnavailableError,
+    UnsupportedFormatError,
 )
 from .manifest import MANIFEST
 from .models import Chunk, ChunkDraft, Document, IngestResult, SearchHit
+from .parsers import (
+    EXTRAS_HINT,
+    DocumentParser,
+    DocxParser,
+    HtmlParser,
+    ParsedBlock,
+    ParsedDocument,
+    ParserRegistry,
+    PdfParser,
+    TextParser,
+    default_registry,
+)
 from .rerank import (
     KeywordReranker,
     LLMReranker,
@@ -35,6 +49,7 @@ from .service import KnowledgeBase, KnowledgeStats
 from .stores import ChunkStore, DocSummary, MemoryChunkStore, SqlChunkStore
 
 __all__ = (
+    "EXTRAS_HINT",
     "MANIFEST",
     "Chunk",
     "ChunkDraft",
@@ -42,9 +57,12 @@ __all__ = (
     "ChunkingError",
     "ChunkingStrategy",
     "DocSummary",
+    "DocxParser",
     "Document",
+    "DocumentParser",
     "EmptyQueryError",
     "FixedWindowChunker",
+    "HtmlParser",
     "IngestResult",
     "KeywordReranker",
     "KnowledgeBase",
@@ -55,12 +73,20 @@ __all__ = (
     "MissingChunkError",
     "NoReranker",
     "ParagraphChunker",
+    "ParsedBlock",
+    "ParsedDocument",
+    "ParserRegistry",
+    "ParserUnavailableError",
+    "PdfParser",
     "Reranker",
     "SearchHit",
     "SqlChunkStore",
     "StructureFirstChunker",
+    "TextParser",
+    "UnsupportedFormatError",
     "chunker_by_name",
     "default_chunker",
+    "default_registry",
     "default_reranker",
     "reranker_by_name",
     "split_paragraphs",

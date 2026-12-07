@@ -7,6 +7,8 @@ __all__ = (
     "EmptyQueryError",
     "KnowledgeError",
     "MissingChunkError",
+    "ParserUnavailableError",
+    "UnsupportedFormatError",
 )
 
 
@@ -48,3 +50,29 @@ class MissingChunkError(KnowledgeError):
     """
 
     code = "missing_chunk"
+
+
+class ParserUnavailableError(KnowledgeError):
+    """解析某个格式需要的可选依赖没装。
+
+    这是**环境问题**，不是数据问题：返回空文本会让人以为「这份 PDF 是空的」，
+    于是去查文件，查半天查不到——错的方向比错本身更费时间。
+    """
+
+    code = "parser_unavailable"
+
+    def __init__(self, module: str, hint: str = "") -> None:
+        self.module = module
+        self.hint = hint
+        tail = f"；{hint}" if hint else ""
+        super().__init__(f"缺少可选依赖 {module}{tail}")
+
+
+class UnsupportedFormatError(KnowledgeError):
+    """没有解析器认领这个格式（或文件名里没有扩展名）。
+
+    同样不能兜底成「当成纯文本读」：二进制格式硬解出来是乱码，入库后表现为
+    「搜索命中一堆看不懂的内容」，比直接报不支持更难排查。
+    """
+
+    code = "unsupported_format"

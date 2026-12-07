@@ -7,11 +7,12 @@
 分层：
 
 - :class:`Transport`：消息怎么搬（stdio / Streamable HTTP / 旧版 HTTP+SSE）
-- :class:`MCPClient`：握手、请求/响应按 id 关联、取工具、调工具
+- :class:`MCPClient`：握手、请求/响应按 id 关联、取工具、调工具、resources/prompts、
+  处理服务端反向发来的 ``sampling/createMessage``
 - :func:`mcp_tools`：把远端工具包成 ``ToolSpec``，Agent 那边零改动
 """
 
-from .client import MCPClient
+from .client import MCPClient, Sampler, SamplingRequest, SamplingResult
 from .errors import (
     MCPConnectionError,
     MCPError,
@@ -32,6 +33,9 @@ __all__ = (
     "MCPProtocolError",
     "MCPTimeoutError",
     "MCPToolError",
+    "Sampler",
+    "SamplingRequest",
+    "SamplingResult",
     "LegacySseTransport",
     "StdioTransport",
     "StreamableHttpTransport",

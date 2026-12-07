@@ -16,8 +16,9 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping, Optional
 
+from apexpilot.kernel.audit import Actor, AuditEvent, AuditSink, ResourceRef
 from apexpilot.kernel.graph import EdgeSpec, GraphSpec, GraphValidator, NodeSpec
 
 from ..checkpoint import (
@@ -44,6 +45,7 @@ from .errors import (
     UnsupportedConfigError,
 )
 from .events import (
+    CANCEL,
     FANOUT,
     INTERRUPT,
     NODE_END,
@@ -55,6 +57,14 @@ from .events import (
     EventSink,
 )
 from .registry import NodeRegistry, RouterRegistry
+from .runcontrol import (
+    CancelRequest,
+    RunCancelled,
+    RunControlStore,
+    RunState,
+    reset_cancel_scope,
+    set_cancel_scope,
+)
 
 __all__ = ("Engine", "RunResult", "InterruptInfo", "BranchError", "Reducer")
 
@@ -87,13 +97,15 @@ class InterruptInfo:
 class RunResult:
     """执行结果。``status`` 为 ``done_with_errors`` 时 ``errors`` 必然非空。"""
 
-    status: Literal["done", "interrupted", "done_with_errors"]
+    status: Literal["done", "interrupted", "done_with_errors", "cancelled"]
     state: State
     path: tuple[str, ...]
     steps: int
     elapsed: float = 0.0
     stack_depth: int = 1
     interrupt: InterruptInfo | None = None
+    #: 取消时带上是"谁因为什么"停的；``status == "cancelled"`` 时必然非空
+    cancel: Optional[CancelRequest] = None
     errors: tuple[BranchError, ...] = ()
     #: 已配置持久化时，中断后返回的审批 ID——用它调 :meth:`Engine.resume`
     approval_id: str | None = None
@@ -132,6 +144,8 @@ class Engine:
         interrupts: InterruptStore | None = None,
         thread_id: str = "default",
         node_checkpoints: bool = False,
+        control: RunControlStore | None = None,
+        audit_sink: AuditSink | None = None,
     ) -> None:
         self._graph = graph
         self._nodes = nodes
@@ -144,6 +158,9 @@ class Engine:
         self._interrupts = interrupts
         self._thread_id = thread_id
         self._node_checkpoints = node_checkpoints
+        #: 取消信号落点。不给就**没有**取消能力——不假装支持（同进程事件在多副本下必然失效）
+        self._control = control
+        self._audit_sink = audit_sink
         if (checkpoints is None) != (interrupts is None):
             raise EngineError(
                 "checkpoints 与 interrupts 必须同时提供或同时省略——只给一半会导致「能存不能恢复」"
@@ -276,8 +293,21 @@ class Engine:
         *,
         resume: Mapping[str, Any] | None = None,
         on_event: EventSink | None = None,
+        run_id: str | None = None,
+        deadline: float | None = None,
     ) -> RunResult:
+        """跑一次。
+
+        :param run_id: 这次执行的标识，取消就用它（默认取 ``thread_id``）。
+            **同一 thread 并发跑两次必须显式传不同的 run_id**，否则取消会串台。
+        :param deadline: 软超时（秒）。到点后在**下一个节点边界**转成取消——不打断
+            正在跑的节点，理由见 :mod:`apexpilot.agentkit.engine.runcontrol`。
+        """
         started = time.perf_counter()
+        resolved_run_id = str(run_id or self._thread_id)
+        deadline_at = time.perf_counter() + deadline if deadline is not None else None
+        if self._control is not None:
+            self._control.set_state(resolved_run_id, RunState.RUNNING)
         steps = 0
         trace: list[str] = []
         seen: dict[tuple[str, str], list[str]] = {}
@@ -313,6 +343,18 @@ class Engine:
 
         while True:
             frame = stack[-1]
+            # 协作点 1：节点边界。放在 steps 计数与 trace 之前——被取消的节点不算"执行过"
+            pending = self._pending_cancel(resolved_run_id, deadline_at, deadline)
+            if pending is not None:
+                return self._cancelled(
+                    pending,
+                    work=work,
+                    trace=trace,
+                    steps=steps,
+                    started=started,
+                    stack=stack,
+                    on_event=on_event,
+                )
             if steps >= self._max_steps:
                 raise LoopDetectedError(
                     frame.node_id, tuple(trace), f"超过步数预算 {self._max_steps}"
@@ -374,8 +416,21 @@ class Engine:
                 continue
 
             impl = self._nodes.resolve(spec.type)
+            # 协作点 2：把取消请求放进上下文，节点内的 check_cancelled() 才看得见它
+            scope = set_cancel_scope(self._cancel_probe(resolved_run_id))
             try:
                 out = impl(spec.config, work)
+            except RunCancelled as signal:
+                # 节点自己发现"该停了"：它比边界检查更及时，且停在一个干净的批次之间
+                return self._cancelled(
+                    signal.request,
+                    work=work,
+                    trace=trace,
+                    steps=steps,
+                    started=started,
+                    stack=stack,
+                    on_event=on_event,
+                )
             except NodeInterrupt as signal:
                 version_cursor += 1
                 checkpoint = _checkpoint(stack, work)
@@ -407,6 +462,8 @@ class Engine:
                         "checkpoint_version": version_cursor,
                     },
                 )
+                if self._control is not None:
+                    self._control.set_state(resolved_run_id, RunState.FINISHED)
                 return RunResult(
                     status="interrupted",
                     state=dict(work),
@@ -436,6 +493,9 @@ class Engine:
                     },
                 )
                 raise NodeExecutionError(frame.node_id, tuple(trace), exc) from exc
+            finally:
+                # 必须复位：上下文是协程/线程共享的，漏掉一次会让"下一次执行"误以为已被取消
+                reset_cancel_scope(scope)
 
             # 节点执行成功。这里**不落检查点**：恢复点已经由本轮的 node_start 建立，
             # 对应的状态是「这个节点还没跑」；若在此再存一个「已跑完」的版本，
@@ -483,7 +543,22 @@ class Engine:
 
             follow = self._pop_level(stack, work)
             if follow is None:
+                # 协作点 3：结束前再看一眼。最后一个节点执行期间到达的取消，不能被
+                # 「结果已经产出」悄悄吞掉——用户点了取消却看到"完成"，比慢一点更糟
+                pending = self._pending_cancel(resolved_run_id, deadline_at, deadline)
+                if pending is not None:
+                    return self._cancelled(
+                        pending,
+                        work=work,
+                        trace=trace,
+                        steps=steps,
+                        started=started,
+                        stack=stack,
+                        on_event=on_event,
+                    )
                 status = "done_with_errors" if branch_errors else "done"
+                if self._control is not None:
+                    self._control.set_state(resolved_run_id, RunState.FINISHED)
                 self._emit(
                     on_event,
                     RUN_END,
@@ -557,6 +632,121 @@ class Engine:
             },
             on_event=on_event,
         )
+
+    # ------------------------------------------------------------ 取消
+    def _cancel_probe(self, run_id: str) -> Callable[[], CancelRequest | None] | None:
+        """给节点内协作点用的查询函数：**每次 check 都真的去 store 问一次**。
+
+        不能传快照：节点开始之后到达的取消，快照里看不到，而那正是"点了取消还在跑"。
+        """
+        if self._control is None:
+            return None
+        return lambda: self._control.cancel_request(run_id)
+
+    def _pending_cancel(
+        self, run_id: str, deadline_at: float | None, deadline: float | None
+    ) -> CancelRequest | None:
+        """节点边界上的判定：有人要取消，或者 deadline 到了。
+
+        没有 control store 就返回 ``None``——**不假装支持取消**。用同进程事件去实现的话，
+        多副本部署下"界面已取消、另一个 worker 还在跑"是必然。
+        """
+        if self._control is None:
+            return None
+        request = self._control.cancel_request(run_id)
+        if request is not None:
+            return request
+        if deadline_at is not None and time.perf_counter() > deadline_at:
+            return self._control.request_cancel(
+                run_id,
+                reason=f"deadline {deadline}s 已到",
+                requested_by="deadline",
+            )
+        return None
+
+    def _cancelled(
+        self,
+        request: CancelRequest,
+        *,
+        work: State,
+        trace: list[str],
+        steps: int,
+        started: float,
+        stack: list[_Frame],
+        on_event: EventSink | None,
+    ) -> RunResult:
+        """把"停止"收敛成一次可解释的结束：状态落地 + 审计 + 事件 + 返回。
+
+        返回的检查点是**最后一次真正落盘的那个**（不是内存里最新的）：取消之后若要
+        恢复，应当从落盘点重跑，而不是从一个没被持久化过的中间态开始。
+        """
+        if self._control is not None:
+            self._control.set_state(request.run_id, RunState.CANCELLED)
+        self._write_cancel_audit(request)
+
+        checkpoint = self._latest_checkpoint(stack, work)
+        self._emit(
+            on_event,
+            CANCEL,
+            {
+                "run_id": request.run_id,
+                "reason": request.reason,
+                "requested_by": request.requested_by,
+                "step": steps,
+            },
+        )
+        self._emit(
+            on_event,
+            RUN_END,
+            {
+                "status": "cancelled",
+                "steps": steps,
+                "elapsed": time.perf_counter() - started,
+                "run_id": request.run_id,
+                "reason": request.reason,
+            },
+        )
+        return RunResult(
+            status="cancelled",
+            state=dict(work),
+            path=tuple(trace),
+            steps=steps,
+            elapsed=time.perf_counter() - started,
+            stack_depth=len(stack),
+            cancel=request,
+            _checkpoint=checkpoint,
+        )
+
+    def _latest_checkpoint(self, stack: list[_Frame], work: State) -> dict[str, Any]:
+        """取最近一次落盘的检查点；还没有（或没配存储）就用当前内存快照。"""
+        if self._checkpoints is not None:
+            try:
+                latest = self._checkpoints.latest(self._thread_id)
+            except UnknownThreadError:
+                return _checkpoint(stack, work)
+            return {"stack": list(latest.stack), "state": dict(latest.state)}
+        return _checkpoint(stack, work)
+
+    def _write_cancel_audit(self, request: CancelRequest) -> None:
+        """写一条 ``run.cancel``（Q-25 十个必发触发点之一）。
+
+        审计失败**不影响取消**：日志告警即可。反过来的话，一个审计表写不进去就会让
+        "用户点取消"这个动作失败，比漏记一条更糟。
+        """
+        if self._audit_sink is None:
+            return
+        try:
+            self._audit_sink.write(
+                AuditEvent(
+                    action="run.cancel",
+                    actor=Actor(subject_id=request.requested_by or "system", kind="system"),
+                    resource=ResourceRef(type="run", id=request.run_id),
+                    reason_code="cancelled",
+                    extra={"reason": request.reason},
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - 审计不能阻断取消
+            _log.warning("写 run.cancel 审计失败（不影响取消）：%s: %s", type(exc).__name__, exc)
 
     def _persist(
         self,

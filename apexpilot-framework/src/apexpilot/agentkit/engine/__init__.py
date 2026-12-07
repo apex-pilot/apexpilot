@@ -5,6 +5,7 @@
 - :class:`NodeRegistry` / :class:`RouterRegistry` —— 注册与装配期校验
 - :class:`Engine` —— 执行（栈式主循环、子图、并行、reducer、中断恢复）
 - :mod:`control` —— 节点返回的控制信号
+- :mod:`runcontrol` —— 执行取消（协作式、跨进程、幂等）
 
 设计口径见 ``docs/实施/裁决-Q09.md`` 与 ``docs/实施/P2-T15-spike*``。
 """
@@ -31,6 +32,7 @@ from .errors import (
     UnsupportedConfigError,
 )
 from .events import (
+    CANCEL,
     EVENT_TYPES,
     FANOUT,
     INTERRUPT,
@@ -43,11 +45,31 @@ from .events import (
     EventSink,
 )
 from .registry import NodeFn, NodeRegistry, RouterFn, RouterRegistry
+from .runcontrol import (
+    CancelRequest,
+    MemoryRunControlStore,
+    RunCancelled,
+    RunControlError,
+    RunControlStore,
+    RunState,
+    check_cancelled,
+    current_cancel_request,
+)
 from .runner import BranchError, Engine, InterruptInfo, Reducer, RunResult
 
 __all__ = (
     # 执行
     "Engine",
+    # 取消（Q-19）
+    "CANCEL",
+    "CancelRequest",
+    "MemoryRunControlStore",
+    "RunCancelled",
+    "RunControlError",
+    "RunControlStore",
+    "RunState",
+    "check_cancelled",
+    "current_cancel_request",
     "RunResult",
     "InterruptInfo",
     "BranchError",

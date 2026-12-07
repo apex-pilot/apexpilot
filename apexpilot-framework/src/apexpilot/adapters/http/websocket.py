@@ -31,6 +31,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ...gateway.auth.errors import AuthError
 from ...kernel.errors import ApexPilotError
 
 __all__ = (
@@ -43,6 +44,7 @@ __all__ = (
     "FrameReader",
     "WebSocket",
     "WebSocketApp",
+    "WebSocketAuth",
     "WebSocketDisconnected",
     "WebSocketError",
     "WebSocketRouter",
@@ -542,6 +544,63 @@ class WebSocketApp:
         else:
             # handler 正常返回但没关连接：替它关，避免连接悬挂到超时
             await socket.close(CLOSE_NORMAL)
+
+
+class WebSocketAuth:
+    """给 WS 连接补上身份，把它包在 :class:`WebSocketApp` 外面。
+
+    **为什么必须有这一层**：浏览器的 ``new WebSocket(url)`` 不能设置
+    ``Authorization`` 头，所以 WS 的凭证只能走 query（``?token=``）或子协议。
+    不封装的话，每个宿主都要把同一段「取 token → 验签 → 塞进 scope.state」重写一遍，
+    而写漏的后果是 principal 为 None——表现成「连上了但立刻被 1008 踢掉」。
+
+    三条口径与 HTTP 侧对齐：
+
+    1. 验签失败**在握手阶段**拒绝（``websocket.close`` 1008），不是 accept 之后再关；
+    2. 身份写进 ``scope["state"]["apexpilot.principal"]``，与中间件链同一位置；
+    3. 限流按主体计——认证走的是同一个 :class:`AuthGateway`，不另开一条路。
+    """
+
+    __slots__ = ("_app", "_auth", "_query_param")
+
+    def __init__(self, app: Any, auth: Any, *, query_param: str = "token") -> None:
+        if not callable(app):
+            raise TypeError("app 必须是 ASGI callable")
+        if auth is None or not callable(getattr(auth, "authenticate", None)):
+            raise TypeError("auth 必须实现 authenticate(token, ip=...)")
+        self._app = app
+        self._auth = auth
+        self._query_param = query_param
+
+    def _token(self, scope: Mapping[str, Any]) -> str | None:
+        query = _parse_query(scope.get("query_string", b"") or b"")
+        token = query.get(self._query_param)
+        if token:
+            return token
+        for name, value in scope.get("headers", []):
+            if name.decode("latin-1").lower() == "authorization":
+                raw = value.decode("latin-1").strip()
+                if raw.lower().startswith("bearer "):
+                    return raw[7:].strip()
+        return None
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "websocket":
+            await self._app(scope, receive, send)
+            return
+        try:
+            principal = self._auth.authenticate(self._token(scope))
+        except AuthError as exc:
+            socket = WebSocket(send, receive, path=str(scope.get("path", "/")))
+            # 未 accept 就 close = 拒绝握手：客户端能明确区分「认证失败」与「服务故障」
+            await socket.reject(CLOSE_POLICY_VIOLATION, f"{exc.code}: {exc}")
+            return
+        state = scope.get("state")
+        if not isinstance(state, dict):  # 有些宿主不给 state，自己补一个
+            state = {}
+            scope["state"] = state
+        state["apexpilot.principal"] = principal
+        await self._app(scope, receive, send)
 
 
 def _parse_query(raw: bytes) -> dict[str, str]:

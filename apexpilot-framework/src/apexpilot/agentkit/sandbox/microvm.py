@@ -17,6 +17,8 @@ Kata 的启动、镜像、网络与设备直通都是平台工程，把它们塞
 
 from __future__ import annotations
 
+import os
+import shutil
 from collections.abc import Mapping, Sequence
 from typing import Any, Callable
 
@@ -29,8 +31,14 @@ __all__ = ("MicroVMSandbox",)
 #: 可以由使用方声明「宿主已强制」的能力项。故意只开放这几个：
 #: 墙钟与输出上限是 SDK 自己做的，不需要声明，也不允许被覆盖。
 _ASSUMABLE = frozenset(
-    {"cpu_seconds", "memory_bytes", "max_file_bytes", "max_processes", "network_isolated",
-     "filesystem_isolated"}
+    {
+        "cpu_seconds",
+        "memory_bytes",
+        "max_file_bytes",
+        "max_processes",
+        "network_isolated",
+        "filesystem_isolated",
+    }
 )
 
 
@@ -62,8 +70,7 @@ class MicroVMSandbox:
         unknown = [item for item in assume if item not in _ASSUMABLE]
         if unknown:
             raise SandboxError(
-                f"assume 里有无法识别的能力项 {unknown!r}；"
-                f"可选：{sorted(_ASSUMABLE)}"
+                f"assume 里有无法识别的能力项 {unknown!r}；可选：{sorted(_ASSUMABLE)}"
             )
         self._command = tuple(command)
         self._assume = frozenset(assume)
@@ -90,6 +97,20 @@ class MicroVMSandbox:
                 *self._notes,
             ),
         )
+
+    async def probe(self) -> tuple[bool, str]:
+        """检查 runner 可执行文件在不在。
+
+        只做**存在性**检查，不"跑一下试试"：启动 microVM 是秒级代价，而探测会被
+        管理端点反复调用。真跑一次是 ``execute`` 的事。
+        """
+        binary = str(self._command[0])
+        resolved = binary if os.path.isabs(binary) else shutil.which(binary)
+        if resolved is None:
+            return False, f"找不到 runner 可执行文件 {binary!r}（PATH 里没有）"
+        if not os.access(resolved, os.X_OK):
+            return False, f"{resolved} 存在但不可执行"
+        return True, resolved
 
     async def execute(
         self,

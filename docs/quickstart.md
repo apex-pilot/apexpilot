@@ -1359,7 +1359,567 @@ registry.register(DockerSandbox(image="python:3.11-slim"))
   「零依赖可嵌入」变成假的；
 - **不做跨实现性能对比**：那不是能力，是基准测试。
 
-## 15 下一步
+## 15 观测、审计、结构化输出、缓存
+
+这四件都在 SDK 里，但**默认全关**：不设钩子、不装 sink、不开缓存。这样嵌入式形态不会被静默拖重。
+
+### 15.1 把指标接出去
+
+SDK 只做「标准名 + 标准形状」的聚合，exporter 由你接（Prometheus / OTel 都不进核心包）：
+
+```python
+from apexpilot.kernel import MetricsRegistry
+from apexpilot.kernel.metrics import LLM_TOKENS
+
+metrics = MetricsRegistry()
+metrics.set_hook(lambda sample: print(sample.as_dict()))   # 你的 exporter 写在这里
+
+metrics.counter(LLM_TOKENS, 128, route="smart", kind="in")
+with metrics.timer("api_latency", route="/chat", status="200"):
+    pass
+```
+
+- 不调 `set_hook` = **完全关闭**（热路径只判断一次 `hook is None`）。
+- 钩子必须非阻塞；它抛异常只累加 `metrics.dropped`，不会影响业务。
+- 标准名清单在 `apexpilot.kernel.metrics.METRIC_NAMES`，**新增指标要先登记再用**。
+
+### 15.2 审计事件（契约进 SDK，存储留你）
+
+```python
+from apexpilot.kernel import Actor, AuditTrail, LoggingAuditSink, ResourceRef
+
+trail = AuditTrail(LoggingAuditSink())          # 默认只写日志；落库自己实现 AuditSink
+trail.emit(
+    "authz.denied",                              # 十个必发触发点见 REQUIRED_ACTIONS
+    actor=Actor("user-1", "tenant-a"),
+    resource=ResourceRef("tool", "builtin.echo"),
+    outcome="deny",
+    reason_code="insufficient_capability",
+)
+```
+
+- `extra` 里的 `token` / `password` / `authorization` 一类键会被**丢弃**（不是打码）；
+  需要引用凭证就传 `credential_id`。
+- sink 抛异常只累加 `audit.dropped`，业务照常成功。
+
+### 15.3 结构化输出
+
+```python
+from apexpilot.agentkit import ResponseFormat, StructuredRunner
+
+SCHEMA = {
+    "type": "object",
+    "required": ["title", "score"],
+    "properties": {"title": {"type": "string"}, "score": {"type": "number"}},
+}
+
+runner = StructuredRunner(provider, ResponseFormat(schema=SCHEMA))
+result = await runner.ainvoke(messages)
+result.value        # 已通过 schema 校验
+result.via          # json_schema / json_object / none（走过哪条降级链）
+```
+
+- 供应商声明了 `structured_output="json_schema"` 就走原生强约束；否则自动降级到
+  JSON 模式 + 本地校验，再不行就提示词兜底 + 有限次修复。
+- 校验失败抛 `StructuredOutputError`（带原始文本与错误路径），**绝不返回半成品**。
+- 与流式互斥：同时开会抛 `StructuredRequiresNonStreamError`。
+
+### 15.4 模型响应缓存
+
+```python
+from apexpilot.agentkit import CachePolicy, CachingProvider
+
+cached = CachingProvider(provider, policy=CachePolicy(enabled=True, ttl=300))
+```
+
+- 默认 `enabled=False`，包一层不改变任何行为。
+- **永不缓存**：带 `tools` 的调用、`temperature > 0.2`、含图片/音频的消息。
+- 流式命中按原块边界回放，每块带 `cache_hit=True`；`cached.stats` 有命中率与跳过原因。
+- 缓存键包含 messages / 采样参数 / 工具 schema / response_format，任一变化即 miss。
+
+### 15.5 多副本：把内存实现换成 Redis
+
+```python
+from apexpilot.adapters.redis_store import (
+    RedisBucketStore,
+    RedisIdempotencyStore,
+    RedisNamespace,
+    connect,
+)
+
+redis = connect("redis://localhost:6379/0")      # 需要 pip install 'apexpilot-framework[redis]'
+ns = RedisNamespace("my-app")                    # 键按 app 隔离，一进程多实例互不串
+
+bucket = RedisBucketStore(redis, namespace=ns)    # 限流令牌桶（多副本安全）
+idem = RedisIdempotencyStore(redis, namespace=ns) # 跨进程幂等：claim() / release()
+```
+
+- 令牌桶的时间取 **Redis 服务端的 TIME**，副本时钟漂移不影响额度。
+- 跨进程幂等用 `claim(key, ttl=...)` / `release(key)`；`lock_for()` 在 Redis 实现上**故意抛错**
+  —— 返回一个进程内锁等于给你一个假锁。
+- Redis 连不上就抛 `RedisUnavailableError`，**不会**悄悄退回内存实现。
+
+---
+
+## 16 把韧性打开（重试 / 降级 / 熔断）
+
+供应商超时和 5xx 是必然而非意外。三件事都挂在**网关**上（不是 provider 上），
+所以每接一家供应商不用重写一遍重试；而且**默认全关**——不写策略就与没有这层完全一致。
+
+```python
+from apexpilot.gateway.model import BreakerPolicy, ModelGateway, ModelRoute, RetryPolicy
+
+gateway = ModelGateway(
+    [
+        ModelRoute(
+            "smart",
+            openai_provider,
+            retry=RetryPolicy(max_attempts=2, base_delay=0.5),   # 首发 + 2 次重试
+            fallbacks=("safe",),                                 # 重试耗尽才降级
+            breaker=BreakerPolicy(failure_threshold=5, open_seconds=30),
+        ),
+        ModelRoute("safe", local_provider),                      # 不配策略 = 老行为
+    ]
+)
+```
+
+三条边界，都是踩过才知道的：
+
+| 场景 | 行为 | 为什么 |
+|---|---|---|
+| 流式**已吐出 chunk** 后失败 | 抛 `stream_interrupted`，**不重试** | 重来一次会让前端拼出两段不连续的文本，比报错更难查 |
+| 降级到备用路由 | 重新做配额预检 | 降级不能绕开配额，否则配额形同虚设 |
+| 计量 | 只记最终那一次 | 重试 3 次记 3 次用量 = 账单翻倍 |
+
+- 只重试四类：`timeout` / `connection` / `rate_limited` / `server_error`。
+  参数写错、内容被过滤、上下文超长**永不重试**——重试一万次也是同样的结果。
+- 熔断键是 `provider.model_id`，**不做全局熔断**：一个模型挂不牵连其他模型。
+- **多副本必须换共享熔断**，否则每个副本各熔一段，整体失效时间变成 N × `open_seconds`：
+
+  ```python
+  from apexpilot.adapters.redis_store import RedisBreakerStore
+
+  gateway = ModelGateway(
+      routes,
+      breaker_store=RedisBreakerStore(
+          redis, namespace=ns, failure_threshold=5, open_seconds=30
+      ),
+  )
+  ```
+
+  半开期的探测位用 Redis `SET NX` 抢，**只放一个副本进去探**；抢不到的直接快速失败。
+- 想点着看：`npm run dev` → 模型 → 「韧性（重试/降级/熔断）」，三步连着跑：
+  只坏 1 次 → 重试成功；一直坏 → 降级；再调 → 熔断直接跳过 provider。
+
+---
+
+## 17 细粒度权限（RBAC / ABAC）
+
+`scope` 只能表达「一类操作」，表达不了「这条记录归谁」。权限分两层，**都要过**：
+
+```
+gateway/auth  scope        「你能不能进这扇门」
+kernel/rbac   capability   「进门后能动哪张桌子」
+```
+
+```python
+from apexpilot.kernel import (
+    Action,
+    MemoryPolicyStore,
+    MemoryRoleStore,
+    RbacEngine,
+    RbacPolicy,
+    Role,
+)
+
+roles = MemoryRoleStore()
+roles.add_role(Role("viewer", frozenset({"doc:read"})))
+roles.add_role(Role("editor", frozenset({"doc:write"}), inherits="viewer"))   # 单链继承
+roles.assign("alice", "acme", "editor")
+
+policies = MemoryPolicyStore()
+policies.add(RbacPolicy("own-docs", capability="doc:write", owner_only=True))     # 只能改自己的
+
+rbac = RbacEngine(roles, policies)
+decision = rbac.check(principal, Action("doc", "write", {"owner": "bob"}))
+print(decision.effect)        # Effect.DENY
+print(decision.reason_code)   # policy_denied —— 有 capability，但策略不许
+```
+
+四条边界（每条都对应一类真实事故）：
+
+| 场景 | 行为 | 为什么 |
+|---|---|---|
+| 缺 capability | 403 `insufficient_capability`，理由里**只有 capability** | 带上资源 id，403 就成了存在性探测接口 |
+| 角色源 / 策略源挂了 | 503 `policy_unavailable` | 与「没权限」分开，否则一次存储故障会被当成用户权限不足 |
+| 角色继承成环 | 装配期 `ValueError` | 运行期才发现的表现是死循环或能力静默丢失 |
+| 策略写了几条 allow | **白名单**：不命中就拒 | 否则「只写几条 allow」会变成「其余全放行」，与写的人本意相反 |
+
+- 角色的 capability 用 `resource:action`，支持 `doc:*` 与 `*`，**不做前缀通配**（`doc*`
+  会连 `doc_secret` 一起放行，而写配置的人看不出差别）。
+- 策略只支持五个条件：capability / tenant / `owner_only` / `context_equals` / `require_scopes`。
+  要更复杂的判断就在宿主里写代码——**不做通用 DSL**，因为 DSL 一旦能算表达式就得有人维护解释器。
+- 想点着看：`npm run dev` → 内核 → 「细粒度权限」，四步连跑（读→写→删→自我提权）。
+
+---
+
+## 18 事件：SSE 与 WS 两条传输
+
+同一份事件流可以挂两种出口，**规则只有一套**：
+
+```python
+from apexpilot.adapters.http import WebSocketApp, WebSocketAuth, WebSocketRouter
+from apexpilot.gateway.event import EventGateway, mount_events, mount_events_ws
+
+events = EventGateway(bus, allowed_topics=("domain.", "telemetry."))
+
+mount_events(router, events)                       # SSE：GET /events（Last-Event-ID 续推）
+ws_router = WebSocketRouter()
+mount_events_ws(ws_router, events)                 # WS： GET /events/ws
+websocket = WebSocketAuth(WebSocketApp(ws_router), auth)   # 浏览器 WS 不能带 Authorization 头
+```
+
+| 维度 | SSE | WS |
+|---|---|---|
+| 续推游标 | `Last-Event-ID` 头 | 首帧 `{"resume_from": 12}` 或 query `resume_from=12` |
+| 序号 | `id: 13` | `{"seq": 13, ...}` —— **同一个数字** |
+| 能不能补课 | 响应头 `x-event-replay: offset\|none` | **首帧 hello**（WS 没有响应头） |
+| 背压 | `domain` 至少一次 / `telemetry` 最多一次 | 同一套，不另立 |
+
+三点必须知道的：
+
+- **凭证只能走 query**：浏览器的 `new WebSocket()` 不能设置 `Authorization` 头，
+  所以用 `?token=<jwt>`。`WebSocketAuth` 就是干这件事的，不包它 principal 恒为 None。
+- **拒绝握手用 1008**（policy violation）：缺 scope、topic 不在白名单、首帧超时。
+  客户端看到 1008 该去改请求，**不要重连重试**——重连只会一直 1008。
+- **`replay: none` 就别假装能续推**：没有 store 时 seq 为 `null`，断了只能从新事件开始。
+
+想点着看：`npm run dev` → 事件 → 「事件 WS 推送（补课 + 续推）」，面板会
+发布 → 连上补课 → 再发布 → 从上一 seq 续推，证明不重不丢。
+
+---
+
+## 19 记忆自动抽取
+
+手动「记住这个」没人会用；但自动写数据又有风险——写重或写错，用户画像就慢慢失真。
+两条硬要求因此不是加分项：**幂等** 与 **冲突可追溯**。
+
+```python
+from apexpilot.adapters.memory import InMemoryStore
+from apexpilot.modules.memory import ExtractionPolicy, MemoryExtractor, MemoryService
+
+memory = MemoryService(InMemoryStore())
+extractor = MemoryExtractor(
+    memory,
+    model,                                       # 任意 ModelProvider（走 Q-20 结构化输出）
+    policy=ExtractionPolicy(every_turns=6, token_threshold=1500),
+)
+
+# 生产路径：每轮顺手喂一句，**不 await** —— 达阈值才排后台任务
+extractor.observe(scope, "我在上海，用 UTC+8")
+
+# 想立刻抽（脚本 / 测试 / 面板）
+result = await extractor.flush(scope, ["我在上海", "项目用 pytest -q"])
+print(extractor.stats())      # dropped 是最该盯的数
+```
+
+四条边界：
+
+| 场景 | 行为 | 为什么 |
+|---|---|---|
+| 同一句话抽两次 | 不新增、**版本号不动** | 抬版本会让乐观锁白失败一次，而内容其实没变 |
+| 改口（同 key 新值） | 覆盖，旧值进 `meta["superseded"]` 链 | 记忆的价值一半在"现在是什么"，另一半在"曾经是什么" |
+| 模型挂了 | `ok=False` + `dropped+=1`，**不抛给对话** | 记忆模块挂了不能让人聊不下去 |
+| 形状不对 | 整批丢弃（不是猜） | 猜出来的记忆比没有记忆更坏 |
+
+- `observe()` 是同步方法：调用方只能"顺手喂一句"，不能 `await` 它。
+- 后台同一时刻只跑一个抽取任务——对话越快，排队只会让抽取越多。
+- 想点着看：`npm run dev` → 记忆 → 「记忆自动抽取」，四步连跑：
+  抽 → 再抽（版本不变）→ 改口（superseded 链）→ 模型挂掉（HTTP 仍 200）。
+
+---
+
+## 20 文档解析（PDF / Word / HTML）
+
+`KnowledgeBase.ingest()` 只吃纯文本。用户的文档是 PDF——中间那一步不能靠宿主
+「自己想办法」，因为 **溯源信息全在这一步产生**，丢了就找不回来。
+
+```python
+from apexpilot.modules.knowledge import default_registry
+
+parsed = default_registry().parse(pdf_bytes, filename="手册.pdf")
+
+print(parsed.parser, parsed.meta["pages"])          # pdf 12
+print(parsed.blocks[0].locator)                     # {'page': 1}
+
+# 直接喂给知识库；locator 按段落序号进 meta["locators"]
+await kb.ingest(parsed.as_document("manual", "手册"))
+```
+
+| 格式 | 实现 | locator | 依赖 |
+|---|---|---|---|
+| `.txt` / `.md` / `.markdown` | 标准库 | 行号 + 当前标题 | 无 |
+| `.html` / `.htm` | 标准库 `html.parser` | 标题路径 + 段落序号（跳脚本/导航） | 无 |
+| `.pdf` | `pypdf` | 页号（1 起） | `apexpilot[parsers]` |
+| `.docx` | `python-docx` | 段落序号 + Heading 样式 | `apexpilot[parsers]` |
+
+三条不妥协：
+
+1. **没装 extras 就报错，不返回空文本。** `parser_unavailable` vs `unsupported_format`
+   必须分得开——前者是环境问题，后者是输入问题。返回空会让用户去查文件，查不到。
+2. **每个块都要有 locator。** 检索结果只说"在某篇文档里"，等于没有溯源。
+3. **`text` 由 blocks 拼出，不用原始解码结果。** 这是解析层与切分层之间唯一的公共
+   坐标（`chunk.meta["paragraph"]` ↔ `meta["locators"]` 下标）。
+
+自己的格式（扫描件 OCR、Excel、Confluence 导出）：
+
+```python
+registry = default_registry()
+
+@dataclass(frozen=True)
+class OcrParser:
+    name = "ocr"
+    extensions = (".png", ".jpg")
+
+    def parse(self, data, *, filename=""):
+        return ParsedDocument.from_blocks(
+            [ParsedBlock(text=ocr(data), locator={"page": 1})], parser=self.name
+        )
+
+registry.register(OcrParser())     # 扩展名被占用会拒绝注册（不静默覆盖）
+```
+
+---
+
+## 21 上下文预算与组装
+
+`compress_history` 让历史变短，但它不知道"还能装多少"。组装器回答的是另一个问题：
+**这一次调用里，谁进、谁不进、为什么。**
+
+```python
+from apexpilot.agentkit import ContextAssembler, ContextBudget, Layer, Priority
+
+assembler = ContextAssembler(
+    ContextBudget(max_tokens=8000, reserve_output=2000),   # 留 2000 给输出
+    tool_rank=lambda tool: recent_calls[tool["name"]],     # 有调用频率就传进来
+)
+
+ctx = assembler.build([
+    Layer("system", Priority.P0, messages=(system_message,)),
+    Layer("user", Priority.P0, messages=(Message.user(question),)),
+    Layer("tools", Priority.P1, tools=tuple(tool_schemas)),
+    Layer("memory:profile", Priority.P2, messages=(recalled,), score=0.9),
+    Layer("knowledge:doc-1", Priority.P2, messages=(chunk,), score=0.4),
+    Layer("history", Priority.P3, messages=already_compressed_history),
+])
+
+print(ctx.explain())
+# 108/600 tok，4 条消息，2 个工具
+#   system[P0] kept 14tok
+#   user[P0] kept 14tok
+#   tools[P1] kept 23tok
+#   memory:profile[P2] kept 10tok
+#   knowledge:doc-1[P2] dropped 204tok  (整条丢弃（不做半句裁剪）)
+#   history[P3] trimmed 47tok  (丢掉最旧 9 条)
+```
+
+| 段 | 优先级 | 超预算时 | 为什么这样 |
+|---|---|---|---|
+| system / 当前输入 | P0 | **报错**（`context_overflow`） | 丢了就不是同一个问题了；这是配置错，不该在运行时悄悄降级 |
+| 工具 schema | P1 | 按 rank 裁数量，**保留原序** | SDK 不知道调用频率，宿主传 `tool_rank`；重排会偷偷改掉模型对工具偏好的推断 |
+| 记忆 / 知识召回 | P2 | **整条丢**，分低的先丢 | 半句上下文比没有更糟 |
+| 历史对话 | P3 | 从最旧开始丢，且**不留孤儿 tool 消息** | 没有配对 `tool_call` 的工具结果，多数供应商直接 400 |
+
+三处容易踩的：
+
+1. **`reserve_output` 不是装饰。** 把输入塞到刚好满额，输出会被截断在半句话上——比报错更难查，因为看起来"答完了"。
+2. **`build()` 是同步纯函数。** 压缩在调用之前做完，组装器不碰网络；同样输入必得同样输出，所以能缓存、能断言（两次组装的 JSON 字节级一致）。
+3. **输出顺序按输入顺序，不按优先级。** 优先级只决定"谁先被丢"。按优先级拼出来的是 system/工具/记忆/历史乱序，模型读不懂。
+
+模板库只到"取 + 渲染"，版本与 A/B 留宿主：
+
+```python
+from apexpilot.agentkit import DictTemplateSource, PromptLibrary
+
+library = PromptLibrary(DictTemplateSource({"persona": "你是 {role}，回答简洁。"}))
+system = library.system("persona", role="审稿人")
+
+# 缺 id → template_not_found；源挂了 → template_source_unavailable
+# 两者分开：前者改 id，后者重试或告警。空模板绝不返回。
+```
+
+- 想点着看：`npm run dev` → 上下文 → 「上下文组装」，三步连跑：
+  宽松预算（一条不丢）→ 收紧到 220（只丢 P2/P3）→ 压到 P0 以下（400 `context_overflow`）。
+
+---
+
+## 22 跨 Agent 与 MCP 扩展面
+
+### 22.1 A2A 客户端：把别的 Agent 当成任务服务
+
+```python
+from apexpilot.gateway.a2a import A2AClient, InProcessTransport
+
+client = A2AClient(InProcessTransport(other_agent_server), name="b-agent")
+
+task = await client.send("帮我查一下发布顺序")
+task = await client.get(task.id)        # 轮询
+task = await client.cancel(task.id)     # 取消（仅非终态）
+
+# 六态一起消费：input-required 不是错误，是协议的一部分
+task = await client.run("帮我查一下发布顺序", on_input_required=lambda t: ask_user(t))
+```
+
+| 状态 | 客户端该做什么 | 做错了会怎样 |
+|---|---|---|
+| `completed` / `failed` / `canceled` | 返回 | —— |
+| `input-required` | 调 `on_input_required` 拿补充信息，带 `task_id` 续发 | 当失败处理 → 正常的"确认一下"场景崩掉 |
+| `submitted` / `working` | 等一轮再 `tasks/get` | 直接返回 → 拿到一个还没结果的任务 |
+
+三类错误分得开（重试策略完全不同）：`A2ARemoteError`（对方明确拒绝，`rpc_code` 保留原始码）、`A2ATransportError`（连不上，可重试）、`A2AMethodUnsupportedError`（-32601，该换方法）。
+
+`stream()` 的诚实说明：服务端只实现了三个同步方法，**传输不支持真 SSE 时降级为轮询**——降级写在文档里，不是偷偷换语义。宿主接真流时给 transport 加 `stream()` 即可。
+
+### 22.2 MCP：resources / prompts / sampling
+
+```python
+from apexpilot.agentkit.mcp import MCPClient, StdioTransport, SamplingResult
+
+async def sampler(request):
+    return SamplingResult(text=await my_model(request.prompt), model="my-llm")
+
+client = MCPClient(StdioTransport(["node", "server.js"]), name="fs", sampler=sampler)
+
+async with client:
+    tools = await client.list_tools()                 # 自动翻页，结果快照住
+    client.refresh()                                  # 需要新工具时显式重取
+
+    await client.list_resources()                     # 能力未声明 → 本地先拒
+    await client.read_resource("file:///docs/a.md")
+    await client.list_prompts()
+    await client.get_prompt("release-check", {"env": "prod"})   # 渲染在服务端做
+```
+
+四个要点：
+
+1. **翻页遇到游标回环直接报错**。服务端一直回同一个 `nextCursor` 时，最糟的挂法不是报错，是不报错、不停、烧额度。
+2. **工具要快照**。运行期每轮重取会让"模型看到的工具集"随会话漂移；服务端发 `notifications/tools/list_changed` 时快照自动失效。
+3. **能力没声明就本地拒**（`resources` / `prompts`）。否则"服务端回了空列表"会被误读成"它没有资源"。
+4. **sampling 是反向请求**（server → client）。不提供 `sampler` 就不在握手时声明该能力，收到请求回 `-32601`——沉默会让对端一直等到超时。
+
+---
+
+## 23 执行取消
+
+`interrupt` 是**停下来等人**（审批、补信息），`cancel` 是**停下来不留**（用户点了取消、
+超时、熔断）。两者混在一起，恢复逻辑就会去"恢复"一个本不该继续的任务。
+
+```python
+from apexpilot.agentkit.engine import (
+    Engine, MemoryRunControlStore, RunState, check_cancelled,
+)
+
+control = MemoryRunControlStore()          # 多副本换成 Redis / 关系库实现
+engine = Engine(graph, nodes, routers, control=control, audit_sink=sink)
+
+# 别处（另一个进程也行）登记取消
+control.request_cancel("run-42", reason="用户点了取消", requested_by="alice")
+
+result = engine.run(run_id="run-42")
+print(result.status, result.cancel.reason)   # cancelled 用户点了取消
+```
+
+节点内要更及时地停，就在干净的批次之间调一次：
+
+```python
+def long_node(cfg, state):
+    for batch in batches:
+        check_cancelled()        # 已取消 → 抛 RunCancelled，节点不产出
+        do_work(batch)
+    return {"done": True}
+```
+
+三处协作点，缺一处就会"点了取消还在跑"：
+
+| 协作点 | 时机 | 为什么需要 |
+|---|---|---|
+| 节点边界 | 每个节点开始前 | 最便宜，覆盖绝大多数情况 |
+| 节点内 `check_cancelled()` | 节点自己选的位置 | 长节点不主动看，就只能等它跑完 |
+| 结束前 | 最后一个节点之后 | 期间的取消不能被"结果已产出"吞掉 |
+
+四个不妥协：
+
+1. **查 store，不查快照。** 上下文里放的是查询函数而不是取消请求——节点开始之后到达的
+   取消也看得见。代价是每次 check 一次 store 读，所以调用点选在**批次之间**。
+2. **不产生半个节点。** 取消返回的是**最后一次落盘**的检查点（通常是当前节点的
+   `node_start` 快照）：恢复时重跑这个节点，已完成的节点一个都不重跑。
+3. **强杀不做。** Python 线程无法被安全中断；强杀会留下半个节点的副作用，比晚一点停难收拾。
+4. **审计失败不阻断取消。** 一个审计表写不进去，不该让"用户点取消"失败——日志告警即可。
+
+`deadline` 复用同一机制：到点后在**下一个节点边界**转成取消（`requested_by="deadline"`），
+不打断正在跑的节点。
+
+- 想点着看：`npm run dev` → 直接打 `/run/cancel-demo`（`where=inside` / `before`），
+  返回里同时有 `status` / `run_state` / `audit` / `events` 四份证据。
+
+---
+
+## 24 沙箱：能不能用，与防住了什么
+
+沙箱有两个问题要分开回答，混在一起就会赌输：
+
+- **能不能用**（环境事实）：这台机器上有没有 docker 守护进程、有没有 microVM runner；
+- **防住了什么**（设计事实）：这个实现强制了哪些限额、隔离了哪些面。
+
+```python
+from apexpilot.agentkit.sandbox import SandboxRegistry
+
+registry = SandboxRegistry()
+probe = await registry.probe("docker")
+
+print(probe.available, probe.code, probe.detail)
+# False  sandbox_unavailable  找不到可执行文件 'docker'。容器/microVM 后端需要宿主机装好…
+print(probe.capabilities.summary())
+# container: cpu,wall,mem,output,file,proc,net,fs
+```
+
+`probe()` **不抛异常**：没注册、没装后端、守护进程没起，都收敛成
+`available=False` + `code="sandbox_unavailable"` + 一句能直接给人看的原因，并且**照样
+给出能力矩阵**——运维要能看出"缺的是环境，不是这个后端不支持"。探测本身失败，是
+探测这个动作的设计错误。
+
+### Docker 的固定基线
+
+`--cap-drop ALL`、`--security-opt no-new-privileges`、`--network none`、`--read-only`、
+`--rm` 是**基线**，故意不提供关闭参数——能被人一键关掉的基线等于没有基线。想加东西走
+`extra_args`（比如 `--gpus`），但顶不掉基线。
+
+限额与参数一一对应，可以逐项断言（少一条不会报错，只是隔离没了）：
+
+| `Enforced` 字段 | 命令行参数 |
+|---|---|
+| `memory_bytes` | `--memory 256mb` |
+| `cpu_seconds` | `--ulimit cpu=5`（累计 CPU 时间，不是 `--cpus` 核数） |
+| `max_processes` | `--pids-limit 32` |
+| `max_file_bytes` | `--ulimit fsize=…` |
+| `network_isolated` | `--network none` |
+| `filesystem_isolated` | `--read-only` |
+
+### microVM 的诚实性
+
+SDK **不实现虚拟化**：Firecracker / Kata / Cloud Hypervisor 的启动与设备直通是平台工程。
+所以 `MicroVMSandbox` 只定义 runner 协议（stdin 进 JSON、stdout 出 JSON），能力矩阵里
+只报 SDK 真能强制的两项（墙钟超时、输出上限），其余必须由使用方 `assume=` 显式声明，
+且 `notes` 会写明"由宿主保证"。
+
+**不声明就是 `False`。** 报满等于骗人，而隔离强度是会被当作安全前提依赖的。
+
+- 想点着看：`GET /sandbox?candidates=docker,microvm` —— 候选后端**探测但不注册**，
+  面板上能看到"docker 不可用 + 原因"，同时内置两项照常可用。
+
+---
+
+## 25 下一步
 
 | 想知道 | 去哪 |
 |---|---|

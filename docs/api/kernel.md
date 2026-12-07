@@ -2,12 +2,15 @@
 
 # kernel
 
-共 4 项：可用 4。
+共 7 项：可用 7。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [应用工厂与生命周期](#kernelapp-factory) | 可用 | create_app(Settings) 构建一个 app 实例，startup/shutdown 管理生命周期；不启动端口、不连库、不读环境变量。 |
+| [审计事件契约](#kernelaudit) | 可用 | AuditEvent + AuditSink 协议 + 十个必发触发点（REQUIRED_ACTIONS）。SDK 只出契约与触发点，落库表、保留期、查询接口全部由宿主实现；写入失败只累加 dropped，不影响业务。 |
 | [多实例隔离](#kernelinstance-isolation) | 可用 | 同进程内两个 app 的事件总线、工具注册表、策略、任务队列、模型缓存、模块清单各自独立，互不可见。 |
+| [指标聚合与埋点钩子](#kernelmetrics) | 可用 | 进程内 counter / gauge / timer 聚合器，11 个标准指标名，通过 set_metrics_hook(observer) 把样本交给宿主；未设钩子时热路径只判一次 None，不建字典、不取时钟。 |
+| [细粒度权限（RBAC / ABAC）](#kernelrbac) | 可用 | 角色（capability 集合 + 单链继承）与 ABAC 策略（资源归属 / 租户 / 环境 / 额外 scope）两层判定，结果三态（allow / deny / abstain），默认 fail-closed。 |
 | [策略判定](#policycheck) | 可用 | 用三条内置规则（拒匿名 → 需 scope → 租户归属）判定一次操作，返回放行与否、命中的规则，以及拒绝理由。 |
 | [租户分域键](#policytenant) | 可用 | 取当前请求的分域键——isolated 拓扑返回 app_id，shared 拓扑返回主体的 tenant_id。 |
 
@@ -68,6 +71,66 @@ finally:
 
 相关：`kernel.instance-isolation`
 
+<a id="kernelaudit"></a>
+
+### 审计事件契约
+
+- 标识：`kernel.audit`
+- 状态：**可用**
+
+**是什么。** AuditEvent + AuditSink 协议 + 十个必发触发点（REQUIRED_ACTIONS）。SDK 只出契约与触发点，落库表、保留期、查询接口全部由宿主实现；写入失败只累加 dropped，不影响业务。
+
+**解决什么。** 审计是合规链条，字段一改读者的查询就全废，所以字段必须由 SDK 定死；但表结构必须跟宿主的库走（SDK 不拥有数据）。敏感键要「直接丢弃」而不是打码——打码后的 token 前六位仍然不该出现在审计里。
+
+**不做什么。** 不做落库实现、不做保留期与合规导出（non-goals.data-export）、不做审计查询 UI；不记录消息正文与模型输出，只记 id 与摘要。
+
+#### SDK 用法
+
+```python
+from apexpilot.kernel import Actor, AuditTrail, LoggingAuditSink, ResourceRef
+
+trail = AuditTrail(LoggingAuditSink())      # 落库请实现自己的 AuditSink
+trail.emit(
+    "authz.denied",                          # 十个必发触发点见 REQUIRED_ACTIONS
+    actor=Actor("user-1", "tenant-a"),
+    resource=ResourceRef("tool", "builtin.echo"),
+    outcome="deny",
+    reason_code="insufficient_capability",
+)
+```
+
+#### HTTP 用法
+
+```bash
+# GET  /audit/state  → {required[], dropped, recent[]}
+# POST /audit/emit   → {"action": "authz.denied", "outcome": "deny"}
+curl -s -X POST http://127.0.0.1:8000/audit/emit -d '{"action":"authz.denied"}'
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `action` | `string` | 否 | 稳定英文码；只接受 REQUIRED_ACTIONS 里的十项，或 audit.custom.* 前缀<br>例：`"authz.denied"` |
+| `outcome` | `string` | 否 | allow / deny / error<br>例：`"deny"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `event` | `AuditEvent` | 否 | 已落契约的事件（敏感键已丢弃，*_id 引用保留） |
+| `dropped` | `number` | 否 | sink 抛异常丢掉的事件数 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `AUDIT_ACTION_UNKNOWN` | 未知审计 action（只允许内置十项或 audit.custom.* 前缀） | action="whatever.happened" |
+| `AUDIT_OUTCOME_INVALID` | outcome 必须是 allow/deny/error | outcome="maybe" |
+
+相关：`kernel.metrics`
+
 <a id="kernelinstance-isolation"></a>
 
 ### 多实例隔离
@@ -120,6 +183,184 @@ assert not b.ctx.tool_registry.has("module:x.echo")   # 互不可见
 | `APP_STATE_ERROR` | 已 shutdown 的 app 再次 startup | 先 shutdown() 再 startup() |
 
 相关：`kernel.app-factory`
+
+<a id="kernelmetrics"></a>
+
+### 指标聚合与埋点钩子
+
+- 标识：`kernel.metrics`
+- 状态：**可用**
+
+**是什么。** 进程内 counter / gauge / timer 聚合器，11 个标准指标名，通过 set_metrics_hook(observer) 把样本交给宿主；未设钩子时热路径只判一次 None，不建字典、不取时钟。
+
+**解决什么。** 观测数据要在「SDK 侧统一命名」和「宿主侧选 exporter」之间切开。两边都做一遍，最终会得到两套名字对不上的指标——出了问题连不上同一条时间线。而默认开着的聚合器会拖慢嵌入式形态，所以未设钩子必须是零开销。
+
+**不做什么。** 不做 exporter（Prometheus / OTel / statsd 一律留在宿主）；不做指标存储、查询接口、告警阈值；不做后台 flush 线程（一进程多实例时会重复上报）。
+
+#### SDK 用法
+
+```python
+from apexpilot.kernel import MetricsRegistry
+from apexpilot.kernel.metrics import API_LATENCY, LLM_TOKENS
+
+metrics = MetricsRegistry()
+metrics.set_hook(lambda sample: print(sample.as_dict()))   # 你的 exporter 写在这里
+
+metrics.counter(LLM_TOKENS, 128, route="smart", kind="in")
+with metrics.timer(API_LATENCY, route="/chat", status="200"):
+    ...
+```
+
+#### HTTP 用法
+
+```bash
+# GET  /metrics/state   → {enabled, dropped, standard[], samples[]}
+# POST /metrics/hook    → {"enabled": true|false}
+# POST /metrics/record  → {"name": "llm_tokens", "value": 1}
+curl -s -X POST http://127.0.0.1:8000/metrics/hook -d '{"enabled":true}'
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `enabled` | `boolean` | 否 | 是否挂上钩子。关掉之后 record 仍然成功，但样本不再增长（这就是零开销的验证方式）<br>例：`"true"` |
+| `name` | `string` | 否 | 指标名，取自 METRIC_NAMES<br>例：`"llm_tokens"` |
+| `value` | `number` | 否 | 本次累加值<br>例：`"128"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `samples` | `MetricSample[]` | 否 | 当前聚合值（未设钩子时恒为空数组） |
+| `dropped` | `number` | 否 | 钩子抛异常丢掉的样本数 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `SAMPLE_RATE_INVALID` | sample_rate 必须在 (0, 1] 区间 | MetricsRegistry(sample_rate=0) |
+| `MAX_LABEL_VALUES_INVALID` | max_label_values 必须 >= 1 | MetricsRegistry(max_label_values=0) |
+
+相关：`kernel.audit`
+
+<a id="kernelrbac"></a>
+
+### 细粒度权限（RBAC / ABAC）
+
+- 标识：`kernel.rbac`
+- 状态：**可用**
+
+**是什么。** 角色（capability 集合 + 单链继承）与 ABAC 策略（资源归属 / 租户 / 环境 / 额外 scope）两层判定，结果三态（allow / deny / abstain），默认 fail-closed。
+
+**解决什么。** scope 只能表达「一类操作」，表达不了「这条记录归谁」。没有细粒度层时，要么把权限塞进 scope 字符串（组合爆炸且改一次要重新发 token），要么在每个模块里各写一遍 if 判断（漏一处就是越权）。统一到一层后，越权只可能发生在这一处。
+
+**不做什么。** 不做通用策略 DSL（能算表达式就得有人维护解释器，而九成条件是「自己的资源」或「某租户」）；不做跨租户角色共享；不做管理 UI/API（宿主自建）；不替代 gateway/auth 的 scope 准入，两者是「与」关系。
+
+#### SDK 用法
+
+```python
+from apexpilot.kernel import (
+    Action,
+    MemoryPolicyStore,
+    MemoryRoleStore,
+    Principal,
+    RbacPolicy,
+    RbacEngine,
+    Role,
+)
+
+roles = MemoryRoleStore()
+roles.add_role(Role("viewer", frozenset({"doc:read"})))
+roles.add_role(Role("editor", frozenset({"doc:write"}), inherits="viewer"))  # 单链继承
+roles.assign("alice", "acme", "editor")
+
+policies = MemoryPolicyStore()
+# 与角色是"与"关系：这条 deny 连 admin 都按住
+policies.add(RbacPolicy("no-delete", effect="deny", capability="doc:delete"))
+# 白名单语义：doc:write 只在自己是 owner 时成立
+policies.add(RbacPolicy("own-docs", capability="doc:write", owner_only=True))
+
+rbac = RbacEngine(roles, policies)
+principal = Principal(subject_id="alice", tenant_id="acme", scopes=frozenset({"chat"}))
+
+# 继承生效：editor 自动带上 viewer 的 doc:read
+print(rbac.check(principal, Action("doc", "read")).effect)          # Effect.ALLOW
+# 自己的文档可以写
+print(rbac.check(principal, Action("doc", "write", {"owner": "alice"})).allowed)  # True
+# 别人的文档被策略挡住，理由码能区分是"没能力"还是"策略不许"
+other = rbac.check(principal, Action("doc", "write", {"owner": "bob"}))
+print(other.reason_code)                                            # policy_denied
+
+# 拒绝即抛：HTTP 层据此出 403（策略源挂了出 503，两者不混）
+rbac.require(principal, Action("doc", "delete"))
+```
+
+#### HTTP 用法
+
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+# 1) 角色表 + 当前主体实际拿到的 capability（继承链已展开）
+curl -s localhost:8000/rbac/state -H "authorization: Bearer $TOKEN"
+# => {"tenant":"demo","subject":"alice","subject_roles":["viewer"],
+#     "subject_capabilities":["doc:read","knowledge:read"],
+#     "roles":[{"name":"viewer","capabilities":["doc:read","knowledge:read"],"inherits":null},
+#              {"name":"editor","capabilities":["doc:write"],"inherits":"viewer"}, ...],
+#     "assignments":[{"tenant":"demo","subject":"alice","roles":["viewer"]}, ...],
+#     "policies":[{"name":"no-delete-in-demo","effect":"deny","capability":"doc:delete"}, ...]}
+
+# 2) 有权限：allow，策略层 abstain（没有策略涉及 doc:read）
+curl -s -X POST localhost:8000/rbac/check -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"resource":"doc","verb":"read"}'
+# => {"capability":"doc:read","effect":"allow","policy_effect":"abstain","reason_code":"ok",...}
+
+# 3) 没权限：deny，理由里只有 capability（资源 id 不会出现在 403 里）
+curl -s -X POST localhost:8000/rbac/check -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"resource":"doc","verb":"write"}'
+# => {"capability":"doc:write","effect":"deny","reason_code":"insufficient_capability",
+#     "reason":"doc:write","roles":["viewer"],"matched":[]}
+
+# 4) 自我提权被拒（没有 user:* 就改不了分配）
+curl -s -X POST localhost:8000/rbac/assign -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"subject":"alice","roles":["admin"]}'
+# => 403 {"error":{"code":"insufficient_capability","message":"无权修改角色分配：..."}}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `resource` | `string` | 否 | 资源类型（capability 的前半段）<br>例：`"doc"` |
+| `verb` | `string` | 否 | 动作（capability 的后半段）<br>例：`"read"` |
+| `owner` | `string` | 否 | 资源归属者；配合 owner_only 策略演示「只能改自己的」<br>例：`"alice"` |
+| `env` | `string` | 否 | 环境条件；配合 context_equals 策略<br>例：`"prod"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `capability` | `string` | 否 | 归一后的 `resource:verb` |
+| `effect` | `string` | 否 | 最终结论 allow / deny / abstain |
+| `policy_effect` | `string` | 否 | 策略层的结论；与 effect 分开，用来区分「角色没过」和「策略没过」 |
+| `reason_code` | `string` | 否 | ok / insufficient_capability / policy_denied / policy_unavailable |
+| `reason` | `string` | 否 | 拒绝理由；insufficient_capability 时只有 capability，不含资源 id |
+| `subject_capabilities` | `array<string>` | 否 | 展开继承链后的实际能力并集 |
+| `matched` | `array<string>` | 否 | 命中的策略名（排查时直接定位到是哪条策略） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `insufficient_capability` | 缺少 capability | 用 viewer 角色去写文档 |
+| `policy_denied` | 策略明确拒绝，或白名单未命中 | 用 admin 去删文档（no-delete-in-demo 挡住） |
+| `policy_unavailable` | 角色源 / 策略源不可用（fail-closed） | 自定义 RoleStore 抛异常时 |
+
+相关：`kernel.metrics`、`kernel.audit`、`auth.whoami`
 
 <a id="policycheck"></a>
 

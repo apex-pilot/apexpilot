@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, Optional, Sequence, Tuple
@@ -23,9 +24,29 @@ from ...agentkit.message import Message
 from ...agentkit.model import ModelChunk, ModelProvider, ModelResponse, Usage
 from ...kernel.metering import Meter
 from ...kernel.policy import Principal
-from .errors import ModelRouteNotFoundError, ModelScopeForbiddenError, QuotaExceededError
+from .errors import (
+    BreakerOpenError,
+    ModelGatewayError,
+    ModelRouteNotFoundError,
+    ModelScopeForbiddenError,
+    QuotaExceededError,
+    RetryExhaustedError,
+    StreamInterruptedError,
+)
 from .provider import GatewayProvider
 from .quota import MemoryQuotaLedger, QuotaGrant, QuotaLedger, QuotaPolicy
+from .resilience import (
+    RETRYABLE_KINDS,
+    BreakerPolicy,
+    BreakerState,
+    BreakerStore,
+    MemoryBreakerStore,
+    RetryPolicy,
+    SleepFunc,
+    breaker_key,
+    classify_error,
+    default_sleep,
+)
 
 __all__ = ("ModelGateway", "ModelRoute", "QuotaSnapshot")
 
@@ -42,12 +63,27 @@ class ModelRoute:
     provider: ModelProvider
     requires_scope: Optional[str] = None
     description: str = ""
+    #: 显式降级链：本路由失败后按顺序尝试这些路由。空 = 不降级（默认）。
+    fallbacks: Tuple[str, ...] = ()
+    #: 重试策略。``None`` = 不重试（默认，与没有韧性层时完全一致）。
+    retry: Optional[RetryPolicy] = None
+    #: 熔断策略。``None`` = 不熔断（默认）。
+    breaker: Optional[BreakerPolicy] = None
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
             raise ValueError("ModelRoute.name 不能为空：调用方按它选模型")
         if self.provider is None or not callable(getattr(self.provider, "astream", None)):
             raise TypeError(f"路由 {self.name!r} 的 provider 必须实现 astream()")
+        if self.name in self.fallbacks:
+            # 自己降级到自己 = 死循环，而且运行期表现是"重试了 N 次还是同一个错"
+            raise ValueError(f"路由 {self.name!r} 不能把自己列进 fallbacks")
+        if len(set(self.fallbacks)) != len(self.fallbacks):
+            raise ValueError(f"路由 {self.name!r} 的 fallbacks 有重复项：{self.fallbacks}")
+        if self.retry is not None and not isinstance(self.retry, RetryPolicy):
+            raise TypeError(f"路由 {self.name!r} 的 retry 必须是 RetryPolicy")
+        if self.breaker is not None and not isinstance(self.breaker, BreakerPolicy):
+            raise TypeError(f"路由 {self.name!r} 的 breaker 必须是 BreakerPolicy")
 
 
 @dataclass(frozen=True)
@@ -75,7 +111,16 @@ class ModelGateway:
     静默失效，那是最糟的默认值：运维配了限额，线上却不生效，而且没有任何报错。
     """
 
-    __slots__ = ("_clock", "_ledger", "_meter", "_quota_policy", "_routes")
+    __slots__ = (
+        "_breaker_store",
+        "_clock",
+        "_ledger",
+        "_max_hops",
+        "_meter",
+        "_quota_policy",
+        "_routes",
+        "_sleep",
+    )
 
     def __init__(
         self,
@@ -85,6 +130,9 @@ class ModelGateway:
         ledger: Optional[QuotaLedger] = None,
         meter: Optional[Meter] = None,
         clock: Optional[Callable[[], float]] = None,
+        breaker_store: Optional[BreakerStore] = None,
+        sleep: Optional[SleepFunc] = None,
+        max_failover_hops: int = 3,
     ) -> None:
         table: Dict[str, ModelRoute] = {}
         for route in routes:
@@ -102,6 +150,17 @@ class ModelGateway:
             self._ledger = ledger
         self._meter = meter
         self._clock = clock or time.time
+        self._sleep: SleepFunc = sleep or default_sleep
+        # 任一路由开了熔断却没有共享存储时，自动建内存存储——配额那个坑（策略配了
+        # 但不生效）不能在这里重演。单副本够用；多副本要显式传 Redis 实现。
+        if breaker_store is None and any(r.breaker is not None for r in table.values()):
+            first = next(r.breaker for r in table.values() if r.breaker is not None)
+            breaker_store = MemoryBreakerStore(first)  # type: ignore[arg-type]
+        self._breaker_store = breaker_store
+        if max_failover_hops < 1:
+            raise ValueError("max_failover_hops 至少为 1：0 会让降级完全失效")
+        self._max_hops = max_failover_hops
+        self._validate_fallbacks()
 
     # ------------------------------------------------------------------ 查询
     def routes(self) -> Tuple[ModelRoute, ...]:
@@ -129,6 +188,17 @@ class ModelGateway:
             for limit in grant.limits
         )
 
+    def breaker_state(self) -> Dict[str, Any]:
+        """熔断器只读快照（面板 / ``apex doctor`` 用）。
+
+        只对内存实现有内容：其它实现没有标准快照接口，返回空字典而不是编一个——
+        面板显示"没有数据"比显示一个假的 ``closed`` 安全得多。
+        """
+        snapshot = getattr(self._breaker_store, "snapshot", None)
+        if callable(snapshot):
+            return snapshot()
+        return {}
+
     # ------------------------------------------------------------------ 视图
     def provider_for(self, principal: Principal, model: str) -> ModelProvider:
         """把「某主体 × 某路由」绑成一个 ``ModelProvider``，交给 ``Agent(model=...)``。
@@ -151,18 +221,11 @@ class ModelGateway:
         messages: Sequence[Message],
         **options: Any,
     ) -> ModelResponse:
-        """非流式调用：路由 → 准入 → 执行 → 结算。"""
-        route = self.route(model)
-        self._precheck(principal, route)
-        started = self._clock()
-        try:
-            response = await route.provider.ainvoke(messages, **options)
-        except BaseException:
-            # 失败也要留痕：否则"某个路由总在报错"在 meter 上看不出来
-            self._settle(principal, route, Usage(), started=started, ok=False)
-            raise
-        self._settle(principal, route, response.usage, started=started, ok=True)
-        return response
+        """非流式调用：路由 → 准入 → 熔断 → 重试/降级 → 结算。"""
+        chain = self._chain(model)
+        # 首跳的准入在调用方那一行就抛（保持原有语义：拿到异常即未被受理）
+        self._precheck(principal, chain[0])
+        return await self._ainvoke_chain(chain, principal, messages, options)
 
     def astream(
         self,
@@ -178,9 +241,194 @@ class ModelGateway:
         "超配额"这些错误会延迟到调用方开始消费时才抛出——调用方在
         ``gateway.astream(...)`` 那行拿不到异常，容易误以为调用已被受理。
         """
-        route = self.route(model)
-        self._precheck(principal, route)
-        return self._astream(route, principal, messages, options)
+        chain = self._chain(model)
+        self._precheck(principal, chain[0])
+        return self._astream_chain(chain, principal, messages, options)
+
+    # ------------------------------------------------------------------ 韧性
+    def _chain(self, name: str) -> Tuple[ModelRoute, ...]:
+        """把路由 + 它的 ``fallbacks`` 展成一条候选序列（首个是主路由）。
+
+        深度优先展开而不是只取第一条：``fallbacks=("b", "c")`` 的自然语义是
+        "b 也不行就试 c"。上限 ``max_failover_hops`` 防的是"链写得太长"——
+        真实的降级链超过三跳基本等于没有降级，只是把失败拖长。
+        """
+        chain: list[ModelRoute] = []
+        seen: set[str] = set()
+
+        def walk(current: str) -> None:
+            if current in seen or len(chain) >= self._max_hops:
+                return
+            seen.add(current)
+            # 用 route() 而不是直接查表：未知路由要抛 model_not_found 并带上可用名，
+            # 直接查表只会给调用方一个裸 KeyError
+            route = self.route(current)
+            chain.append(route)
+            for nxt in route.fallbacks:
+                walk(nxt)
+
+        walk(name)
+        return tuple(chain)
+
+    def _validate_fallbacks(self) -> None:
+        """装配期检查降级链：目标存在、不成环。
+
+        留到运行期才发现的话，报错会出现在一次真实用户请求里，而错误信息是
+        ``KeyError``——排查起点离配置差了十万八千里。
+        """
+        for route in self._routes.values():
+            for target in route.fallbacks:
+                if target not in self._routes:
+                    raise ValueError(
+                        f"路由 {route.name!r} 的降级目标 {target!r} 不在路由表里："
+                        f"可用 {sorted(self._routes)}"
+                    )
+
+        visiting: set[str] = set()
+        done: set[str] = set()
+
+        def walk(name: str, path: Tuple[str, ...]) -> None:
+            if name in done:
+                return
+            if name in visiting:
+                raise ValueError(f"降级链成环：{' → '.join((*path, name))}")
+            visiting.add(name)
+            for nxt in self._routes[name].fallbacks:
+                walk(nxt, (*path, name))
+            visiting.discard(name)
+            done.add(name)
+
+        for name in self._routes:
+            walk(name, ())
+
+    def _failoverable(self, exc: BaseException) -> bool:
+        """这次失败值不值得换一条路由再试。
+
+        只有"网络/供应商这一侧出了问题"才值得：参数写错、上下文超长、内容被过滤
+        换谁调都是同样的结果，只会把备用路由的配额也烧掉。
+        """
+        return classify_error(exc) in RETRYABLE_KINDS
+
+    @staticmethod
+    async def _call_breaker(func: Any, key: str, *, now: float) -> Any:
+        """调用熔断存储，同步/异步实现都接受。
+
+        同步实现（``adapters.redis_store.RedisBreakerStore``）自己持时钟，签名里没有
+        ``now``，所以先用关键字试、``TypeError`` 再退回位置参数。两套签名共存是刻意的：
+        内存实现要注入时钟（测试不能睡真实秒数），Redis 实现要取服务端时间。
+        """
+        try:
+            result = func(key, now=now)
+        except TypeError:
+            result = func(key)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    async def _breaker_acquire(self, route: ModelRoute) -> Tuple[BreakerState, Optional[float]]:
+        """熔断闸门。返回 ``(state, retry_after)``；``OPEN`` 时**不触网**。"""
+        if route.breaker is None or self._breaker_store is None:
+            return (BreakerState.CLOSED, None)
+        store: Any = self._breaker_store
+        # acquire() 会占探测位；只有 state() 的老实现也能用（半开期并发会略宽）
+        func = getattr(store, "acquire", None) or getattr(store, "state", None)
+        if func is None:
+            return (BreakerState.CLOSED, None)
+        raw = await self._call_breaker(func, breaker_key(route.provider), now=self._clock())
+        state = raw if isinstance(raw, BreakerState) else BreakerState(str(raw))
+        if state is BreakerState.OPEN:
+            # 保守给一个"整个打开时长"当提示：精确剩余时间要存储反查，收益不抵复杂度
+            return (state, route.breaker.open_seconds)
+        return (state, None)
+
+    async def _breaker_result(self, route: ModelRoute, *, ok: bool) -> None:
+        if route.breaker is None or self._breaker_store is None:
+            return
+        store: Any = self._breaker_store
+        func = getattr(store, "on_success" if ok else "on_failure", None)
+        if func is None:  # pragma: no cover - 坏实现不该让业务调用失败
+            return
+        await self._call_breaker(func, breaker_key(route.provider), now=self._clock())
+
+    async def _ainvoke_chain(
+        self,
+        chain: Tuple[ModelRoute, ...],
+        principal: Principal,
+        messages: Sequence[Message],
+        options: Dict[str, Any],
+    ) -> ModelResponse:
+        """沿降级链逐跳尝试，**每一跳都重新预检**（降级不能绕开配额）。"""
+        last: Optional[BaseException] = None
+        for index, route in enumerate(chain):
+            if index > 0:
+                self._precheck(principal, route)
+            state, retry_after = await self._breaker_acquire(route)
+            if state is BreakerState.OPEN:
+                last = BreakerOpenError(route.name, retry_after=retry_after)
+                continue
+
+            started = self._clock()
+            try:
+                response = await self._ainvoke_with_retry(route, messages, options)
+            except RetryExhaustedError as exc:
+                # 重试中间态一概不记账，只结算"最后一次真实调用"这一条
+                exc_usage = exc.usage if exc.usage is not None else Usage()
+                self._settle(principal, route, exc_usage, started=started, ok=False)
+                last = exc
+                continue
+            except Exception as exc:
+                self._settle(principal, route, Usage(), started=started, ok=False)
+                if index < len(chain) - 1 and self._failoverable(exc):
+                    last = exc
+                    continue
+                raise
+            self._settle(principal, route, response.usage, started=started, ok=True)
+            return response
+
+        if last is None:  # 理论上不可达：链至少有一跳
+            raise ModelGatewayError("降级链为空")
+        raise last
+
+    async def _ainvoke_with_retry(
+        self,
+        route: ModelRoute,
+        messages: Sequence[Message],
+        options: Dict[str, Any],
+    ) -> ModelResponse:
+        """单跳内的重试循环。
+
+        默认（``retry is None``）**只调一次**，失败时抛出**原始异常**——不能包成
+        ``RetryExhaustedError``，否则宿主现有的 ``except ModelTimeoutError`` 会全部失效。
+        """
+        policy = route.retry
+        attempts = 1 + (policy.max_attempts if policy is not None else 0)
+        for attempt in range(1, attempts + 1):
+            try:
+                response = await route.provider.ainvoke(messages, **options)
+            except Exception as exc:
+                kind = classify_error(exc)
+                if kind in RETRYABLE_KINDS:
+                    # 只把"供应商这一侧坏了"计入熔断；参数写错不算它不健康
+                    await self._breaker_result(route, ok=False)
+                retryable = (
+                    policy is not None and kind in policy.retry_on and attempt < attempts
+                )
+                if not retryable:
+                    if attempt > 1:
+                        raise RetryExhaustedError(
+                            route.name, attempted=attempt, last_error=exc
+                        ) from exc
+                    raise
+                await self._sleep(
+                    policy.delay_for(  # type: ignore[union-attr]
+                        attempt, retry_after=getattr(exc, "retry_after", None)
+                    )
+                )
+            else:
+                await self._breaker_result(route, ok=True)
+                return response
+
+        raise RetryExhaustedError(route.name, attempted=attempts)  # pragma: no cover
 
     # ------------------------------------------------------------------ 内部
     def _precheck(self, principal: Principal, route: ModelRoute) -> None:
@@ -249,33 +497,108 @@ class ModelGateway:
                 user=principal.subject_id,
             )
 
-    async def _astream(
+    async def _astream_chain(
         self,
-        route: ModelRoute,
+        chain: Tuple[ModelRoute, ...],
         principal: Principal,
         messages: Sequence[Message],
         options: Dict[str, Any],
     ) -> AsyncIterator[ModelChunk]:
-        started = self._clock()
-        usage = Usage()
-        ok = False
-        try:
-            # 注意这里不能用 aclosing：provider 的生成器由它自己负责关闭，
-            # 我们只保证无论怎么退出都走 finally 结算。
-            async for chunk in route.provider.astream(messages, **options):
-                # 供应商通常只在最后一个 chunk 给 usage，也可能中间给几次；
-                # 取最后一次非空值——全程没有就记 0，不能因此报错。
-                if chunk.usage is not None:
-                    usage = chunk.usage
-                yield chunk
-            ok = True
-        finally:
-            # 三个退出路径都到这里：正常结束 / 调用方 break 或 aclose / provider 抛错。
-            # 提前中断时已产生的 usage 依然要记——token 已经花掉了。
-            self._settle(principal, route, usage, started=started, ok=ok)
+        """流式版本的降级链：每跳各自结算，已出 chunk 后绝不换路由。"""
+        last: Optional[BaseException] = None
+        for index, route in enumerate(chain):
+            if index > 0:
+                self._precheck(principal, route)
+            state, retry_after = await self._breaker_acquire(route)
+            if state is BreakerState.OPEN:
+                last = BreakerOpenError(route.name, retry_after=retry_after)
+                continue
+
+            started = self._clock()
+            usage = Usage()
+            ok = False
+            try:
+                async for chunk in self._astream_route(route, messages, options):
+                    # 供应商通常只在最后一个 chunk 给 usage，也可能中间给几次；
+                    # 取最后一次非空值——全程没有就记 0，不能因此报错。
+                    if chunk.usage is not None:
+                        usage = chunk.usage
+                    yield chunk
+                ok = True
+            except Exception as exc:
+                last = exc
+                if isinstance(exc, StreamInterruptedError):
+                    # 已经吐过 chunk：重试会让前端拼出两段不连续的文本，直接失败
+                    raise
+                if index < len(chain) - 1 and (
+                    isinstance(exc, RetryExhaustedError) or self._failoverable(exc)
+                ):
+                    continue
+                raise
+            finally:
+                # 四个退出路径都到这里：正常结束 / 调用方 break 或 aclose /
+                # provider 抛错 / 降级换路。提前中断时已产生的 usage 依然要记。
+                self._settle(principal, route, usage, started=started, ok=ok)
+            if ok:
+                return
+
+        if last is None:  # pragma: no cover
+            raise ModelGatewayError("降级链为空")
+        raise last
+
+    async def _astream_route(
+        self,
+        route: ModelRoute,
+        messages: Sequence[Message],
+        options: Dict[str, Any],
+    ) -> AsyncIterator[ModelChunk]:
+        """单跳内的流式重试。
+
+        **只有还没产出任何 chunk 时才能重试**：一旦 yield 过，重来一次就等于让
+        调用方收到两段不连续的文本。这条约束放在这里而不是调用方，是因为调用方
+        拿不到"已经生成了几个 chunk"这个信息。
+        """
+        policy = route.retry
+        attempts = 1 + (policy.max_attempts if policy is not None else 0)
+        for attempt in range(1, attempts + 1):
+            produced = 0
+            try:
+                async for chunk in route.provider.astream(messages, **options):
+                    produced += 1
+                    yield chunk
+            except Exception as exc:
+                kind = classify_error(exc)
+                if kind in RETRYABLE_KINDS:
+                    await self._breaker_result(route, ok=False)
+                if produced:
+                    # 已产出 chunk：重试/降级都会让前端拼出两段不连续的文本，直接失败。
+                    # 但只在"确实配了韧性"时才改错误类型——没配策略的宿主今天 catch 的
+                    # 是供应商原始异常，换成 stream_interrupted 会让它的错误处理全部失效。
+                    if policy is not None or route.fallbacks:
+                        raise StreamInterruptedError(
+                            route.name, chunks=produced, kind=kind
+                        ) from exc
+                    raise
+                if policy is not None and kind in policy.retry_on and attempt < attempts:
+                    await self._sleep(
+                        policy.delay_for(
+                            attempt, retry_after=getattr(exc, "retry_after", None)
+                        )
+                    )
+                    continue
+                if attempt > 1:
+                    raise RetryExhaustedError(
+                        route.name, attempted=attempt, last_error=exc
+                    ) from exc
+                raise
+            else:
+                await self._breaker_result(route, ok=True)
+                return
 
     def __repr__(self) -> str:
+        resilient = [r.name for r in self._routes.values() if r.retry or r.breaker or r.fallbacks]
         return (
             f"ModelGateway(routes={sorted(self._routes)}, "
-            f"quota={'on' if self._quota_policy else 'off'})"
+            f"quota={'on' if self._quota_policy else 'off'}, "
+            f"resilience={resilient or 'off'})"
         )

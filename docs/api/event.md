@@ -2,13 +2,14 @@
 
 # event
 
-共 3 项：可用 3。
+共 4 项：可用 4。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [事件发布](#eventpublish) | 可用 | 往事件总线发一条事件，返回它在网关里的全局 `offset` 与 `replay` 能力。发布走的是**同一条**经过白名单校验、租户注入与统计的路，而不是绕过网关直接写总线。 |
 | [网关统计](#eventstats) | 可用 | 读事件网关的累计计数：订阅者数、已投递、观测类丢弃、领域类断开、白名单拒绝，以及 `replay` 是否可用。 |
 | [事件订阅（真 SSE）](#eventsubscribe) | 可用 | 把事件总线上的事件以 `text/event-stream` **边发生边推**。每帧带 `id:`（事件的全局 offset），客户端把它当 `Last-Event-ID` 回传即可从断开处接着读；不配存储时如实降级（响应头 `x-event-replay=none`，帧里没有 `id:`）。 |
+| [事件 WebSocket 推送](#eventws) | 可用 | 事件订阅的第二条传输：WS 连接上用首帧（或 query）声明 topics 与 resume_from，服务端先补课再实时推送，帧里的 seq 与 SSE 的 id 完全一致。 |
 
 ---
 
@@ -263,3 +264,76 @@ curl -s localhost:8000/events/stats -H "authorization: Bearer $TOKEN"
 | `NO_EVENT` | 订阅窗口内没有收到任何事件 | 还没造数就点运行——先用「事件发布」发一条，或把 topics 换成 telemetry. |
 
 相关：`model.sse`、`connector.deliver`
+
+<a id="eventws"></a>
+
+### 事件 WebSocket 推送
+
+- 标识：`event.ws`
+- 状态：**可用**
+
+**是什么。** 事件订阅的第二条传输：WS 连接上用首帧（或 query）声明 topics 与 resume_from，服务端先补课再实时推送，帧里的 seq 与 SSE 的 id 完全一致。
+
+**解决什么。** SSE 在部分网关/反代上会被缓冲或超时掐断，而 WS 是双向长连接，更适合高频交互场景。但两条传输必须共享同一套续推游标与背压规则——各写一套的唯一结果是「换个传输就漏读或重读」，而那种 bug 只在生产偶发。
+
+**不做什么。** 不做「SSE 不通自动降级到 WS」（重连语义不能随网络状况变化）；不做对外 topic 通配订阅（`*` 一律拒）；不做跨进程广播（那是 EventRelay）；不提供浏览器端重连封装（退避策略属宿主）。
+
+#### SDK 用法
+
+```python
+from apexpilot.adapters.http import WebSocketApp, WebSocketAuth, WebSocketRouter
+from apexpilot.gateway.event import EventGateway, mount_events, mount_events_ws
+
+events = EventGateway(bus, allowed_topics=("domain.", "telemetry."))
+
+# 两种传输挂在同一个网关实例上：白名单、背压、seq 空间都只有一份
+mount_events(router, events)                     # SSE:  GET /events
+ws_router = WebSocketRouter()
+mount_events_ws(ws_router, events)               # WS:   GET /events/ws
+websocket = WebSocketAuth(WebSocketApp(ws_router), gateway)  # 浏览器 WS 不能带 Authorization 头
+
+# 客户端：query 形式
+#   wss://host/events/ws?token=<jwt>&topics=domain.order&resume_from=12
+# 或首帧形式（连上后立刻发一条）：
+#   {"topics": ["domain.order"], "resume_from": 12}
+```
+
+#### HTTP 用法
+
+```bash
+# WS 没有 HTTP 响应头，所以「这条流能不能补课」靠首帧 hello 告知：
+#   {"type":"hello","topics":["domain.order"],"cursor":12,"replay":"offset"}
+# 之后每条事件一帧，seq 与 SSE 的 id: 相等：
+#   {"type":"event","seq":13,"topic":"domain.order","event_id":"...","payload":{...}}
+#
+# 拒绝握手（未授权 / topic 不在白名单）用 1008 policy violation，
+# 客户端该去改请求，而不是重连重试。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `topics` | `string` | 是 | 逗号分隔的主题；必须在事件网关白名单内<br>例：`"domain.demo"` |
+| `resume_from` | `number` | 否 | 从哪个 seq 之后开始收；不传表示从头（有 store 时会补历史）<br>例：`"2"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `hello.replay` | `string` | 否 | offset = 有 store 可续推；none = 断了接不上（与 SSE 的 x-event-replay 同口径） |
+| `hello.cursor` | `number` | 否 | 服务端确认的起点 seq |
+| `event.seq` | `number` | 否 | 事件序号，与 SSE 的 `id:` 完全相等 |
+| `event.topic` | `string` | 否 | 事件主题（SSE 里放在 data.type，WS 单独成字段） |
+| `event.payload` | `object` | 否 | 事件载荷（含租户字段时会按订阅者租户过滤） |
+| `closeCode` | `number` | 否 | 1008 = 参数非法或未授权；1009 = 消息过大；1011 = 服务端内部错误 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `ws_policy_violation` | 关闭码 1008 —— 缺 scope、topic 不在白名单、首帧解析失败 | 不带 ?token= 直接连，或订阅 internal.* 主题 |
+| `ws_handshake_timeout` | 连接后 5s 内没有收到首帧（且 query 里也没给 topics），关闭码 1008 | 连上却不发首帧 |
+
+相关：`event.publish`、`event.subscribe`、`event.stats`

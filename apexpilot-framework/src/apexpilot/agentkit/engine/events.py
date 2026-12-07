@@ -29,6 +29,9 @@ NODE_ERROR = "node_error"
 FANOUT = "fanout"
 #: 节点发起中断，执行挂起
 INTERRUPT = "interrupt"
+
+#: 执行被取消（Q-19）。与 ``interrupt`` 的区别：中断是**等人**，取消是**不留**。
+CANCEL = "cancel"
 #: 从审批结论恢复执行
 RESUME = "resume"
 #: 一次执行结束（含中断返回与正常结束）
@@ -42,6 +45,7 @@ EVENT_TYPES = (
     NODE_ERROR,
     FANOUT,
     INTERRUPT,
+    CANCEL,
     RESUME,
     RUN_END,
 )

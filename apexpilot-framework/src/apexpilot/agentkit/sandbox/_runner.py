@@ -104,9 +104,7 @@ async def run_program(
     )
 
 
-def build_payload(
-    module: str, function: str, arguments: Mapping[str, Any]
-) -> bytes:
+def build_payload(module: str, function: str, arguments: Mapping[str, Any]) -> bytes:
     """外部执行体的入参协议：模块 + 限定名 + 关键字参数。
 
     用「模块名 + 限定名」而不是序列化函数：跨进程传函数体是不可能的，

@@ -277,6 +277,7 @@ def create_asgi_app(
     state: Any = None,
     error_mapper: Callable[[BaseException], Response] | None = None,
     middleware: Sequence[LayerMiddleware] | None = None,
+    websocket: Any = None,
 ) -> Any:
     """建一个可挂载的 ASGI 应用。
 
@@ -290,6 +291,9 @@ def create_asgi_app(
         max_body_bytes=max_body_bytes,
         state=state,
         error_mapper=error_mapper,
+        # WS 单独一个 ASGI app：两条协议的认证方式不同（浏览器 WS 不能带头），
+        # 硬塞进同一条中间件链只会让两边都变形
+        websocket=websocket,
     )
     if middleware:
         return MiddlewareChain(app, middleware)

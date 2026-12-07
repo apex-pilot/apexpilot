@@ -2,13 +2,14 @@
 
 # model
 
-共 7 项：可用 5 / 灰度 2。
+共 8 项：可用 6 / 灰度 2。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [模型调用（非流式）](#modelinvoke) | 可用 | 经 ModelGateway 发起一次非流式模型调用，返回文本、结束原因与 token 用量。 |
 | [Agent 走模型网关](#modelprovider) | 可用 | 把「某主体 × 某路由」绑成一个 ModelProvider 形状的视图，交给 Agent(model=...)。此后 agent 的每一轮模型调用都走网关的准入（路由 → scope → 配额）与结算（账本 + 计量），调用方拿到的 usage 与账本记的是同一份。 |
 | [配额状态](#modelquota) | 可用 | 查看当前主体各档配额的已用量、上限、剩余与窗口长度；窗口口径与累计口径并列显示。 |
+| [韧性（重试 / 降级 / 熔断）](#modelresilience) | 可用 | 网关级的三件韧性：按可重试错误退避重试、沿显式链降级、按 provider 模型独立熔断。三件事共用一条调用链，默认全关。 |
 | [模型调用（真 SSE）](#modelsse) | 可用 | 经 ModelGateway 发起流式调用，并把 Provider 的每一片**即刻**推给客户端（`text/event-stream`）。帧类型三种：`chunk` / `done` / `error`，每帧到达时刻就是时间轴上的时刻。 |
 | [模型调用（流式）](#modelstream) | 可用 | 经 ModelGateway 发起流式调用，逐片拿到增量文本；网关在流结束、调用方中断、provider 抛错三种退出路径上都结算用量。 |
 | [Anthropic Messages 协议适配器](#modelanthropic) | 灰度 | 内置一份零依赖的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。 |
@@ -336,6 +337,135 @@ curl -s localhost:8000/model/quota -H "authorization: Bearer $TOKEN"
 | `HTTP_401` | 未携带凭证 | 清掉登录态后运行 |
 
 相关：`model.invoke`、`model.stream`
+
+<a id="modelresilience"></a>
+
+### 韧性（重试 / 降级 / 熔断）
+
+- 标识：`model.resilience`
+- 状态：**可用**
+
+**是什么。** 网关级的三件韧性：按可重试错误退避重试、沿显式链降级、按 provider 模型独立熔断。三件事共用一条调用链，默认全关。
+
+**解决什么。** 供应商超时和 5xx 是必然而非意外，没有重试就只能把错误抛给用户；没有降级就只能等供应商恢复；没有熔断则每次请求都要先白等一次超时。更关键的是三者必须一起定语义——重试会把计量记三遍、降级会绕开配额、已出 chunk 的流式重试会让前端拼出两段不连续文本。
+
+**不做什么。** 不做自动选模型（降级只沿显式链，否则成本与配额不可预测）；不做全局熔断（键是 provider 模型，一个模型挂不牵连其他）；不做断线续推（属事件网关）；不给没配策略的路由加任何默认重试。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, ModelTimeoutError, Usage
+from apexpilot.gateway.model import (
+    BreakerPolicy,
+    ModelGateway,
+    ModelRoute,
+    RetryPolicy,
+)
+
+
+class Echo(BaseModelProvider):
+    def __init__(self, model_id: str, *, broken: bool = False) -> None:
+        self._model_id = model_id
+        self._broken = broken
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    async def _astream(self, messages, *, tools, **options):
+        if self._broken:
+            raise ModelTimeoutError(f"{self._model_id} 超时")
+        yield ModelChunk(
+            delta_text=f"[{self._model_id}] ok",
+            usage=Usage(input_tokens=10, output_tokens=5),
+            finish_reason="stop",
+        )
+
+
+gateway = ModelGateway(
+    [
+        ModelRoute(
+            "primary",
+            Echo("vendor/a", broken=True),
+            retry=RetryPolicy(max_attempts=2, base_delay=0.5),      # 首发 + 2 次重试
+            fallbacks=("backup",),                                  # 重试耗尽才降级
+            breaker=BreakerPolicy(failure_threshold=5, open_seconds=30),
+        ),
+        ModelRoute("backup", Echo("vendor/b")),
+    ]
+)
+
+# 主路由一直超时：重试 2 次 → 降级到 backup，最终成功
+response = await gateway.ainvoke(principal, "primary", [Message.user("hi")])
+print(response.message.text)   # [vendor/b] ok
+
+# 没配策略的路由行为完全不变：一次调用、抛原始异常
+gateway.route("backup").retry is None   # True
+```
+
+#### HTTP 用法
+
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+# 1) 看配置与熔断实时状态
+curl -s localhost:8000/model/resilience/state -H "authorization: Bearer $TOKEN"
+# => {"routes":[{"name":"flaky","fallbacks":["smart"],
+#               "retry":{"max_attempts":2,"base_delay":0.05,...},
+#               "breaker":{"failure_threshold":3,"open_seconds":10,...}}, ...],
+#     "breakers":{},                      # 还没失败过
+#     "flaky":{"fails_left":0,"calls":0}}
+
+# 2) 只坏 1 次 → 重试后主路由自己答，不降级
+curl -s -X POST localhost:8000/model/resilience/flaky -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"fails":1}'
+curl -s -X POST localhost:8000/model/resilience/try -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"route":"flaky"}'
+# => {"ok":true,"text":"[demo/flaky-echo] 收到：ping","flaky":{"calls":2,...}}
+
+# 3) 一直坏 → 重试耗尽 → 降级到 smart；3 次失败同时把熔断打开
+curl -s -X POST localhost:8000/model/resilience/flaky -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"fails":99}'
+curl -s -X POST localhost:8000/model/resilience/try -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"route":"flaky"}'
+# => {"ok":true,"text":"[demo/smart] 收到：ping","flaky":{"calls":3,...},
+#     "breakers":{"demo/flaky":{"state":"open","failures":0,"probes":0}}}
+
+# 4) 再调一次：熔断打开，flaky 一次都不碰（calls 不变）
+curl -s -X POST localhost:8000/model/resilience/try -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"route":"flaky"}'
+# => {"ok":true,"text":"[demo/smart] 收到：ping","flaky":{"calls":3,...}}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `route` | `string` | 否 | 要调的路由名（留空用 flaky）<br>例：`"flaky"` |
+| `fails` | `number` | 否 | 让 flaky 档接下来坏几次；0 = 立刻恢复<br>例：`"1"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `routes[]` | `array<object>` | 否 | 每条路由的 fallbacks / retry / breaker 配置；为 null 表示该策略没开 |
+| `breakers` | `object` | 否 | 键为 provider 模型的熔断快照（closed / open / half_open、窗口内失败数、探测位） |
+| `text` | `string` | 否 | 实际作答内容；前缀 [provider/model] 直接说明这次由主路由还是降级路由答的 |
+| `code` | `string` | 否 | 失败时的稳定错误码：retry_exhausted / breaker_open / stream_interrupted / quota_exceeded |
+| `flaky.calls` | `number` | 否 | flaky 档被真实调用的累计次数；两次调用之间不变即证明「熔断没有触网」 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `retry_exhausted` | 重试用尽且无降级可走 | 把 fails 设成大于重试次数，并去掉 fallbacks |
+| `breaker_open` | 目标路由熔断中且没有可用降级 | 连续失败达到阈值后立刻再调，且该路由没有 fallbacks |
+| `stream_interrupted` | 流式已产出 chunk 后中断，不重试 | 走 /model/stream 调 flaky 并在中途失败 |
+
+相关：`model.invoke`、`model.quota`、`model.stream`
 
 <a id="modelsse"></a>
 

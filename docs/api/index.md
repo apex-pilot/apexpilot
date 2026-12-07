@@ -2,19 +2,20 @@
 
 # API 参考（总索引）
 
-共 59 项能力，覆盖 18 个模块。按模块查看明细：
+共 66 项能力，覆盖 19 个模块。按模块查看明细：
 
 - [agentkit](agentkit.md)（6 项）
 - [auth](auth.md)（3 项）
 - [cli](cli.md)（2 项）
 - [connector](connector.md)（2 项）
-- [event](event.md)（3 项）
+- [context](context.md)（1 项）
+- [event](event.md)（4 项）
 - [gateway](gateway.md)（4 项）
-- [kernel](kernel.md)（4 项）
+- [kernel](kernel.md)（7 项）
 - [knowledge](knowledge.md)（3 项）
 - [mcp](mcp.md)（4 项）
-- [memory](memory.md)（3 项）
-- [model](model.md)（7 项）
+- [memory](memory.md)（4 项）
+- [model](model.md)（8 项）
 - [modules](modules.md)（1 项）
 - [non-goals](non-goals.md)（3 项）
 - [plugins](plugins.md)（2 项）
@@ -40,15 +41,20 @@
 | [cli](cli.md) | 插件契约检查 | 可用 | 对着一个插件目录跑完十余项契约检查：manifest 是否合法、ABI 是否兼容、register 能否装配、工具命名与描述是否合规。 |
 | [connector](connector.md) | 出站投递与熔断 | 可用 | 按通道投递一条消息。对方连续失败到阈值就**熔断**：之后一段时间内直接拒绝（`circuit_open`，`attempts=0`），到期放一个探针试探，成功即恢复。凭证在投递前由 `CredentialProvider` 现取，不进消息体。 |
 | [connector](connector.md) | 入站幂等 | 可用 | 把外部通道的一条消息收成统一模型，并按 `(channel, external_id)` 去重。同一个 id 再投一次返回 `duplicate=true`，HTTP 仍是 200。 |
+| [context](context.md) | 上下文组装（预算与优先级） | 可用 | 按 token 预算与优先级把系统提示、工具 schema、召回的记忆/知识、历史对话拼成一次调用的输入；输出一份台账，逐层说明「保留 / 裁剪 / 整条丢弃」。 |
 | [event](event.md) | 事件发布 | 可用 | 往事件总线发一条事件，返回它在网关里的全局 `offset` 与 `replay` 能力。发布走的是**同一条**经过白名单校验、租户注入与统计的路，而不是绕过网关直接写总线。 |
 | [event](event.md) | 网关统计 | 可用 | 读事件网关的累计计数：订阅者数、已投递、观测类丢弃、领域类断开、白名单拒绝，以及 `replay` 是否可用。 |
 | [event](event.md) | 事件订阅（真 SSE） | 可用 | 把事件总线上的事件以 `text/event-stream` **边发生边推**。每帧带 `id:`（事件的全局 offset），客户端把它当 `Last-Event-ID` 回传即可从断开处接着读；不配存储时如实降级（响应头 `x-event-replay=none`，帧里没有 `id:`）。 |
+| [event](event.md) | 事件 WebSocket 推送 | 可用 | 事件订阅的第二条传输：WS 连接上用首帧（或 query）声明 topics 与 resume_from，服务端先补课再实时推送，帧里的 seq 与 SSE 的 id 完全一致。 |
 | [gateway](gateway.md) | A2A 智能体间协议（服务端） | 可用 | 让别的智能体来调你——`AgentCard` 声明能力（skills / 输入输出模态 / 是否支持流式），`message/send` 建任务，`tasks/get` 查状态，`tasks/cancel` 取消。任务走六态状态机（submitted / working / input-required / completed / failed / canceled），`input-required` 用来向调用方要补充信息。三个方法都是标准 JSON-RPC 2.0，复用与 MCP 同一份信封实现。 |
 | [gateway](gateway.md) | 幂等（同键只执行一次） | 可用 | 带 `Idempotency-Key` 头的写请求（POST/PUT/PATCH）在进程内只执行一次：首个请求执行并缓存结果，后续同键请求直接重放，响应头标 `x-idempotent-replay: true`。并发同键的后来者等首个结果；等不到回 409 而不是再执行一遍。 |
 | [gateway](gateway.md) | 中间件链（10 层固定序） | 可用 | 十条槽位按 ADR-008 固定顺序装配：Trace / SubdomainPreview（留槽）/ CORS / Idempotency / Identity / TenantContext / QuotaMeter / RateLimit / Audit / UnifiedResponse。没装的槽位直接跳过，装了的层顺序不可能被传入顺序改掉。 |
 | [gateway](gateway.md) | 统一响应封装 | 可用 | 纯 ASGI 中间件把业务返回与异常包成 `{"code","message","data","trace_id"}`；`text/event-stream` 与多分片响应原样透传，不改写一个字节。只包 `paths` 显式点名的路径。 |
 | [kernel](kernel.md) | 应用工厂与生命周期 | 可用 | create_app(Settings) 构建一个 app 实例，startup/shutdown 管理生命周期；不启动端口、不连库、不读环境变量。 |
+| [kernel](kernel.md) | 审计事件契约 | 可用 | AuditEvent + AuditSink 协议 + 十个必发触发点（REQUIRED_ACTIONS）。SDK 只出契约与触发点，落库表、保留期、查询接口全部由宿主实现；写入失败只累加 dropped，不影响业务。 |
 | [kernel](kernel.md) | 多实例隔离 | 可用 | 同进程内两个 app 的事件总线、工具注册表、策略、任务队列、模型缓存、模块清单各自独立，互不可见。 |
+| [kernel](kernel.md) | 指标聚合与埋点钩子 | 可用 | 进程内 counter / gauge / timer 聚合器，11 个标准指标名，通过 set_metrics_hook(observer) 把样本交给宿主；未设钩子时热路径只判一次 None，不建字典、不取时钟。 |
+| [kernel](kernel.md) | 细粒度权限（RBAC / ABAC） | 可用 | 角色（capability 集合 + 单链继承）与 ABAC 策略（资源归属 / 租户 / 环境 / 额外 scope）两层判定，结果三态（allow / deny / abstain），默认 fail-closed。 |
 | [kernel](kernel.md) | 策略判定 | 可用 | 用三条内置规则（拒匿名 → 需 scope → 租户归属）判定一次操作，返回放行与否、命中的规则，以及拒绝理由。 |
 | [kernel](kernel.md) | 租户分域键 | 可用 | 取当前请求的分域键——isolated 拓扑返回 app_id，shared 拓扑返回主体的 tenant_id。 |
 | [knowledge](knowledge.md) | 文档入库 | 可用 | 把一篇纯文本按选定策略切块、嵌入、写入知识库；同 doc_id 是整体替换而非追加。 |
@@ -58,12 +64,14 @@
 | [mcp](mcp.md) | MCP 调用工具 | 可用 | 按名字调用一个已暴露的工具，返回 content 文本数组与 isError 标志。 |
 | [mcp](mcp.md) | MCP 工具清单 | 可用 | 返回当前对外暴露的工具清单，每项含扁平名、描述与 inputSchema。 |
 | [mcp](mcp.md) | MCP 客户端（连别人的 MCP server） | 灰度 | 内置 MCP **客户端**：连上一个 MCP server，把它的工具包成 `ToolSpec` 交给 Agent 用。三种传输共用一份协议核心——stdio（起子进程）、Streamable HTTP（一个端点，响应可能是 JSON 也可能是 SSE）、旧版 HTTP+SSE（POST 只投递，结果从另一条长连接回来）。握手、请求按 id 关联、`tools/list` 自动翻页、`tools/call` 结果提取、超时与断链都在这一层。 |
+| [memory](memory.md) | 记忆自动抽取 | 可用 | 把对话轮次交给一次结构化模型调用，抽成候选记忆后按 dedupe_key 合并进记忆库；新值覆盖旧值，旧值进 superseded 链；失败只累加 dropped。 |
 | [memory](memory.md) | 记忆列表 | 可用 | 列出某个主体下的记忆，最近的在前。可按 kind 与 key 前缀过滤。 |
 | [memory](memory.md) | 写入记忆 | 可用 | 往某个主体下写一条记忆。同 scope+kind+key 再次写入是覆盖，version 递增，created_at 保留。 |
 | [memory](memory.md) | 记忆召回 | 可用 | 按语义召回某个主体已记住的内容。响应里的 semantic 字段标明是走了向量，还是降级成了子串匹配。 |
 | [model](model.md) | 模型调用（非流式） | 可用 | 经 ModelGateway 发起一次非流式模型调用，返回文本、结束原因与 token 用量。 |
 | [model](model.md) | Agent 走模型网关 | 可用 | 把「某主体 × 某路由」绑成一个 ModelProvider 形状的视图，交给 Agent(model=...)。此后 agent 的每一轮模型调用都走网关的准入（路由 → scope → 配额）与结算（账本 + 计量），调用方拿到的 usage 与账本记的是同一份。 |
 | [model](model.md) | 配额状态 | 可用 | 查看当前主体各档配额的已用量、上限、剩余与窗口长度；窗口口径与累计口径并列显示。 |
+| [model](model.md) | 韧性（重试 / 降级 / 熔断） | 可用 | 网关级的三件韧性：按可重试错误退避重试、沿显式链降级、按 provider 模型独立熔断。三件事共用一条调用链，默认全关。 |
 | [model](model.md) | 模型调用（真 SSE） | 可用 | 经 ModelGateway 发起流式调用，并把 Provider 的每一片**即刻**推给客户端（`text/event-stream`）。帧类型三种：`chunk` / `done` / `error`，每帧到达时刻就是时间轴上的时刻。 |
 | [model](model.md) | 模型调用（流式） | 可用 | 经 ModelGateway 发起流式调用，逐片拿到增量文本；网关在流结束、调用方中断、provider 抛错三种退出路径上都结算用量。 |
 | [model](model.md) | Anthropic Messages 协议适配器 | 灰度 | 内置一份零依赖的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。 |

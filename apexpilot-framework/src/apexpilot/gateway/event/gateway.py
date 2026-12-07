@@ -131,15 +131,19 @@ class EventGateway:
         self._fanout.detach(sub)
 
     # ------------------------------------------------------------------ 流
-    async def stream(
+    async def astream_events(
         self,
         *,
         topics: tuple[str, ...],
         cursor: int = 0,
         tenant: Optional[str] = None,
         poll_interval: Optional[float] = None,
-    ) -> AsyncIterator[bytes]:
-        """产出 SSE 字节流：先补课（有 store），再实时。
+    ) -> AsyncIterator[Event]:
+        """产出**事件对象**：SSE 与 WS 共用这一条流（Q-16）。
+
+        为什么把循环抽出来：两套传输各写一遍，迟早出现「SSE 会补课、WS 不会」这种
+        只在某类客户端上复现的差异，而它看起来像"网络偶发"。补课、实时轮询、
+        背压断开、租户过滤，只允许有一份实现。
 
         补课与实时是**同一条流**：订阅者不会在两者交界处感知到断开，这正是
         「至少一次」的实现方式——从 offset 继续，而不是「重新开始」。
@@ -157,7 +161,7 @@ class EventGateway:
                     cursor = event.offset
                     if not matches_topic(topics, event.type) or not _tenant_ok(event, tenant):
                         continue
-                    yield _frame(event)
+                    yield event
                 if len(events) < batch:
                     break
 
@@ -171,7 +175,7 @@ class EventGateway:
                             event, tenant
                         ):
                             continue
-                        yield _frame(event)
+                        yield event
                     continue
                 if self._fanout.is_closed(sub):
                     # 背压断开：流正常结束，客户端带 Last-Event-ID 回来即可
@@ -180,6 +184,24 @@ class EventGateway:
         finally:
             # 不注销就是漏一个 handler：每次断线漏一个，内存随重连次数线性上涨
             self._fanout.detach(sub)
+
+    async def stream(
+        self,
+        *,
+        topics: tuple[str, ...],
+        cursor: int = 0,
+        tenant: Optional[str] = None,
+        poll_interval: Optional[float] = None,
+    ) -> AsyncIterator[bytes]:
+        """SSE 字节流 = ``astream_events`` + SSE 编码。
+
+        编码只做一件事：把 ``offset`` 放进 ``id:``，客户端原样当 ``Last-Event-ID``
+        发回来即可续推。
+        """
+        async for event in self.astream_events(
+            topics=topics, cursor=cursor, tenant=tenant, poll_interval=poll_interval
+        ):
+            yield _frame(event)
 
     # ------------------------------------------------------------------ 发布
     def publish(

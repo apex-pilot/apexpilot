@@ -36,6 +36,9 @@ from apexpilot.adapters.http import (
     Router,
     TraceContextMiddleware,
     UnifiedResponseMiddleware,
+    WebSocketApp,
+    WebSocketAuth,
+    WebSocketRouter,
     create_asgi_app,
     map_error,
 )
@@ -50,10 +53,32 @@ from apexpilot.agentkit.checkpoint import (
     MemoryInterruptStore,
 )
 from apexpilot.agentkit.compress import SUMMARY_PREFIX, SummaryCache, compress_history
-from apexpilot.agentkit.engine import Engine, NodeInterrupt, NodeRegistry, RouterRegistry
+from apexpilot.agentkit.context import (
+    ContextAssembler,
+    ContextBudget,
+    ContextOverflowError,
+    Layer,
+)
+from apexpilot.agentkit.context import (
+    Priority as CtxPriority,
+)
+from apexpilot.agentkit.engine import (
+    Engine,
+    MemoryRunControlStore,
+    NodeInterrupt,
+    NodeRegistry,
+    RouterRegistry,
+    check_cancelled,
+)
 from apexpilot.agentkit.mcp import MCPClient, StdioTransport
 from apexpilot.agentkit.message import Message, Role, ToolCall
-from apexpilot.agentkit.model import BaseModelProvider, ModelCapabilities, ModelChunk, Usage
+from apexpilot.agentkit.model import (
+    BaseModelProvider,
+    ModelCapabilities,
+    ModelChunk,
+    ModelTimeoutError,
+    Usage,
+)
 from apexpilot.agentkit.recall import recall_relevant
 from apexpilot.agentkit.replay import (
     TAPE_SCHEMA_VERSION,
@@ -64,7 +89,13 @@ from apexpilot.agentkit.replay import (
     compare_sequences,
     tool_sequence_from_chunks,
 )
-from apexpilot.agentkit.sandbox import SandboxError, SandboxRegistry
+from apexpilot.agentkit.sandbox import (
+    DockerSandbox,
+    MicroVMSandbox,
+    Sandbox,
+    SandboxError,
+    SandboxRegistry,
+)
 from apexpilot.agentkit.tool import register_tools, tool, validate_arguments
 from apexpilot.gateway.a2a import (
     A2ARole,
@@ -94,43 +125,69 @@ from apexpilot.gateway.a2a import (
     advance as a2a_advance,
 )
 from apexpilot.gateway.auth import AuthGateway, HmacTokenVerifier, RateLimit, sign_token
-from apexpilot.gateway.event import EventGateway, EventGatewayError, mount_events
+from apexpilot.gateway.event import (
+    EventGateway,
+    EventGatewayError,
+    mount_events,
+    mount_events_ws,
+)
 from apexpilot.gateway.jsonrpc import JsonRpcError
 from apexpilot.gateway.mcp import MCPServer, mount_sse, mount_streamable
 from apexpilot.gateway.model import (
+    BreakerPolicy,
     MemoryQuotaLedger,
     ModelGateway,
+    ModelGatewayError,
     ModelRoute,
     QuotaLimit,
+    RetryPolicy,
     StaticQuotaPolicy,
     grant_with,
 )
 from apexpilot.kernel import (
     CHAT_DEFAULT_PAGE_SIZE,
+    METRIC_NAMES,
+    REQUIRED_ACTIONS,
     SUPPORTED_ABI,
     Action,
+    Actor,
     AppContext,
+    AuditContractError,
+    AuditTrail,
     ChatInvalidError,
     ChatScope,
     ConversationNotFoundError,
     EdgeSpec,
     GraphSpec,
     InMemoryChatStore,
+    InsufficientCapabilityError,
+    LoggingAuditSink,
     McpExposure,
     MemoryError,
+    MemoryPolicyStore,
+    MemoryRoleStore,
     MemoryScope,
     Meter,
+    MetricsRegistry,
     ModuleManifest,
     NodeDecl,
     NodeSpec,
     PluginLoader,
     PolicyEngine,
+    PolicyUnavailableError,
     Principal,
+    RbacEngine,
+    RbacPolicy,
+    ResourceRef,
     Settings,
     create_app,
 )
 from apexpilot.kernel.event import Event, EventBus, EventKind
 from apexpilot.kernel.policy_rules import DenyAnonymous, RequireScope, TenantMatch
+
+# `Role` 在本文件里已被 agentkit.message 的消息角色占用（Message(role=Role.USER)），
+# 直接 import 会被静默遮蔽：构造能过、行为全错。所以显式改名。
+from apexpilot.kernel.rbac import Role as KernelRole
 from apexpilot.modules.app import GROUP_NODE_TYPE, App, AppAgent
 from apexpilot.modules.chat import ChatService
 from apexpilot.modules.connector import (
@@ -150,7 +207,7 @@ from apexpilot.modules.knowledge import (
     chunker_by_name,
     reranker_by_name,
 )
-from apexpilot.modules.memory import MemoryService
+from apexpilot.modules.memory import ExtractionPolicy, MemoryExtractor, MemoryService
 from apexpilot.providers import AnthropicProvider, OpenAICompatibleProvider
 
 __all__ = ("DemoBundle", "build", "seed_demo")
@@ -311,6 +368,9 @@ class DemoBundle:
     sandboxes: SandboxRegistry
     #: 插件加载器（装配是事务：预检 + 回滚）。
     plugins: PluginLoader
+    #: 指标聚合器与审计轨迹。面板会先证明「默认关」，再打开钩子看聚合。
+    metrics: Any
+    audit: Any
     #: 会话池（有上限 + 空闲回收 + 异常丢弃）。面板会真的从它这里借会话。
     sessions: PooledSessionProvider
     #: 连接器：入站幂等 + 出站熔断。面板会真的往里投消息、真的投递。
@@ -329,6 +389,12 @@ class DemoBundle:
     #: 会话与消息：只追加的账本（内存实现），一轮对话会把 user 与 assistant 各落一条
     chat: ChatService
     secret: str
+    #: 记忆自动抽取器（Q-18.1）：面板会真的喂几轮对话，看记忆怎么被合并
+    extractor: Any
+    #: WS 订阅端点（Q-16）：``/events/ws``，与 SSE 共用同一个 EventGateway 实例。
+    #: 外面包了一层 WebSocketAuth——浏览器 WS 不能带 Authorization 头，凭证只能走
+    #: ``?token=``，没有这层 principal 就是 None，连上立刻被 1008 踢掉。
+    websocket: Any
 
 
 class _DemoEventStore:
@@ -441,6 +507,76 @@ class _EchoProvider(BaseModelProvider):
                 ),
                 finish_reason="stop" if last else None,
             )
+
+
+class _FactProvider(BaseModelProvider):
+    """按 ``payload`` 回固定 JSON 的假抽取模型。
+
+    面板要演示的是**合并与幂等**，不是模型能力。让「模型抽到了什么」可编辑，
+    才能反复制造「同一个 key 两次不同值」这种关键场景——真模型不会乖乖配合。
+    """
+
+    def __init__(self, model_id: str = "demo/extractor") -> None:
+        self._model_id = model_id
+        self.payload: dict[str, Any] = {"facts": []}
+        self.fail = False
+        self.calls = 0
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return ModelCapabilities(structured_output="json_object")
+
+    async def _astream(self, messages, *, tools, **options) -> Any:
+        self.calls += 1
+        if self.fail:
+            # 演示「抽取失败不拖垮主链路」：这里抛，上层 flush 只累加 dropped
+            raise ModelTimeoutError("demo 抽取模型故意失败")
+        yield ModelChunk(
+            delta_text=json.dumps(self.payload, ensure_ascii=False),
+            usage=Usage(input_tokens=20, output_tokens=10),
+            finish_reason="stop",
+        )
+
+
+class _FlakyProvider(BaseModelProvider):
+    """可以「按需坏几次」的假供应商。
+
+    韧性面板要演示「重试 → 降级 → 熔断」，这三件事都需要**可复现的失败**。用计数器
+    而不是随机失败：面板上点「让它坏 3 次」必须真的坏 3 次，随机失败会让人怀疑
+    是配置没生效还是运气不好——那正好把这个面板的价值抹掉。
+    """
+
+    def __init__(self, model_id: str, *, delegate: BaseModelProvider) -> None:
+        self._model_id = model_id
+        self._delegate = delegate
+        self.fails_left = 0
+        self.calls = 0
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        # 透传被代理 provider 的能力：网关不看这个，但 Agent 会（工具/视觉校验）
+        return self._delegate.capabilities
+
+    def fail_next(self, times: int) -> None:
+        self.fails_left = max(0, int(times))
+
+    async def _astream(self, messages, *, tools, **options) -> Any:
+        self.calls += 1
+        if self.fails_left > 0:
+            self.fails_left -= 1
+            # 用 ModelTimeoutError 而不是通用 RuntimeError：它会被归到 retryable
+            # 的 timeout 分类，正是要演示的那条路径
+            raise ModelTimeoutError(f"{self._model_id} 故意超时（还剩 {self.fails_left} 次）")
+        async for chunk in self._delegate._astream(messages, tools=tools, **options):
+            yield chunk
 
 
 class _ToolFirstProvider(BaseModelProvider):
@@ -564,15 +700,51 @@ def build(
     gateway = AuthGateway(HmacTokenVerifier(resolved), rate_limit=rate_limit)
     meter = Meter(max_events=200)
 
+    # 观测与审计：**默认关**。面板会先验证「未设钩子时零记账」，再打开钩子看聚合。
+    metrics = MetricsRegistry()
+    audit = AuditTrail(LoggingAuditSink())
+
+    # 细粒度权限（Q-17）：角色按租户隔离，ABAC 策略在角色之上再加条件。
+    # 角色链刻意做单链继承（viewer ← editor ← admin）：面板上能直接看到
+    # 「只给 editor，也自动拿到 viewer 的 doc:read」。
+    roles = MemoryRoleStore()
+    # 注意用 KernelRole：`Role` 在本文件里已被 agentkit.message 的消息角色占用，
+    # 直接写 Role 会静默变成消息角色（构造能过，行为全错）
+    roles.add_role(KernelRole("viewer", frozenset({"doc:read", "knowledge:read"})))
+    roles.add_role(KernelRole("editor", frozenset({"doc:write"}), inherits="viewer"))
+    roles.add_role(KernelRole("admin", frozenset({"doc:delete", "user:*"}), inherits="editor"))
+    roles.assign("alice", "demo", "viewer")
+    # bob 是 admin：面板上由他来演"改别人的角色"（分配受 user:* 保护）
+    roles.assign("bob", "demo", "admin")
+    rbac_policies = MemoryPolicyStore()
+    # 与角色是"与"关系：admin 明明有 doc:delete，这条 deny 照样把它按住
+    rbac_policies.add(
+        RbacPolicy("no-delete-in-demo", effect="deny", capability="doc:delete", tenants=("demo",))
+    )
+    # 白名单语义：写了这条，doc:write 就只在 owner 是自己时成立
+    rbac_policies.add(RbacPolicy("own-docs-only", capability="doc:write", owner_only=True))
+    rbac = RbacEngine(roles, rbac_policies)
+
     # 执行重放：tape 写临时目录而不是仓库。两个理由——录制内容含明文
     # （规格 §5 明说不自动脱敏，交给录的人负责），以及 demo 的重录不应弄脏工作区。
     # 进程内共享同一个 store，「录 → 放 → 未命中」三步才是连续的。
     tape_store = FileTapeStore(Path(tempfile.mkdtemp(prefix="apexpilot-tape-")) / "demo-tape.json")
 
     # 两档限额同时生效（窗口 + 累计），任一超限即拒——正是裁决要求的「两种口径都要」。
+    # 韧性演示用的档位：故意会超时，配了重试 + 显式降级 + 熔断。
+    # 三个策略都只挂在 flaky 上，别的路由保持"不重试不降级"，默认行为照旧。
+    flaky = _FlakyProvider("demo/flaky", delegate=_EchoProvider("demo/flaky-echo"))
     models = ModelGateway(
         [
             ModelRoute("smart", _EchoProvider("demo/smart"), description="通用档，无 scope 要求"),
+            ModelRoute(
+                "flaky",
+                flaky,
+                description="会超时的档：重试 2 次 → 降级到 smart；连续 3 次失败后熔断 10s",
+                fallbacks=("smart",),
+                retry=RetryPolicy(max_attempts=2, base_delay=0.05, max_delay=0.2, jitter="none"),
+                breaker=BreakerPolicy(failure_threshold=3, window_seconds=60, open_seconds=10),
+            ),
             # premium 要求额外 scope：默认 token 里没有，界面上改个名字就能看到 403
             ModelRoute(
                 "premium",
@@ -702,6 +874,15 @@ def build(
     events = EventGateway(
         EventBus(app_id="apexpilot-demo", store=_DemoEventStore(capacity=200)),
         allowed_topics=("domain.", "telemetry."),
+    )
+
+    # 记忆自动抽取（Q-18.1）：模型是可编辑 payload 的假 provider——面板要能重复
+    # 制造「同一个 key 两次不同值」这种场景，真模型不会乖乖配合
+    fact_provider = _FactProvider()
+    extractor = MemoryExtractor(
+        memory,
+        fact_provider,
+        policy=ExtractionPolicy(every_turns=3, token_threshold=0),
     )
 
     router = Router()
@@ -992,6 +1173,211 @@ def build(
                     }
                     for snap in snapshots
                 ],
+            }
+        )
+
+    def model_resilience_state(request: Request) -> Response:
+        """韧性配置 + 熔断器实时状态 + flaky 档剩余失败次数。
+
+        把「配置」和「实时状态」放在同一个响应里：面板上要能一眼看出「阈值是 3」
+        与「现在已经是 open」——分成两个接口就得靠人脑对齐，而排障时最缺的就是这个。
+        """
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "routes": [
+                    {
+                        "name": route.name,
+                        "fallbacks": list(route.fallbacks),
+                        "retry": (
+                            None
+                            if route.retry is None
+                            else {
+                                "max_attempts": route.retry.max_attempts,
+                                "base_delay": route.retry.base_delay,
+                                "max_delay": route.retry.max_delay,
+                                "jitter": route.retry.jitter,
+                                "retry_on": sorted(route.retry.retry_on),
+                            }
+                        ),
+                        "breaker": (
+                            None
+                            if route.breaker is None
+                            else {
+                                "failure_threshold": route.breaker.failure_threshold,
+                                "window_seconds": route.breaker.window_seconds,
+                                "open_seconds": route.breaker.open_seconds,
+                                "half_open_max_calls": route.breaker.half_open_max_calls,
+                            }
+                        ),
+                    }
+                    for route in models.routes()
+                ],
+                "breakers": models.breaker_state(),
+                "flaky": {"fails_left": flaky.fails_left, "calls": flaky.calls},
+                "note": "没配 retry/fallbacks/breaker 的路由，行为与没有韧性层完全一致",
+            }
+        )
+
+    async def model_resilience_flaky(request: Request) -> Response:
+        """让 flaky 档接下来坏几次（0 = 立刻恢复）。"""
+        body = _as_object(request.json())
+        flaky.fail_next(int(body.get("fails", 0) or 0))
+        _record(meter, request, ok=True)
+        return Response.json({"fails_left": flaky.fails_left})
+
+    async def model_resilience_try(request: Request) -> Response:
+        """经网关真调一次指定档，把「走了哪条路」原样报出来。
+
+        不返回"成功/失败"两个词就完：``requested_route`` 与 ``text`` 里的 provider
+        前缀能直接看出这次是主路由答的还是降级路由答的——这是降级唯一可信的证据。
+        """
+        body = _as_object(request.json())
+        route = str(body.get("route") or "flaky").strip()
+        started = time.perf_counter()
+        try:
+            response = await models.ainvoke(request.principal, route, [Message.user("ping")])
+        except ModelGatewayError as exc:
+            _record(meter, request, ok=False)
+            return Response.json(
+                {
+                    "ok": False,
+                    "code": exc.code,
+                    "message": str(exc),
+                    "requested_route": route,
+                    "retry_after": getattr(exc, "retry_after", None),
+                    "breakers": models.breaker_state(),
+                    "flaky": {"fails_left": flaky.fails_left, "calls": flaky.calls},
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                }
+            )
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "ok": True,
+                "requested_route": route,
+                "text": response.message.text,
+                "finish_reason": response.finish_reason,
+                "breakers": models.breaker_state(),
+                "flaky": {"fails_left": flaky.fails_left, "calls": flaky.calls},
+                "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+            }
+        )
+
+    def _rbac_principal(request: Request) -> Principal:
+        """demo 的租户固定为 ``demo``。
+
+        dev-token 里可以不带 tenant，但角色是**按租户隔离**的，空租户会让「这条分配
+        属于谁」不确定——于是同一个 token 换个端点就可能从有权限变成没权限。
+        """
+        base = request.principal
+        return Principal(
+            subject_id=base.subject_id,
+            tenant_id=base.tenant_id or "demo",
+            scopes=base.scopes,
+            is_anonymous=base.is_anonymous,
+        )
+
+    def _policy_dict(policy: RbacPolicy) -> dict[str, Any]:
+        return {
+            "name": policy.name,
+            "effect": policy.effect,
+            "capability": policy.capability,
+            "tenants": list(policy.tenants),
+            "owner_only": policy.owner_only,
+            "context_equals": dict(policy.context_equals),
+            "require_scopes": sorted(policy.require_scopes),
+        }
+
+    def rbac_state(request: Request) -> Response:
+        """角色表 + 分配 + 本租户策略 + 当前主体实际拿到的 capability。"""
+        who = _rbac_principal(request)
+        tenant = who.tenant_id or "demo"
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "tenant": tenant,
+                "subject": who.subject_id,
+                "subject_roles": list(roles.roles_of(who.subject_id, tenant)),
+                # 展开继承链后的并集：面板上要能看见"实际拿到了什么"，而不是自己算
+                "subject_capabilities": sorted(roles.capabilities_of(who.subject_id, tenant)),
+                "roles": [
+                    {
+                        "name": role.name,
+                        "capabilities": sorted(role.capabilities),
+                        "inherits": role.inherits,
+                        "tenant_id": role.tenant_id,
+                    }
+                    for role in roles.roles()
+                ],
+                "assignments": [
+                    {"tenant": item[0], "subject": item[1], "roles": list(item[2])}
+                    for item in roles.assignments()
+                ],
+                "policies": [_policy_dict(item) for item in rbac_policies.policies_for(tenant)],
+                "note": "capability = resource:verb；角色给能力，策略再收紧（与关系）",
+            }
+        )
+
+    async def rbac_check(request: Request) -> Response:
+        """判一次「能不能做这件事」，把三态结果与理由码原样返回。"""
+        body = _as_object(request.json())
+        resource = str(body.get("resource") or "doc").strip()
+        verb = str(body.get("verb") or "read").strip()
+        context = body.get("context")
+        if not isinstance(context, dict):
+            context = {}
+        # 面板上最常演的两件事：owner 是不是自己、环境是不是 prod
+        if "owner" in body:
+            context = {**context, "owner": body.get("owner")}
+        if "env" in body:
+            context = {**context, "env": body.get("env")}
+
+        decision = rbac.check(_rbac_principal(request), Action(resource, verb, context))
+        _record(meter, request, ok=decision.allowed)
+        return Response.json(
+            {
+                "capability": f"{resource}:{verb}",
+                "effect": decision.effect.value,
+                "policy_effect": decision.policy_effect.value,
+                "reason_code": decision.reason_code,
+                "reason": decision.reason,
+                "roles": list(decision.roles),
+                "matched": list(decision.matched),
+            }
+        )
+
+    async def rbac_assign(request: Request) -> Response:
+        """改角色分配。**只有持有 user:* 的人能改**——否则谁都能给自己提权。"""
+        who = _rbac_principal(request)
+        tenant = who.tenant_id or "demo"
+        gate = rbac.check(who, Action("user", "assign", {"tenant": tenant}))
+        if not gate.allowed:
+            _record(meter, request, ok=False)
+            return Response.error(403, gate.reason_code, f"无权修改角色分配：{gate.reason}")
+
+        body = _as_object(request.json())
+        subject = str(body.get("subject") or "").strip()
+        names = body.get("roles") or []
+        if not subject:
+            raise _BadRequest("subject 不能为空")
+        if not isinstance(names, list):
+            raise _BadRequest("roles 必须是数组")
+        # 先 revoke 再 assign：面板要能演示"降权"（传空数组 = 收掉全部角色），
+        # 而不只是"加权"。两者都做才不会出现"旧角色还在、新角色叠加"的假象。
+        existing = [
+            item[2] for item in roles.assignments() if item[0] == tenant and item[1] == subject
+        ]
+        if existing:
+            roles.revoke(subject, tenant, *existing[0])
+        roles.assign(subject, tenant, *[str(name) for name in names])
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "subject": subject,
+                "tenant": tenant,
+                "roles": list(roles.roles_of(subject, tenant)),
+                "capabilities": sorted(roles.capabilities_of(subject, tenant)),
             }
         )
 
@@ -1335,6 +1721,69 @@ def build(
             }
         )
 
+    def memory_extract_state(request: Request) -> Response:
+        """抽取器的计数与结构化档位。``dropped`` 是最该被盯的数。"""
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "stats": extractor.stats(),
+                "policy": {
+                    "every_turns": extractor.policy.every_turns,
+                    "token_threshold": extractor.policy.token_threshold,
+                    "kind": extractor.policy.kind,
+                    "max_history": extractor.policy.max_history,
+                },
+            }
+        )
+
+    async def memory_extract(request: Request) -> Response:
+        """喂几轮对话 → 抽一次 → 立刻给出结果、计数与当前记忆。
+
+        生产里用 ``observe()``（后台、不阻塞）；面板要立刻看到结论，所以这里显式
+        ``await flush()``。两者共用同一段合并逻辑，只是调用时机不同。
+        """
+        payload = _as_object(request.json())
+        # 默认按「当前主体」记忆：面板上不必每次填 scope，但要能显式指定
+        scope_payload = dict(payload)
+        scope_payload.setdefault("scope_type", "user")
+        scope_payload.setdefault("scope_id", request.principal.subject_id)
+        scope = _scope(scope_payload)
+        turns = payload.get("turns") or []
+        if not isinstance(turns, list) or not turns:
+            raise _BadRequest("turns 必须是非空数组：抽的是对话，不是空气")
+        facts = payload.get("facts")
+        if facts is not None and not isinstance(facts, list):
+            raise _BadRequest("facts 必须是数组（模拟模型抽到的候选）")
+        # 面板显式指定"模型抽到了什么"，并可选让模型故意失败
+        fact_provider.payload = {"facts": list(facts or [])}
+        fact_provider.fail = bool(payload.get("fail"))
+
+        result = await extractor.flush(scope, [str(item) for item in turns])
+        _record(meter, request, ok=result.ok)
+        items = memory.items(scope, kind=extractor.policy.kind)
+        return Response.json(
+            {
+                "ok": result.ok,
+                "candidates": result.candidates,
+                "written": [entry.key for entry in result.written],
+                "skipped": result.skipped,
+                "superseded": result.superseded,
+                "dropped": result.dropped,
+                "via": result.via,
+                "error": result.error,
+                "stats": extractor.stats(),
+                "items": [
+                    {
+                        "key": entry.key,
+                        "value": entry.value,
+                        "version": entry.version,
+                        "superseded": list(entry.meta.get("superseded", ())),
+                    }
+                    for entry in items
+                ],
+            }
+        )
+
     async def memory_forget(request: Request) -> Response:
         """删除一条记忆。scope 走 query——DELETE 带 body 在不少客户端/代理上会被丢。"""
         scope = _scope(request.query)
@@ -1628,11 +2077,61 @@ def build(
         payload: list[dict[str, Any]] = []
         for name in sandboxes.names():
             caps = sandboxes.resolve(name).capabilities()
+            # 能力矩阵只说"这个实现能防什么"，不说"现在能不能用"。两者都要给：
+            # 前者是设计事实，后者是环境事实（守护进程没起时能力矩阵照样是真的）
+            probe = await sandboxes.probe(name)
             payload.append(
                 {
                     "name": name,
                     "isolation": str(caps.isolation),
                     "summary": caps.summary(),
+                    "registered": True,
+                    "available": probe.available,
+                    "unavailable_reason": probe.detail if not probe.available else "",
+                    "enforced": {
+                        "cpu_seconds": caps.cpu_seconds,
+                        "wall_seconds": caps.wall_seconds,
+                        "memory_bytes": caps.memory_bytes,
+                        "max_output_bytes": caps.max_output_bytes,
+                        "max_file_bytes": caps.max_file_bytes,
+                        "max_processes": caps.max_processes,
+                        "network_isolated": caps.network_isolated,
+                        "filesystem_isolated": caps.filesystem_isolated,
+                    },
+                    "notes": list(caps.notes),
+                }
+            )
+
+        # 候选后端：只在被点名时临时构造并探测，**不注册**——否则它们会出现在
+        # "可用实现"列表里，而宿主可能根本没打算启用容器。
+        wanted = str(request.query.get("candidates") or "").strip()
+        for name in (item.strip() for item in wanted.split(",") if item.strip()):
+            try:
+                candidate = _candidate_sandbox(name)
+            except (SandboxError, ValueError) as exc:
+                payload.append(
+                    {
+                        "name": name,
+                        "isolation": "unknown",
+                        "summary": "",
+                        "registered": False,
+                        "available": False,
+                        "unavailable_reason": str(exc),
+                        "enforced": {},
+                        "notes": [],
+                    }
+                )
+                continue
+            probe = await sandboxes.probe_candidate(candidate)
+            caps = candidate.capabilities()
+            payload.append(
+                {
+                    "name": name,
+                    "isolation": str(caps.isolation),
+                    "summary": caps.summary(),
+                    "registered": False,
+                    "available": probe.available,
+                    "unavailable_reason": probe.detail if not probe.available else "",
                     "enforced": {
                         "cpu_seconds": caps.cpu_seconds,
                         "wall_seconds": caps.wall_seconds,
@@ -1797,6 +2296,202 @@ def build(
                 "timeout": count - succeeded,
                 "results": results,
                 **sessions.stats(),
+            }
+        )
+
+    async def run_cancel_demo(request: Request) -> Response:
+        """真跑一张三节点图并在中途取消，把三件事一次说清。
+
+        ``where=before``：开跑前就取消 → 第一个节点边界就停，图一步都不跑。
+        ``where=inside``：节点二里取消 → 节点内协作点立刻停，节点二不产出。
+
+        返回里同时给出：``status``（引擎结论）、``run_state``（store 里的状态）、
+        ``audit``（run.cancel 落了几条）、``events``（时序）。少了任何一项，
+        "到底停没停"就只能靠猜。
+        """
+        gateway.require_scope(request.principal, "chat")
+        payload = _as_object(request.json())
+        where = str(payload.get("where") or "inside").strip()
+        if where not in {"inside", "before"}:
+            raise _BadRequest("where 只能是 inside / before")
+
+        subject = getattr(request.principal, "subject_id", "anonymous") or "anonymous"
+        control = MemoryRunControlStore()
+        run_id = f"demo-cancel-{secrets.token_hex(4)}"
+        captured: list[Any] = []
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        class _Sink:
+            def write(self, event: Any) -> None:
+                captured.append(event)
+
+        def _on_event(event_type: str, data: dict[str, Any], checkpoint: Any = None) -> None:
+            events.append((event_type, dict(data)))
+
+        def node_one(cfg: Any, state: Any) -> dict[str, Any]:
+            return {"step1": True}
+
+        def node_two(cfg: Any, state: Any) -> dict[str, Any]:
+            if where == "inside":
+                control.request_cancel(
+                    run_id, reason="演示：节点二里点的取消", requested_by=subject
+                )
+                check_cancelled()
+            return {"step2": True}
+
+        def node_three(cfg: Any, state: Any) -> dict[str, Any]:
+            return {"step3": True}
+
+        registry = NodeRegistry(app_id="demo.cancel")
+        for name, impl in (("one", node_one), ("two", node_two), ("three", node_three)):
+            registry.register(NodeDecl(type=name, versions=(1,)), impl)
+        demo_graph = GraphSpec(
+            id="demo-cancel",
+            nodes=(
+                NodeSpec(id="one", type="one"),
+                NodeSpec(id="two", type="two"),
+                NodeSpec(id="three", type="three"),
+            ),
+            edges=(
+                EdgeSpec(source="one", target="two", router=None),
+                EdgeSpec(source="two", target="three", router=None),
+            ),
+            entry="one",
+        )
+        engine = Engine(demo_graph, registry, RouterRegistry(), control=control, audit_sink=_Sink())
+        if where == "before":
+            control.request_cancel(run_id, reason="演示：开跑前就取消", requested_by=subject)
+
+        result = engine.run(run_id=run_id, on_event=_on_event)
+        _record_final = control.state(run_id)
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "where": where,
+                "run_id": run_id,
+                "status": result.status,
+                "path": list(result.path),
+                "state": dict(result.state),
+                "cancel": result.cancel.to_dict() if result.cancel else None,
+                "run_state": _record_final.value if _record_final else None,
+                "audit": [
+                    {
+                        "action": event.action,
+                        "actor": event.actor.subject_id,
+                        "resource": event.resource.id,
+                        "reason": event.extra.get("reason"),
+                    }
+                    for event in captured
+                ],
+                "events": [
+                    {"type": kind, "status": data.get("status")}
+                    for kind, data in events
+                    if kind in {"run_start", "node_start", "cancel", "run_end"}
+                ],
+            }
+        )
+
+    async def context_assemble(request: Request) -> Response:
+        """真跑一次 ``ContextAssembler.build``：把 budget 调小，看谁先被丢。
+
+        面板上几格可以随手改：``turns`` / ``knowledge`` / ``tools`` 决定压进来多少东西，
+        ``budget`` 决定丢多少。想复现线上的"那条记忆怎么没进上下文"，就把这几格调成
+        当时的规模。
+        """
+        payload = _as_object(request.json())
+        budget = _integer_in_range(payload.get("budget"), "budget", 50, 8000, default=400)
+        reserve = _integer_in_range(
+            payload.get("reserve_output"), "reserve_output", 0, 4000, default=0
+        )
+        turns = _integer_in_range(payload.get("turns"), "turns", 0, 40, default=12)
+        memories = _integer_in_range(payload.get("memories"), "memories", 0, 5, default=1)
+        knowledge = _integer_in_range(payload.get("knowledge"), "knowledge", 0, 5, default=2)
+        tool_count = _integer_in_range(payload.get("tools"), "tools", 0, 8, default=3)
+
+        layers = [
+            Layer("system", CtxPriority.P0, messages=(Message.system("你是助手，回答简洁。"),)),
+            Layer("user", CtxPriority.P0, messages=(Message.user("解释一下上下文预算。"),)),
+        ]
+        if tool_count:
+            layers.append(
+                Layer(
+                    "tools",
+                    CtxPriority.P1,
+                    tools=tuple(
+                        {
+                            "name": f"tool_{index}",
+                            "description": "示例工具：用来说明工具 schema 也吃预算",
+                        }
+                        for index in range(tool_count)
+                    ),
+                )
+            )
+        for index in range(memories):
+            layers.append(
+                Layer(
+                    f"memory:{index}",
+                    CtxPriority.P2,
+                    messages=(Message.system(f"用户事实 {index}：偏好简洁回答，使用中文。"),),
+                    score=0.9 - index * 0.1,
+                )
+            )
+        for index in range(knowledge):
+            layers.append(
+                Layer(
+                    f"knowledge:{index}",
+                    CtxPriority.P2,
+                    messages=(Message.system(f"文档片段 {index}：" + "内容" * 60),),
+                    score=0.6 - index * 0.1,
+                )
+            )
+        if turns:
+            layers.append(
+                Layer(
+                    "history",
+                    CtxPriority.P3,
+                    messages=tuple(
+                        Message.user(f"第 {index} 轮：这是一条用于占预算的历史消息。")
+                        for index in range(turns)
+                    ),
+                )
+            )
+
+        try:
+            assembled = ContextAssembler(
+                ContextBudget(max_tokens=budget, reserve_output=reserve)
+            ).build(layers)
+        except ContextOverflowError as exc:
+            # P0 超预算是配置问题，400 比 500 诚实：调用方要改的是 budget 或系统提示。
+            # 直接返回而不是 raise _BadRequest：错误码要精确到 context_overflow，
+            # 落到 mapper 会被统一成 bad_request，调用方就分不清是哪个参数不对了
+            _record(meter, request, ok=False)
+            return Response.error(400, exc.code, str(exc))
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "budget": budget,
+                "reserve_output": reserve,
+                "available": budget - reserve,
+                "tokens": assembled.tokens,
+                "over_budget": assembled.over_budget,
+                "messages": len(assembled.messages),
+                "tools": len(assembled.tools),
+                "dropped": list(assembled.dropped),
+                "notes": list(assembled.notes),
+                "explain": assembled.explain(),
+                "traces": [
+                    {
+                        "name": trace.name,
+                        "priority": trace.priority.name,
+                        "tokens": trace.tokens,
+                        "kept": trace.kept,
+                        "action": trace.action,
+                        "note": trace.note,
+                    }
+                    for trace in assembled.traces
+                ],
             }
         )
 
@@ -2677,6 +3372,82 @@ def build(
             }
         )
 
+    # 观测与审计：两个面板都要能证明「默认关」与「打开后有数据」是两种状态
+    async def metrics_state(request: Request) -> Response:
+        """当前聚合结果。未设钩子时 ``enabled=false`` 且 ``samples`` 恒为空。"""
+        return Response.json(
+            {
+                "enabled": metrics.enabled,
+                "dropped": metrics.dropped,
+                "standard": [{"name": name, "kind": kind} for name, kind in METRIC_NAMES.items()],
+                "samples": [sample.as_dict() for sample in metrics.snapshot()],
+            }
+        )
+
+    async def metrics_hook(request: Request) -> Response:
+        """开关钩子。关掉之后热路径连字典都不建——这就是零开销的兑现方式。"""
+        payload = _as_object(request.json())
+        enabled = bool(payload.get("enabled", True))
+        metrics.set_hook((lambda sample: None) if enabled else None)
+        _record(meter, request, ok=True)
+        return Response.json({"enabled": metrics.enabled, "dropped": metrics.dropped})
+
+    async def metrics_record(request: Request) -> Response:
+        """造一条计数 + 一次计时。未开钩子时调用成功但不会出现在 samples 里。"""
+        payload = _as_object(request.json())
+        name = str(payload.get("name") or "llm_tokens")
+        value = float(payload.get("value") or 1)
+        metrics.counter(name, value, route="demo")
+        with metrics.timer("api_latency", route="/metrics/record", status="200"):
+            pass
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "enabled": metrics.enabled,
+                "dropped": metrics.dropped,
+                "samples": [sample.as_dict() for sample in metrics.snapshot()],
+            }
+        )
+
+    async def audit_state(request: Request) -> Response:
+        """十个必发触发点 + 最近事件。``dropped`` 是 sink 失败的累计。"""
+        return Response.json(
+            {
+                "required": [
+                    {"action": key, "what": what} for key, what in REQUIRED_ACTIONS.items()
+                ],
+                "dropped": audit.dropped,
+                "recent": [event.as_dict() for event in audit.recent()],
+            }
+        )
+
+    async def audit_emit(request: Request) -> Response:
+        """发一条审计事件。传入非法 action 会被契约拦住（只允许内置清单或 audit.custom.*）。"""
+        payload = _as_object(request.json())
+        action = str(payload.get("action") or "authz.denied")
+        principal = request.principal
+        event = audit.emit(
+            action,
+            actor=Actor(
+                getattr(principal, "subject_id", "demo"),
+                getattr(principal, "tenant_id", None),
+            ),
+            resource=ResourceRef(
+                str(payload.get("resource_type") or "tool"),
+                str(payload.get("resource_id") or "builtin.echo"),
+            ),
+            outcome=str(payload.get("outcome") or "deny"),
+            reason_code=str(payload.get("reason_code") or ""),
+            extra={
+                "note": "panel",
+                # 下面两个键会被 scrub_extra 丢掉——面板靠它演示"敏感键直接丢弃"
+                "access_token": "sk-demo-should-not-appear",
+                "credential_id": "cred-demo-1",
+            },
+        )
+        _record(meter, request, ok=True)
+        return Response.json({"event": event.as_dict(), "dropped": audit.dropped})
+
     router.get("/healthz", healthz)
     # 中间件：这两个端点专门用来演示统一响应与幂等（真实走过整条链）
     router.get("/mw/unified", mw_unified)
@@ -2694,6 +3465,12 @@ def build(
     router.post("/model/stream", model_stream)
     router.post("/model/stream/sse", model_stream_sse)
     router.get("/model/quota", model_quota)
+    router.get("/rbac/state", rbac_state)
+    router.post("/rbac/check", rbac_check)
+    router.post("/rbac/assign", rbac_assign)
+    router.get("/model/resilience/state", model_resilience_state)
+    router.post("/model/resilience/flaky", model_resilience_flaky)
+    router.post("/model/resilience/try", model_resilience_try)
     router.post("/knowledge/ingest", knowledge_ingest)
     router.post("/knowledge/search", knowledge_search)
     router.get("/knowledge/stats", knowledge_stats)
@@ -2703,6 +3480,8 @@ def build(
     # Router 只给 get/post 便捷方法，其余方法走 add——为 DELETE 加个便捷方法
     # 只服务一个调用点，不值得往公开 API 里塞
     router.add("DELETE", "/memory/{kind}/{key}", memory_forget)
+    router.get("/memory/extract/state", memory_extract_state)
+    router.post("/memory/extract", memory_extract)
     router.post("/policy/check", policy_check)
     router.post("/kernel/instance-isolation", kernel_instance_isolation)
     router.post("/kernel/app-factory", kernel_app_factory)
@@ -2726,6 +3505,10 @@ def build(
     router.get("/chat/conversations/{conversation_id}/messages", chat_messages)
     router.post("/chat/conversations/{conversation_id}/turn", chat_turn)
     router.post("/agent/compress", agent_compress)
+    # 上下文组装：真跑 ContextAssembler.build，调小 budget 看谁被丢
+    router.post("/context/assemble", context_assemble)
+    # 执行取消（Q-19）：真跑三节点图，取消后看 cancelled + 检查点 + 审计
+    router.post("/run/cancel-demo", run_cancel_demo)
     # 检索式注入：真跑 recall_relevant（换个 query 命中另一条）
     router.post("/agent/recall", agent_recall)
     # 执行重放：录 / 放 / 未命中三步都真打，tape 真落盘
@@ -2754,8 +3537,18 @@ def build(
     # 的造数与观测入口。订阅用 mount_events 挂，发布自己写——发布是 demo 的便利，
     # 不是网关对外 API 的一部分（生产里事件由业务代码 publish）
     mount_events(router, events)
+    # WS 面：同一个 EventGateway，同一条 seq 空间；只是编码与握手方式不同
+    ws_router = WebSocketRouter()
+    mount_events_ws(ws_router, events)
+    ws_app = WebSocketAuth(WebSocketApp(ws_router), gateway)
     router.post("/events/publish", events_publish)
     router.get("/events/stats", events_stats)
+    # 观测与审计：面板入口（默认关 → 打开 → 有数据 → 关掉 → 不再增长）
+    router.get("/metrics/state", metrics_state)
+    router.post("/metrics/hook", metrics_hook)
+    router.post("/metrics/record", metrics_record)
+    router.get("/audit/state", audit_state)
+    router.post("/audit/emit", audit_emit)
 
     # state 先建出来：链要在 create_asgi_app 之后才能构造，而 /mw/chain 端点又要读它。
     # 用同一个 dict 传递，避免"先构造端点、后补状态"这种顺序耦合。
@@ -2779,6 +3572,8 @@ def build(
         # demo 自己的参数错误映射成 400；不映射的话会落到默认的 500——
         # 「客户端传错了」和「服务端炸了」是两回事，混在一起会让排障方向完全错
         error_mapper=_map_demo_error,
+        # WS 走单独的 ASGI app（认证方式不同：浏览器 WS 无法自定义请求头）
+        websocket=ws_app,
     )
     # 中间件链：Trace / Idempotency / Audit 全局生效，统一响应**只包两个演示端点**。
     #
@@ -2807,6 +3602,8 @@ def build(
         ctx=app_ctx,
         mcp=mcp,
         meter=meter,
+        metrics=metrics,
+        audit=audit,
         models=models,
         router=router,
         sandboxes=sandboxes,
@@ -2819,6 +3616,8 @@ def build(
         agent=agent_demo,
         chat=chat,
         secret=resolved,
+        websocket=ws_app,
+        extractor=extractor,
     )
 
 
@@ -2969,6 +3768,24 @@ def _as_object(payload: Any) -> Mapping[str, Any]:
     return payload
 
 
+def _candidate_sandbox(name: str) -> Sandbox:
+    """按名字造一个**未注册**的候选后端，只为探测它的可用性。
+
+    参数取"常见默认值"而不是从配置读：候选探测回答的是"这台机器能不能跑这种隔离"，
+    与具体业务参数无关。
+    """
+    if name == "docker":
+        return DockerSandbox(
+            image="python:3.11-slim",
+            memory_bytes=256 * 1024 * 1024,
+            cpu_seconds=5,
+            pids_limit=32,
+        )
+    if name == "microvm":
+        return MicroVMSandbox(["microvm-runner"])
+    raise SandboxError(f"未知的候选后端 {name!r}（可选：docker、microvm）")
+
+
 def _usage_dict(usage: Usage | None) -> dict[str, int]:
     """供应商没给 usage 时按 0 返回，而不是省略字段——省略会让调用方各自补默认值。"""
     if usage is None:
@@ -3013,6 +3830,15 @@ def _map_demo_error(exc: BaseException) -> Response:
     # 它们继承 ValueError，不单列的话会落到下面的默认 500
     if isinstance(exc, EventGatewayError):
         return Response.error(400, "bad_request", str(exc))
+    # 审计事件不合契约（action 不在清单 / outcome 不在闭集）是「你传错了」
+    if isinstance(exc, AuditContractError):
+        return Response.error(400, exc.code, str(exc))
+    # 细粒度权限：403 才是"你没这个 capability"；503 表示策略源挂了（可重试，
+    # 与"没权限"必须分开——否则一次存储故障会被误判成用户权限不足）
+    if isinstance(exc, InsufficientCapabilityError):
+        return Response.error(403, exc.code, str(exc))
+    if isinstance(exc, PolicyUnavailableError):
+        return Response.error(503, exc.code, str(exc))
     # 执行重放的未命中：是「这条请求不在 tape 里」（请求与固件不匹配），不是服务端故障。
     # 映射成 400 而不是 500：调用方需要看到「去重录一条」，而 500 会把人引向查日志。
     # 预算不够 / 入参不合法：都是「调用方给的参数不合适」，不是服务端故障。

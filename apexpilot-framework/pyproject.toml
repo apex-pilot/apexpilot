@@ -28,6 +28,18 @@ apex = "apexpilot.cli:main"
 http = ["fastapi>=0.110", "uvicorn>=0.27"]
 # 标准库 sqlite3 即可，无需额外依赖
 sqlite = []
+# 多副本共享实现（Q-22）：限流桶 / 事件中继 / 幂等 / 取消信号 / 熔断
+redis = ["redis>=5,<7"]
+# 关系库实现（Q-22）：RelationalStore / CheckpointStore / ChatStore
+postgres = ["psycopg[binary]>=3.1"]
+mysql = ["pymysql>=1.1"]
+# 文档解析（Q-18.2）：pdf / docx 的可选依赖；txt / md / html 走标准库
+parsers = ["pypdf>=4", "python-docx>=1.1"]
+# 沙箱后端是**能力标记**，不带 Python 依赖：Docker 后端调 docker CLI，
+# microVM 后端调宿主提供的 runner 命令。装上它表示"这个部署形态要用这个后端"，
+# 真正的可用性由 SandboxRegistry.probe() 在运行期判定（守护进程没起一样是 unavailable）
+sandbox-docker = []
+sandbox-microvm = []
 test = ["pytest>=7.4", "pytest-asyncio>=0.23"]
 # 开发侧检查工具；不属于运行时依赖，安装本包的人不会拿到它
 dev = ["ruff>=0.6"]

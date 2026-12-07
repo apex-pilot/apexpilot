@@ -1,4 +1,4 @@
-"""A2A 服务端（智能体间协议，只做服务端侧）。
+"""A2A（智能体间协议）：服务端 + 客户端侧。
 
 分层与 MCP 同构：
 
@@ -6,6 +6,7 @@
 - ``store``：任务存储协议 + 内存实现
 - ``server``：三个 JSON-RPC 方法（``message/send`` / ``tasks/get`` / ``tasks/cancel``）
 - ``errors``：业务错误码（``-32001..-32099``），与协议层错误分开
+- ``client``：三方法 + 六态消费 + 状态观察（``A2AClient`` / ``InProcessTransport``）
 
 **不从 ``gateway.mcp`` 借任何东西**：JSON-RPC 信封已上移到 ``gateway/jsonrpc.py``，
 两边共用一份。A2A 不是 MCP 的子集，依赖它会让人误以为两者同源。
@@ -16,6 +17,15 @@
 
 from __future__ import annotations
 
+from .client import (
+    A2AClient,
+    A2AClientError,
+    A2AMethodUnsupportedError,
+    A2ARemoteError,
+    A2ATransport,
+    A2ATransportError,
+    InProcessTransport,
+)
 from .errors import (
     ERROR_INVALID_PART,
     ERROR_INVALID_TRANSITION,
@@ -60,7 +70,13 @@ __all__ = (
     "ERROR_TASK_TERMINAL",
     "METHODS",
     "TERMINAL_STATES",
+    "A2AClient",
+    "A2AClientError",
     "A2AError",
+    "A2AMethodUnsupportedError",
+    "A2ARemoteError",
+    "A2ATransport",
+    "A2ATransportError",
     "A2ARole",
     "A2AServer",
     "AgentCard",
@@ -68,6 +84,7 @@ __all__ = (
     "Artifact",
     "DataPart",
     "FilePart",
+    "InProcessTransport",
     "InvalidPartError",
     "InvalidTransitionError",
     "MemoryTaskStore",

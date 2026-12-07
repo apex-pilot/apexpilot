@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Callable
 
 from .inprocess import InProcessSandbox
-from .protocol import Sandbox, SandboxError
+from .protocol import Sandbox, SandboxError, SandboxProbe
 from .subprocess import SubprocessSandbox
 
 __all__ = ("SandboxRegistry",)
@@ -57,6 +57,65 @@ class SandboxRegistry:
             )
         self._factories.pop(name, None)
         self._instances[name] = sandbox
+
+    async def probe(self, name: str) -> SandboxProbe:
+        """探测一个实现现在**到底能不能用**。
+
+        做成返回值而不是异常：探测本身不该失败。未注册、没装后端、守护进程没起，
+        都收敛成 ``available=False`` + ``code="sandbox_unavailable"``，
+        并带上能力矩阵——"报错了"和"报了但能看出缺什么"是两种运维体验。
+        """
+        try:
+            sandbox = self.resolve(name)
+        except SandboxError as exc:
+            return SandboxProbe(
+                name=name,
+                available=False,
+                code="sandbox_unavailable",
+                detail=str(exc),
+            )
+        return await self._probe_instance(name, sandbox)
+
+    async def probe_candidate(self, sandbox: Sandbox) -> SandboxProbe:
+        """探测一个**还没注册**的实现。
+
+        管理端点的"候选后端"用它：想知道"这台机器能不能跑容器"，不该为了探测而
+        真的把它注册进去——注册之后它就会出现在"可用实现"列表里，而宿主可能根本
+        没打算启用容器。
+        """
+        return await self._probe_instance(getattr(sandbox, "name", "candidate"), sandbox)
+
+    async def _probe_instance(self, name: str, sandbox: Sandbox) -> SandboxProbe:
+        # 先找实例方法 probe（能带上自己的 docker_bin / runner 命令），
+        # 再退回类方法 available（调用方显式传参时用），都没有就视为构造即可用
+        checker = getattr(sandbox, "probe", None) or getattr(sandbox, "available", None)
+        if not callable(checker):
+            # 内置两项（进程内 / 子进程）构造即可用，没有额外前提
+            return SandboxProbe(name=name, available=True, capabilities=sandbox.capabilities())
+        try:
+            ok, detail = await checker()
+        except Exception as exc:  # noqa: BLE001 - 探测失败不该把调用方带崩
+            return SandboxProbe(
+                name=name,
+                available=False,
+                code="sandbox_unavailable",
+                detail=f"探测失败：{type(exc).__name__}: {exc}",
+                capabilities=sandbox.capabilities(),
+            )
+        if not ok:
+            return SandboxProbe(
+                name=name,
+                available=False,
+                code="sandbox_unavailable",
+                detail=str(detail),
+                capabilities=sandbox.capabilities(),
+            )
+        return SandboxProbe(
+            name=name,
+            available=True,
+            detail=str(detail),
+            capabilities=sandbox.capabilities(),
+        )
 
     def resolve(self, name: str) -> Sandbox:
         """按名字取实现。未知名字抛 ``SandboxError``，不回退到默认。

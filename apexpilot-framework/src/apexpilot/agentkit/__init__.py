@@ -23,7 +23,32 @@ from .agent import (
     EventType,
     MemoryPolicy,
 )
+from .cache import (
+    CacheEntry,
+    CachePolicy,
+    CacheStats,
+    CacheStore,
+    CachingProvider,
+    MemoryCacheStore,
+    cache_key,
+)
 from .compress import SUMMARY_PREFIX, CompressionResult, SummaryCache, compress_history
+from .context import (
+    AssembledContext,
+    ContextAssembler,
+    ContextBudget,
+    ContextOverflowError,
+    DictTemplateSource,
+    HeuristicCounter,
+    Layer,
+    LayerTrace,
+    Priority,
+    PromptLibrary,
+    TemplateNotFoundError,
+    TemplateSource,
+    TemplateSourceError,
+    TokenCounter,
+)
 from .graph import Graph, GraphError, chain
 from .idempotency import (
     DEFAULT_TTL_SECONDS,
@@ -99,6 +124,14 @@ from .sandbox import (
     SubprocessSandbox,
 )
 from .state import State, apply_reducers, fingerprint, merge_value
+from .structured import (
+    ResponseFormat,
+    StructuredOutputError,
+    StructuredRequiresNonStreamError,
+    StructuredResult,
+    StructuredRunner,
+    validate_json,
+)
 from .tool import (
     ToolArgumentError,
     ToolError,
@@ -112,6 +145,21 @@ from .tool import (
 )
 
 __all__ = (
+    # 模型响应缓存（Q-21）
+    "CachePolicy",
+    "CacheEntry",
+    "CacheStats",
+    "CacheStore",
+    "MemoryCacheStore",
+    "CachingProvider",
+    "cache_key",
+    # 结构化输出（Q-20）
+    "ResponseFormat",
+    "StructuredRunner",
+    "StructuredResult",
+    "StructuredOutputError",
+    "StructuredRequiresNonStreamError",
+    "validate_json",
     "ConsistencyReport",
     "DeterminismPolicy",
     "StateMismatch",
@@ -177,8 +225,22 @@ __all__ = (
     "IdempotencyStore",
     "MemoryIdempotencyStore",
     "idempotent",
+    "AssembledContext",
     "CompressionResult",
+    "ContextAssembler",
+    "ContextBudget",
+    "ContextOverflowError",
+    "DictTemplateSource",
+    "HeuristicCounter",
+    "Layer",
+    "LayerTrace",
+    "Priority",
+    "PromptLibrary",
     "SummaryCache",
+    "TemplateNotFoundError",
+    "TemplateSource",
+    "TemplateSourceError",
+    "TokenCounter",
     "SUMMARY_PREFIX",
     # 检索式注入（按 query 把早期历史里的原话捞回来）
     "recall_relevant",

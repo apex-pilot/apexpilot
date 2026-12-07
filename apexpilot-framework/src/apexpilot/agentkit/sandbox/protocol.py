@@ -30,6 +30,7 @@ __all__ = (
     "Limits",
     "Sandbox",
     "SandboxError",
+    "SandboxProbe",
     "encoded_size",
 )
 
@@ -117,6 +118,39 @@ class Enforced:
         ]
         on = ",".join(name for name, enabled in flags if enabled) or "（无）"
         return f"{self.isolation.value}: {on}"
+
+
+@dataclass(frozen=True)
+class SandboxProbe:
+    """一次可用性探测的结果。
+
+    ``available=False`` 时 ``code`` 必然是 ``sandbox_unavailable``：这是**环境问题**
+    （没装/守护进程没起/镜像拉不到），与"工具执行失败"完全不同——前者要改部署，
+    后者改参数就行。把它做成返回值而不是异常，是因为"探测"这个动作本身就不该失败。
+    """
+
+    name: str
+    available: bool
+    code: str = ""
+    detail: str = ""
+    capabilities: Enforced | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "available": self.available,
+            "code": self.code,
+            "detail": self.detail,
+            "capabilities": (
+                None
+                if self.capabilities is None
+                else {
+                    "isolation": self.capabilities.isolation.value,
+                    "summary": self.capabilities.summary(),
+                    "notes": list(self.capabilities.notes),
+                }
+            ),
+        }
 
 
 @runtime_checkable

@@ -2,15 +2,108 @@
 
 # memory
 
-共 3 项：可用 3。
+共 4 项：可用 4。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
+| [记忆自动抽取](#memoryextract) | 可用 | 把对话轮次交给一次结构化模型调用，抽成候选记忆后按 dedupe_key 合并进记忆库；新值覆盖旧值，旧值进 superseded 链；失败只累加 dropped。 |
 | [记忆列表](#memoryitems) | 可用 | 列出某个主体下的记忆，最近的在前。可按 kind 与 key 前缀过滤。 |
 | [写入记忆](#memoryput) | 可用 | 往某个主体下写一条记忆。同 scope+kind+key 再次写入是覆盖，version 递增，created_at 保留。 |
 | [记忆召回](#memoryrecall) | 可用 | 按语义召回某个主体已记住的内容。响应里的 semantic 字段标明是走了向量，还是降级成了子串匹配。 |
 
 ---
+
+<a id="memoryextract"></a>
+
+### 记忆自动抽取
+
+- 标识：`memory.extract`
+- 状态：**可用**
+
+**是什么。** 把对话轮次交给一次结构化模型调用，抽成候选记忆后按 dedupe_key 合并进记忆库；新值覆盖旧值，旧值进 superseded 链；失败只累加 dropped。
+
+**解决什么。** 手动"记住这个"没人会用。自动抽取的价值在于不用用户操作，但它的风险也在于此——它会自己写数据，一旦写错或写重，用户的画像就慢慢失真。所以幂等（同一句话两次不产生两条）与冲突可追溯（旧值不物理删）是硬要求，不是加分项。
+
+**不做什么。** 不做记忆重要性排序或衰减（属宿主策略）；不做跨 scope 合并（不同用户的事实不该互相覆盖）；不做后台常驻队列（那是宿主的调度器）；抽取失败不重试（下一轮会再抽，重试只会放大故障）。
+
+#### SDK 用法
+
+```python
+from apexpilot.adapters.memory import InMemoryStore
+from apexpilot.modules.memory import ExtractionPolicy, MemoryExtractor, MemoryService
+
+memory = MemoryService(InMemoryStore())
+extractor = MemoryExtractor(
+    memory,
+    model,                                        # 任意 ModelProvider
+    policy=ExtractionPolicy(every_turns=6, token_threshold=1500),
+)
+
+# 生产路径：每轮对话顺手喂一句，**不 await**——它只做计数，达阈值才排后台任务
+extractor.observe(scope, "我在上海，用 UTC+8")
+
+# 想立刻抽（脚本 / 测试 / 面板）：显式 flush
+result = await extractor.flush(scope, ["我在上海", "项目用 pytest -q"])
+print(result.ok, result.written, result.superseded, result.dropped)
+print(extractor.stats())     # dropped 是最该盯的数
+
+# 同一句话再抽一次：items 仍是 1 条，version 仍是 1（幂等）
+# 改口之后：version 递增，旧值进 meta["superseded"]
+```
+
+#### HTTP 用法
+
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+# demo 里「模型抽到了什么」由 facts 指定（真模型不会乖乖配合造场景）
+curl -s -X POST localhost:8000/memory/extract -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"turns":["我在上海"],"facts":[{"key":"user.timezone","value":"Asia/Shanghai"}]}'
+# => {"ok":true,"written":["fact:user.timezone"],
+#     "items":[{"key":"fact:user.timezone","value":"Asia/Shanghai","version":1,"superseded":[]}]}
+
+# 同一句话再抽一次 → skipped=1，version 仍是 1
+# 换成 UTC 再抽 → version=2，superseded 里留着 Asia/Shanghai
+
+# 模型挂掉：HTTP 仍是 200，只是 dropped 增长
+curl -s -X POST localhost:8000/memory/extract -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"turns":["x"],"facts":[{"key":"k","value":"v"}],"fail":true}'
+# => {"ok":false,"dropped":1,"error":"ModelTimeoutError: ...","items":[]}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `turns` | `array<string>` | 是 | 要抽取的对话轮次<br>例：`"[\"我在上海\", \"项目用 pytest -q\"]"` |
+| `facts` | `array<object>` | 否 | demo 专用——指定「模型抽到了什么」；真实宿主这一步是模型输出<br>例：`"[{\"key\":\"user.timezone\",\"value\":\"Asia/Shanghai\"}]"` |
+| `fail` | `boolean` | 否 | 让抽取模型故意失败，用来验证「不拖垮主链路」<br>例：`"false"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `ok` | `boolean` | 否 | 抽取是否成功；false 时接口仍返回 200（错误只体现在这里） |
+| `written` | `array<string>` | 否 | 本次写入/更新的记忆 key |
+| `skipped` | `number` | 否 | 内容与已有记忆相同而跳过（幂等）的条数 |
+| `superseded` | `number` | 否 | 覆盖了旧值的条数 |
+| `dropped` | `number` | 否 | 因校验失败或存储失败丢弃的条数 |
+| `items[].version` | `number` | 否 | 记忆版本号；幂等命中时不变 |
+| `items[].superseded` | `array<object>` | 否 | 旧值链（value / version / at / superseded_by），不物理删 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `memory_invalid` | turns 为空、facts 不是数组、scope 非法 | 提交 {"turns": []} |
+| `structured_output_invalid` | 模型输出不符合 facts schema 且修复次数用尽（体现在 ok=false 与 last_error） | 把 fail 设为 false 但让模型返回非 JSON |
+
+相关：`memory.put`、`memory.items`、`memory.recall`
 
 <a id="memoryitems"></a>
 

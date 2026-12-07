@@ -11,13 +11,16 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 __all__ = (
+    "BreakerOpenError",
     "ModelGatewayError",
     "ModelRouteNotFoundError",
     "ModelScopeForbiddenError",
     "QuotaExceededError",
+    "RetryExhaustedError",
+    "StreamInterruptedError",
 )
 
 
@@ -79,3 +82,68 @@ class QuotaExceededError(ModelGatewayError):
         self.retry_after = retry_after
         self.used = used
         self.limit_tokens = limit_tokens
+
+
+# ---------------------------------------------------------------- 韧性（Q-15）
+class BreakerOpenError(ModelGatewayError):
+    """目标路由熔断中，且没有可用的降级路由。
+
+    错误码是 ``breaker_open`` 而不是 ``model_unavailable``：前者告诉调用方
+    "等一会儿再来，别改请求"，后者会让人去怀疑参数——排查方向完全不同。
+    """
+
+    code = "breaker_open"
+
+    def __init__(self, route: str, *, retry_after: Optional[float] = None) -> None:
+        hint = f"，建议 {retry_after:.1f}s 后重试" if retry_after else ""
+        super().__init__(f"路由 {route!r} 处于熔断状态，本次未发出真实调用{hint}")
+        self.route = route
+        self.retry_after = retry_after
+
+
+class RetryExhaustedError(ModelGatewayError):
+    """重试用尽且无降级路由可走。
+
+    带 ``attempted``（真实调用次数）与 ``usage``：后者给结算用——重试中间态不记账，
+    但最后一次真的花了 token。``last_error`` 保留原始异常，否则调用方拿到的报错
+    里只剩"重试失败"，真正的原因（超时？5xx？）反而丢了。
+    """
+
+    code = "retry_exhausted"
+
+    def __init__(
+        self,
+        route: str,
+        *,
+        attempted: int,
+        last_error: Optional[BaseException] = None,
+        usage: Any = None,
+    ) -> None:
+        reason = f"：{last_error}" if last_error is not None else ""
+        super().__init__(f"路由 {route!r} 重试 {attempted} 次后仍失败{reason}")
+        self.route = route
+        self.attempted = attempted
+        self.last_error = last_error
+        self.usage = usage
+
+
+class StreamInterruptedError(ModelGatewayError):
+    """流式已产出 chunk 后中断。
+
+    **不允许静默重试**：前端已经渲染了前几个 chunk，再重来一次会拼出两段不连续的
+    文本，而用户看到的是一句"语法通顺但意思错"的话——比直接报错糟得多。
+
+    ``resume_hint`` 给前端一个明确动作（重新发起整轮），不是让它自己猜。
+    """
+
+    code = "stream_interrupted"
+
+    def __init__(self, route: str, *, chunks: int, kind: str = "unknown") -> None:
+        super().__init__(
+            f"路由 {route!r} 在已产出 {chunks} 个 chunk 后中断（{kind}）："
+            "不重试以避免拼出两段不连续的文本；请重新发起"
+        )
+        self.route = route
+        self.chunks = chunks
+        self.kind = kind
+        self.resume_hint = "restart"

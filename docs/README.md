@@ -2,7 +2,7 @@
 
 # ApexPilot Framework SDK 文档
 
-共 59 项能力，其中 49 项可用或灰度。这份文档**由 manifest 生成**，
+共 66 项能力，其中 56 项可用或灰度。这份文档**由 manifest 生成**，
 不再维护第二份手写清单 —— 想确认某个能力现在什么状态，这里就是准确答案。
 
 ## 先看这里
@@ -18,13 +18,14 @@
 | [auth](api/auth.md) | 3 | 3 |
 | [cli](api/cli.md) | 2 | 2 |
 | [connector](api/connector.md) | 2 | 2 |
-| [event](api/event.md) | 3 | 3 |
+| [context](api/context.md) | 1 | 1 |
+| [event](api/event.md) | 4 | 4 |
 | [gateway](api/gateway.md) | 4 | 4 |
-| [kernel](api/kernel.md) | 4 | 4 |
+| [kernel](api/kernel.md) | 7 | 7 |
 | [knowledge](api/knowledge.md) | 3 | 3 |
 | [mcp](api/mcp.md) | 4 | 3 |
-| [memory](api/memory.md) | 3 | 3 |
-| [model](api/model.md) | 7 | 5 |
+| [memory](api/memory.md) | 4 | 4 |
+| [model](api/model.md) | 8 | 6 |
 | [modules](api/modules.md) | 1 | 1 |
 | [non-goals](api/non-goals.md) | 3 | 0 |
 | [plugins](api/plugins.md) | 2 | 2 |

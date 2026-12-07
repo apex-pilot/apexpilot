@@ -6,8 +6,24 @@
 
 from __future__ import annotations
 
+from .extractor import (
+    Candidate,
+    ExtractionPolicy,
+    ExtractResult,
+    MemoryExtractor,
+    rough_tokens,
+)
 from .manifest import MANIFEST
 from .service import MemoryService
 from .tools import make_tools
 
-__all__ = ("MANIFEST", "MemoryService", "make_tools")
+__all__ = (
+    "MANIFEST",
+    "Candidate",
+    "ExtractResult",
+    "ExtractionPolicy",
+    "MemoryExtractor",
+    "MemoryService",
+    "make_tools",
+    "rough_tokens",
+)

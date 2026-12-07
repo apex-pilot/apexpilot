@@ -87,6 +87,9 @@ class ModelCapabilities:
     supports_vision: bool = False
     supports_audio: bool = False
     max_context_tokens: Optional[int] = None
+    #: 结构化输出档位：``json_schema`` / ``json_object`` / ``none``（默认 none）。
+    #: 由 ``agentkit/structured`` 读取决定降级链；供应商适配器按真实能力覆写。
+    structured_output: str = "none"
 
 
 @dataclass(frozen=True)
@@ -113,6 +116,8 @@ class ModelChunk:
     delta_tool_calls: tuple[ToolCall, ...] = ()
     usage: Optional[Usage] = None
     finish_reason: Optional[str] = None
+    #: 这一片来自缓存回放而不是真实调用。观测与计量据此区分（Q-21）。
+    cache_hit: bool = False
 
 
 @dataclass(frozen=True)

@@ -146,6 +146,7 @@ class DockerSandbox:
                 f"镜像 {self._image}；网络 {self._network}；根文件系统"
                 f"{'只读' if self._read_only else '可写'}",
                 "容器内按函数自身的 __module__ + __qualname__ 定位工具，镜像里必须有同一份代码",
+                "cap-drop ALL + no-new-privileges 是固定基线，不可通过参数关闭",
                 "显存/GPU 不在限制项内：需要时用 extra_args 透传 --gpus",
             ),
         )
@@ -166,12 +167,24 @@ class DockerSandbox:
             return False, f"{docker_bin} version 失败：{result.text()}"
         return True, result.stdout.decode("utf-8", "replace").strip()
 
+    async def probe(self) -> tuple[bool, str]:
+        """用**这个实例自己的** ``docker_bin`` 探测（不是默认的 ``docker``）。
+
+        实例可能指向别的二进制（podman 兼容层、远端上下文），拿默认名去探测会得出
+        "可用"但实际调用失败的错误结论。
+        """
+        return await type(self).available(self._docker_bin)
+
     # ------------------------------------------------------------------ 命令
     def command_for(self, spec: ToolSpec, limits: Limits) -> list[str]:
         """拼出 ``docker run`` 命令。单独暴露是为了能在不起容器的情况下断言参数——
         少一个 ``--network none`` 是安全检查里最容易漏、也最难在运行时发现的一条。
         """
         argv = [self._docker_bin, "run", "--rm", "-i"]
+        # 安全基线（ADR-003），**故意不可配**：能被人一键关掉的基线，等于没有基线。
+        # cap-drop ALL 去掉了所有 Linux capabilities（含 NET_RAW：留着就能自己发包）；
+        # no-new-privileges 挡住 setuid 提权——两条都不依赖镜像本身做对。
+        argv += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
         if self._network:
             argv += ["--network", self._network]
         if self._read_only:
@@ -257,4 +270,3 @@ def _default_entry(spec: ToolSpec) -> tuple[str, str]:
             "请传入 tool_entry 显式映射"
         )
     return module, qualname
-

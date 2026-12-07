@@ -1969,3 +1969,667 @@ def test_mcp_client_probe_really_calls_stdio_server() -> None:
     # 真往返的产物：写死字符串给不出这个值
     assert payload["output"] == "echo: 你好 MCP"
     assert "真跑" in payload["note"]
+
+
+# ---------------------------------------------------------------- 观测与审计（Q-24 / Q-25）
+def test_metrics_are_off_until_the_hook_is_set() -> None:
+    """未设钩子 = 零开销：record 成功但样本恒为空。这是「默认关」的唯一可信证明。"""
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client)}"}
+
+    status, _, payload = client.request("GET", "/metrics/state", headers=headers)
+    assert status == 200
+    assert payload["enabled"] is False
+    assert payload["samples"] == []
+    assert len(payload["standard"]) == 11  # 标准名表随面板一起暴露
+
+    status, _, payload = client.request(
+        "POST", "/metrics/record", headers=headers, body={"name": "llm_tokens", "value": 10}
+    )
+    assert status == 200
+    assert payload["samples"] == []  # 没记账
+
+
+def test_metrics_record_aggregates_once_the_hook_is_set() -> None:
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client)}"}
+
+    client.request("POST", "/metrics/hook", headers=headers, body={"enabled": True})
+    for _ in range(2):
+        status, _, payload = client.request(
+            "POST", "/metrics/record", headers=headers, body={"name": "llm_tokens", "value": 7}
+        )
+        assert status == 200
+
+    assert payload["enabled"] is True
+    counter = [item for item in payload["samples"] if item["name"] == "llm_tokens"]
+    assert counter and counter[0]["value"] == 14  # 2 × 7
+    assert any(item["name"] == "api_latency" for item in payload["samples"])
+
+
+def test_metrics_stop_growing_when_the_hook_is_detached() -> None:
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client)}"}
+
+    client.request("POST", "/metrics/hook", headers=headers, body={"enabled": True})
+    client.request(
+        "POST", "/metrics/record", headers=headers, body={"name": "llm_tokens", "value": 5}
+    )
+    client.request("POST", "/metrics/hook", headers=headers, body={"enabled": False})
+    _, _, payload = client.request(
+        "POST", "/metrics/record", headers=headers, body={"name": "llm_tokens", "value": 5}
+    )
+
+    assert payload["enabled"] is False
+    # 关掉钩子 = 不再累积，但已有聚合值保留（面板要能回看，不能一关就清零）
+    counter = [item for item in payload["samples"] if item["name"] == "llm_tokens"]
+    assert counter and counter[0]["value"] == 5  # 没有变成 10
+
+
+def test_audit_emit_records_event_and_drops_sensitive_keys() -> None:
+    """审计里出现 access_token 就是二次泄漏；credential_id 这类引用键要保留。"""
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client)}"}
+
+    status, _, payload = client.request(
+        "POST", "/audit/emit", headers=headers, body={"action": "authz.denied", "outcome": "deny"}
+    )
+    assert status == 200
+    event = payload["event"]
+    assert event["action"] == "authz.denied"
+    assert event["outcome"] == "deny"
+    assert event["actor"]["subject_id"]
+    assert "access_token" not in event["extra"]
+    assert event["extra"].get("credential_id") == "cred-demo-1"
+
+    status, _, state = client.request("GET", "/audit/state", headers=headers)
+    assert status == 200
+    assert len(state["required"]) == 10
+    assert state["recent"][-1]["action"] == "authz.denied"
+
+
+def test_audit_rejects_unknown_action() -> None:
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client)}"}
+
+    status, _, payload = client.request(
+        "POST", "/audit/emit", headers=headers, body={"action": "whatever.happened"}
+    )
+
+    assert status == 400
+    assert payload["error"]["code"] == "audit_contract_invalid"
+    assert "action" in json.dumps(payload, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------- 韧性（Q-15）
+def test_resilience_state_exposes_policy_and_live_breakers() -> None:
+    """配置与实时状态同屏：阈值是 3、现在是否 open，一眼能对上。"""
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client)}"}
+
+    status, _, payload = client.request("GET", "/model/resilience/state", headers=headers)
+
+    assert status == 200
+    routes = {item["name"]: item for item in payload["routes"]}
+    flaky = routes["flaky"]
+    assert flaky["fallbacks"] == ["smart"]
+    assert flaky["retry"]["max_attempts"] == 2
+    assert flaky["breaker"]["failure_threshold"] == 3
+    assert routes["smart"]["retry"] is None  # 其它路由保持"不重试不降级"
+    assert routes["smart"]["breaker"] is None
+    assert payload["breakers"] == {}  # 还没失败过，内存存储里没有 key
+
+
+def test_resilience_retry_recovers_on_the_same_route() -> None:
+    """坏 1 次 → 重试成功，**不降级**（text 仍是 flaky 自己的）。"""
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client)}"}
+    client.request("POST", "/model/resilience/flaky", headers=headers, body={"fails": 1})
+
+    status, _, payload = client.request(
+        "POST", "/model/resilience/try", headers=headers, body={"route": "flaky"}
+    )
+
+    assert status == 200
+    assert payload["ok"] is True
+    assert "flaky-echo" in payload["text"]  # 主路由答的
+    assert payload["flaky"]["calls"] == 2  # 失败 1 + 成功 1
+    assert payload["flaky"]["fails_left"] == 0
+
+
+def test_resilience_fails_over_to_backup_after_retry_exhausted() -> None:
+    """一直坏 → 重试耗尽 → 降级到 smart；flaky 真实调了 3 次（首发 + 2 重试）。"""
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client)}"}
+    client.request("POST", "/model/resilience/flaky", headers=headers, body={"fails": 99})
+
+    status, _, payload = client.request(
+        "POST", "/model/resilience/try", headers=headers, body={"route": "flaky"}
+    )
+
+    assert status == 200
+    assert payload["ok"] is True
+    assert "demo/smart" in payload["text"]  # 备用路由答的
+    assert payload["flaky"]["calls"] == 3
+    # 3 次失败达到阈值 → flaky 的熔断器已经打开
+    assert payload["breakers"]["demo/flaky"]["state"] == "open"
+
+
+def test_resilience_breaker_open_skips_the_provider() -> None:
+    """熔断打开后再调：直接走降级，flaky 一次都不碰（这就是"快速失败"）。"""
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client)}"}
+    client.request("POST", "/model/resilience/flaky", headers=headers, body={"fails": 99})
+
+    first = client.request(
+        "POST", "/model/resilience/try", headers=headers, body={"route": "flaky"}
+    )[2]
+    assert first["breakers"]["demo/flaky"]["state"] == "open"
+    calls_after_open = first["flaky"]["calls"]
+
+    second = client.request(
+        "POST", "/model/resilience/try", headers=headers, body={"route": "flaky"}
+    )[2]
+
+    assert second["ok"] is True
+    assert "demo/smart" in second["text"]
+    assert second["flaky"]["calls"] == calls_after_open  # 没触网
+
+
+# ---------------------------------------------------------------- 细粒度权限（Q-17）
+def test_rbac_state_shows_roles_assignments_and_effective_capabilities() -> None:
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client, sub='alice')}"}
+
+    status, _, payload = client.request("GET", "/rbac/state", headers=headers)
+
+    assert status == 200
+    assert payload["tenant"] == "demo"
+    assert payload["subject_roles"] == ["viewer"]
+    # 展开继承链后的实际能力（viewer 只有两条）
+    assert payload["subject_capabilities"] == ["doc:read", "knowledge:read"]
+    assert {item["name"] for item in payload["roles"]} == {"viewer", "editor", "admin"}
+    editor = next(item for item in payload["roles"] if item["name"] == "editor")
+    assert editor["inherits"] == "viewer"
+    assert {item["name"] for item in payload["policies"]} == {
+        "no-delete-in-demo",
+        "own-docs-only",
+    }
+
+
+def test_rbac_check_denies_missing_capability_without_leaking_resource() -> None:
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client, sub='alice')}"}
+
+    status, _, payload = client.request(
+        "POST", "/rbac/check", headers=headers, body={"resource": "doc", "verb": "write"}
+    )
+
+    assert status == 200
+    assert payload["effect"] == "deny"
+    assert payload["reason_code"] == "insufficient_capability"
+    assert payload["reason"] == "doc:write"  # 只有 capability，没有资源 id
+
+
+def test_rbac_policy_denies_even_when_the_role_grants_it() -> None:
+    """bob 是 admin（有 doc:delete），但 deny 策略仍然把它按住——这就是「与」关系。"""
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client, sub='bob')}"}
+
+    _, _, payload = client.request(
+        "POST", "/rbac/check", headers=headers, body={"resource": "doc", "verb": "delete"}
+    )
+
+    assert payload["effect"] == "deny"
+    assert payload["reason_code"] == "policy_denied"
+    assert payload["matched"] == ["no-delete-in-demo"]
+    assert "admin" in payload["roles"]
+
+
+def test_rbac_owner_only_policy_allows_own_resource_and_blocks_others() -> None:
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client, sub='bob')}"}
+
+    _, _, mine = client.request(
+        "POST",
+        "/rbac/check",
+        headers=headers,
+        body={"resource": "doc", "verb": "write", "owner": "bob"},
+    )
+    assert mine["effect"] == "allow"
+    assert mine["policy_effect"] == "allow"
+
+    _, _, others = client.request(
+        "POST",
+        "/rbac/check",
+        headers=headers,
+        body={"resource": "doc", "verb": "write", "owner": "alice"},
+    )
+    assert others["effect"] == "deny"
+    assert others["reason_code"] == "policy_denied"  # 不是 insufficient：能力是有的
+
+
+def test_rbac_assign_requires_user_admin_capability() -> None:
+    """alice 只有 viewer：改分配直接被 403，不允许给自己提权。"""
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client, sub='alice')}"}
+
+    status, _, payload = client.request(
+        "POST",
+        "/rbac/assign",
+        headers=headers,
+        body={"subject": "alice", "roles": ["admin"]},
+    )
+
+    assert status == 403
+    assert payload["error"]["code"] == "insufficient_capability"
+
+
+def test_rbac_assign_takes_effect_immediately() -> None:
+    """bob（admin）把 alice 提到 editor：下一次 check 立刻能写自己的文档。"""
+    client, _ = make_client()
+    bob = {"authorization": f"Bearer {login(client, sub='bob')}"}
+
+    status, _, granted = client.request(
+        "POST", "/rbac/assign", headers=bob, body={"subject": "alice", "roles": ["editor"]}
+    )
+    assert status == 200
+    # 继承：editor 自动带上 viewer 的两条 capability
+    assert granted["capabilities"] == ["doc:read", "doc:write", "knowledge:read"]
+
+    alice = {"authorization": f"Bearer {login(client, sub='alice')}"}
+    _, _, check = client.request(
+        "POST",
+        "/rbac/check",
+        headers=alice,
+        body={"resource": "doc", "verb": "write", "owner": "alice"},
+    )
+    assert check["effect"] == "allow"
+
+
+# ---------------------------------------------------------------- WebSocket 传输（Q-16）
+class _WsSession:
+    """最小 ASGI websocket 会话。demo 的 WS 端点走 ``bundle.websocket``。"""
+
+    def __init__(self, app: Any, scope: dict[str, Any]) -> None:
+        self.app = app
+        self.scope = scope
+        self.sent: list[dict[str, Any]] = []
+        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._task: Any = None
+
+    async def start(self) -> "_WsSession":
+        self._task = asyncio.create_task(self.app(self.scope, self._receive, self._send))
+        return self
+
+    async def push(self, text: str) -> None:
+        await self._queue.put({"type": "websocket.receive", "text": text})
+
+    async def _receive(self) -> dict[str, Any]:
+        return await self._queue.get()
+
+    async def _send(self, message: dict[str, Any]) -> None:
+        self.sent.append(message)
+
+    async def stop(self) -> None:
+        if self._task is None:
+            return
+        self._task.cancel()
+        try:
+            await self._task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    def frames(self) -> list[dict[str, Any]]:
+        return [
+            json.loads(item["text"]) for item in self.sent if item.get("type") == "websocket.send"
+        ]
+
+    def closes(self) -> list[dict[str, Any]]:
+        return [item for item in self.sent if item.get("type") == "websocket.close"]
+
+    def accepted(self) -> bool:
+        return any(item.get("type") == "websocket.accept" for item in self.sent)
+
+    async def wait_for(self, predicate: Any, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            await asyncio.sleep(0.005)
+        raise AssertionError(f"超时；帧={self.frames()} 原始={self.sent}")
+
+
+def _publish_demo(client: Any, headers: dict[str, str], index: int) -> None:
+    client.request(
+        "POST",
+        "/events/publish",
+        headers=headers,
+        body={"topic": "domain.demo", "payload": {"i": index}},
+    )
+
+
+def _ws_scope(query: str) -> dict[str, Any]:
+    return {
+        "type": "websocket",
+        "path": "/events/ws",
+        "query_string": query.encode("latin-1"),
+        "headers": [],
+        "state": {},
+    }
+
+
+def test_ws_requires_token_in_query() -> None:
+    """浏览器 WS 不能带 Authorization 头，凭证只能走 ?token=；没有就拒绝握手。"""
+    _, bundle = make_client()
+
+    async def scenario() -> _WsSession:
+        session = await _WsSession(bundle.websocket, _ws_scope("topics=domain.demo")).start()
+        await session.wait_for(lambda: bool(session.closes()))
+        await session.stop()
+        return session
+
+    session = asyncio.run(scenario())
+    assert session.accepted() is False
+    assert session.closes()[0]["code"] == 1008
+
+
+def test_ws_pushes_events_after_publish() -> None:
+    """真链路：HTTP 发布 → WS 收到；seq 从 1 递增，与 SSE 的 id 同一空间。"""
+    client, bundle = make_client()
+    token = login(client, scopes=["chat", "event:subscribe", "event:publish"])
+    headers = {"authorization": f"Bearer {token}"}
+    _publish_demo(client, headers, 0)
+    _publish_demo(client, headers, 1)
+
+    async def scenario() -> list[dict[str, Any]]:
+        session = await _WsSession(
+            bundle.websocket, _ws_scope(f"topics=domain.demo&token={token}")
+        ).start()
+        try:
+            await session.wait_for(
+                lambda: len([f for f in session.frames() if f["type"] == "event"]) >= 2
+            )
+        finally:
+            await session.stop()
+        return session.frames()
+
+    frames = asyncio.run(scenario())
+    assert frames[0]["type"] == "hello"
+    assert frames[0]["replay"] == "offset"  # demo 有 store，能补课
+    events = [f for f in frames if f["type"] == "event"]
+    assert [f["seq"] for f in events] == [1, 2]
+    assert [f["payload"]["i"] for f in events] == [0, 1]
+
+
+def test_ws_resume_from_first_frame_does_not_repeat() -> None:
+    """断开重连：首帧带 resume_from，不重复已收到的那条。"""
+    client, bundle = make_client()
+    token = login(client, scopes=["chat", "event:subscribe", "event:publish"])
+    headers = {"authorization": f"Bearer {token}"}
+    for index in range(3):
+        _publish_demo(client, headers, index)
+
+    async def scenario() -> list[dict[str, Any]]:
+        session = await _WsSession(
+            bundle.websocket, _ws_scope(f"token={token}")
+        ).start()
+        try:
+            await session.push(json.dumps({"topics": "domain.demo", "resume_from": 2}))
+            await session.wait_for(
+                lambda: any(f["type"] == "event" for f in session.frames())
+            )
+        finally:
+            await session.stop()
+        return session.frames()
+
+    frames = asyncio.run(scenario())
+    assert frames[0]["type"] == "hello"
+    assert frames[0]["cursor"] == 2
+    assert [f["seq"] for f in frames if f["type"] == "event"] == [3]
+
+
+# ---------------------------------------------------------------- 记忆自动抽取（Q-18.1）
+def _extract(client: Any, headers: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
+    status, _, payload = client.request("POST", "/memory/extract", headers=headers, body=body)
+    assert status == 200, payload
+    return payload
+
+
+def test_memory_extract_is_idempotent_for_the_same_fact() -> None:
+    """同一句话抽两次：只有一条记忆，版本号不动（幂等）。"""
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client, sub='alice')}"}
+    body = {
+        "turns": ["我在上海", "我平时用 UTC+8"],
+        "facts": [{"key": "user.timezone", "value": "Asia/Shanghai", "confidence": 0.9}],
+    }
+
+    first = _extract(client, headers, body)
+    second = _extract(client, headers, body)
+
+    assert first["ok"] is True and len(first["written"]) == 1
+    assert [item["key"] for item in second["items"]] == ["fact:user.timezone"]
+    assert second["items"][0]["version"] == 1
+    assert second["skipped"] == 1
+    assert second["stats"]["merged"] == 1
+
+
+def test_memory_extract_supersedes_but_keeps_history() -> None:
+    """改口：新值覆盖，旧值进 superseded 链（不物理删）。"""
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client, sub='alice')}"}
+    _extract(
+        client,
+        headers,
+        {"turns": ["用 UTC"], "facts": [{"key": "user.timezone", "value": "UTC"}]},
+    )
+
+    payload = _extract(
+        client,
+        headers,
+        {"turns": ["改用上海"], "facts": [{"key": "user.timezone", "value": "Asia/Shanghai"}]},
+    )
+
+    item = payload["items"][0]
+    assert item["value"] == "Asia/Shanghai"
+    assert item["version"] == 2
+    assert len(item["superseded"]) == 1
+    assert item["superseded"][0]["value"] == "UTC"
+    assert payload["superseded"] == 1
+
+
+def test_memory_extract_failure_does_not_break_the_call() -> None:
+    """模型挂了：接口照样 200，dropped 增长，没有任何记忆被写坏。"""
+    client, _ = make_client()
+    headers = {"authorization": f"Bearer {login(client, sub='alice')}"}
+
+    payload = _extract(
+        client,
+        headers,
+        {"turns": ["随便说点什么"], "facts": [{"key": "k", "value": "v"}], "fail": True},
+    )
+
+    assert payload["ok"] is False
+    assert payload["dropped"] == 1
+    assert payload["items"] == []
+    assert "ModelTimeoutError" in payload["stats"]["last_error"]
+
+    # 打开状态里也能看到：故障只体现在计数上
+    status, _, state = client.request("GET", "/memory/extract/state", headers=headers)
+    assert status == 200
+    assert state["stats"]["dropped"] == 1
+
+
+def test_context_assemble_keeps_priority_under_tight_budget() -> None:
+    """调小 budget：P0 一条不少，低优先级段被丢，总量不超限。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request(
+        "POST",
+        "/context/assemble",
+        headers=headers,
+        body={"budget": 220, "turns": 12, "knowledge": 2, "tools": 3},
+    )
+
+    assert status == 200
+    assert payload["tokens"] <= payload["available"]
+    assert payload["over_budget"] is False
+    # P0 永不进 dropped
+    assert not any(name in {"system", "user"} for name in payload["dropped"])
+    # 有东西被丢，且丢的是 P2/P3
+    assert payload["dropped"]
+    dropped_priorities = {
+        trace["priority"] for trace in payload["traces"] if not trace["kept"]
+    }
+    assert dropped_priorities <= {"P2", "P3"}
+
+
+def test_context_assemble_p0_overflow_returns_400() -> None:
+    """P0 自己就超预算是配置问题：400 + context_overflow，不是 500。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    # budget 有下限 50（P0 本身约 28 tok），所以用 reserve_output 把可用预算压到 5
+    status, _, payload = client.request(
+        "POST",
+        "/context/assemble",
+        headers=headers,
+        body={"budget": 50, "reserve_output": 45},
+    )
+
+    assert status == 400
+    assert payload["error"]["code"] == "context_overflow"
+    assert "配置问题" in payload["error"]["message"]
+
+
+def test_context_assemble_explain_names_dropped_layer() -> None:
+    """台账是"那条记忆为什么没进上下文"的唯一答案来源。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request(
+        "POST",
+        "/context/assemble",
+        headers=headers,
+        body={"budget": 240, "turns": 4, "knowledge": 3, "memories": 1, "tools": 0},
+    )
+
+    assert status == 200
+    assert "knowledge:" in payload["explain"]
+    assert any(trace["action"] == "dropped" for trace in payload["traces"])
+
+
+def test_run_cancel_inside_node_stops_without_half_node() -> None:
+    """节点内取消：停在该节点，state 里没有它的产出（不产生半个节点）。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request(
+        "POST", "/run/cancel-demo", headers=headers, body={"where": "inside"}
+    )
+
+    assert status == 200
+    assert payload["status"] == "cancelled"
+    assert payload["path"] == ["one", "two"]
+    assert payload["state"] == {"step1": True}  # node_two 的 step2 没有落进来
+    assert payload["cancel"]["reason"] == "演示：节点二里点的取消"
+    assert payload["run_state"] == "cancelled"
+    # 审计与事件都要留痕：补偿决策靠它
+    assert len(payload["audit"]) == 1
+    assert payload["audit"][0]["action"] == "run.cancel"
+    assert payload["audit"][0]["resource"] == payload["run_id"]
+    assert any(item["type"] == "cancel" for item in payload["events"])
+
+
+def test_run_cancel_before_start_runs_nothing() -> None:
+    """开跑前取消：第一个边界就停，图一步都不跑。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request(
+        "POST", "/run/cancel-demo", headers=headers, body={"where": "before"}
+    )
+
+    assert status == 200
+    assert payload["status"] == "cancelled"
+    assert payload["path"] == []
+    assert payload["state"] == {}
+    assert payload["run_state"] == "cancelled"
+
+
+def test_run_cancel_demo_rejects_unknown_where() -> None:
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request(
+        "POST", "/run/cancel-demo", headers=headers, body={"where": "later"}
+    )
+
+    assert status == 400
+    assert payload["error"]["code"] == "bad_request"
+
+
+def test_sandbox_matrix_reports_availability() -> None:
+    """能力矩阵只说"能防什么"，可用性说"现在能不能用"——两者必须都在。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request("GET", "/sandbox", headers=headers)
+
+    assert status == 200
+    names = {item["name"] for item in payload["sandboxes"]}
+    assert {"inprocess", "subprocess"} <= names
+    for item in payload["sandboxes"]:
+        assert item["registered"] is True
+        assert "available" in item
+        if not item["available"]:
+            assert item["unavailable_reason"]
+
+
+def test_sandbox_matrix_probes_unregistered_candidates() -> None:
+    """候选后端：探测但**不注册**——否则它会出现在"可用实现"里。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request(
+        "GET", "/sandbox?candidates=docker,microvm", headers=headers
+    )
+
+    assert status == 200
+    by_name = {item["name"]: item for item in payload["sandboxes"]}
+    for name in ("docker", "microvm"):
+        assert name in by_name
+        candidate = by_name[name]
+        assert candidate["registered"] is False
+        # 这台机器上两者都不可用（没有 docker、没有 microvm-runner），但**不能报错**
+        assert candidate["available"] is False
+        assert candidate["unavailable_reason"]
+        assert candidate["isolation"] in {"container", "microvm"}
+
+    # 内置两项仍在，且没被候选"顶掉"
+    assert by_name["inprocess"]["available"] is True
+
+
+def test_sandbox_matrix_rejects_unknown_candidate() -> None:
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request(
+        "GET", "/sandbox?candidates=firecracker", headers=headers
+    )
+
+    assert status == 200  # 探测不该因为名字写错就 500
+    entry = next(item for item in payload["sandboxes"] if item["name"] == "firecracker")
+    assert entry["available"] is False
+    assert "未知的候选后端" in entry["unavailable_reason"]

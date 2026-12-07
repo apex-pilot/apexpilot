@@ -32,6 +32,18 @@ from .abi import (
     parse_abi,
 )
 from .app import App, create_app
+from .audit import (
+    REQUIRED_ACTIONS,
+    Actor,
+    AuditContractError,
+    AuditEvent,
+    AuditSink,
+    AuditTrail,
+    LoggingAuditSink,
+    NullAuditSink,
+    ResourceRef,
+    scrub_extra,
+)
 from .chat import (
     DEFAULT_PAGE_SIZE as CHAT_DEFAULT_PAGE_SIZE,
 )
@@ -108,6 +120,11 @@ from .metering import (
     UsageEvent,
     UsageTotal,
 )
+from .metrics import (
+    METRIC_NAMES,
+    MetricSample,
+    MetricsRegistry,
+)
 from .module import McpExposure, ModuleManifest, ModuleRegistry, NodeDecl, RouterSpec
 from .plugin import (
     LoadedPlugin,
@@ -125,6 +142,24 @@ from .policy_rules import (
     RequireScope,
     RequireTenant,
     TenantMatch,
+)
+from .rbac import (
+    Effect,
+    InsufficientCapabilityError,
+    MemoryPolicyStore,
+    MemoryRoleStore,
+    PolicyStore,
+    PolicyUnavailableError,
+    RbacDecision,
+    RbacEngine,
+    Role,
+    RoleStore,
+    assert_no_cycles,
+    capability_matches,
+    capability_of,
+)
+from .rbac import (
+    Policy as RbacPolicy,
 )
 from .scheduler import (
     At,
@@ -159,6 +194,36 @@ __all__ = (
     # 工厂与外壳
     "create_app",
     "App",
+    # 审计契约（Q-25）
+    "AuditContractError",
+    "AuditEvent",
+    "AuditSink",
+    "AuditTrail",
+    "Actor",
+    "ResourceRef",
+    "NullAuditSink",
+    "LoggingAuditSink",
+    "REQUIRED_ACTIONS",
+    "scrub_extra",
+    # 指标聚合（Q-24）
+    "MetricsRegistry",
+    "MetricSample",
+    "METRIC_NAMES",
+    # 细粒度权限（Q-17）
+    "Effect",
+    "Role",
+    "RoleStore",
+    "MemoryRoleStore",
+    "RbacPolicy",
+    "PolicyStore",
+    "MemoryPolicyStore",
+    "RbacEngine",
+    "RbacDecision",
+    "InsufficientCapabilityError",
+    "PolicyUnavailableError",
+    "assert_no_cycles",
+    "capability_of",
+    "capability_matches",
     # ABI 与版本兼容
     "SUPPORTED_ABI",
     "SUPPORTED_MAJORS",
