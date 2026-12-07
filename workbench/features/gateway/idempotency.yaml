@@ -1,0 +1,85 @@
+feature: gateway.idempotency
+title: 幂等（同键只执行一次）
+module: gateway
+status: stable
+
+description:
+  what: >-
+    带 `Idempotency-Key` 头的写请求（POST/PUT/PATCH）在进程内只执行一次：首个请求执行并缓存结果，后续同键请求直接重放，响应头标 `x-idempotent-replay: true`。并发同键的后来者等首个结果；等不到回 409 而不是再执行一遍。
+  why: >-
+    三个必须写清的判断。①**只认显式 `Idempotency-Key`，不拿 body 哈希兜底**：body 哈希要先读完整个请求体，读完就得替下游重放 receive，重放实现只要偏一点，下游看到的就是半个 body，故障现场极难还原。②**键里带凭证指纹**：ADR-008 把幂等排在 Identity 之前，拿不到 subject；但只用 (method, path, key) 会让两个用户撞同一个键、拿到对方的响应，所以条目里存授权头摘要，不一致就不重放——既不越权，也不违反层序。③**5xx 不缓存**：那是可重试失败，缓存它等于把一次瞬时故障固化成永久结论。流式响应同样不缓存（缓存 SSE 等于把它攒成一次性响应）。
+  notDoing: >-
+    不做跨进程幂等（进程内表，多副本部署要宿主换 Redis 等共享存储）；不缓存流式响应；不为 GET 等无副作用方法建表；不保证重放响应逐字节相同（body 里的 trace_id 属于当前请求，是真重放由 x-idempotent-replay 标记）。
+
+usage:
+  sdk: |
+    from apexpilot.adapters.http import IdempotencyMiddleware, MiddlewareChain
+
+    app = MiddlewareChain(base, [IdempotencyMiddleware(ttl=300.0, max_entries=1024)])
+
+    # 客户端侧：重试时带同一个键
+    #   POST /orders          Idempotency-Key: fix-1   -> 201 {"serial":1}
+    #   POST /orders (重试)   Idempotency-Key: fix-1   -> 201 {"serial":1}
+    #                                                  + x-idempotent-replay: true
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # 第一次：真的执行
+    curl -s -D- -X POST localhost:8000/mw/idempotent \
+      -H "authorization: Bearer $TOKEN" -H 'idempotency-key: fix-1'
+    # => 201  {"code":0,"message":"ok","data":{"serial":1,"executed":true},"trace_id":"d5b2..."}
+
+    # 第二次（同键）：重放，serial 不变，带 x-idempotent-replay
+    curl -s -D- -X POST localhost:8000/mw/idempotent \
+      -H "authorization: Bearer $TOKEN" -H 'idempotency-key: fix-1'
+    # => 201  x-idempotent-replay: true
+    #    {"code":0,...,"data":{"serial":1,"executed":true},"trace_id":"c6da..."}
+
+    # 并发同键（真并发下也只执行一次，实测两个响应 serial 都是 1）
+    (curl -s -X POST localhost:8000/mw/idempotent -H "authorization: Bearer $TOKEN" \
+       -H 'idempotency-key: race-1' & \
+     curl -s -X POST localhost:8000/mw/idempotent -H "authorization: Bearer $TOKEN" \
+       -H 'idempotency-key: race-1' & wait)
+
+inputs:
+  - name: key
+    type: string
+    required: false
+    description: 幂等键。面板默认每次生成一个新的；填同一个值连点两次就能看到重放
+    example: demo-fixed-key
+
+outputs:
+  - name: data.serial
+    type: integer
+    description: demo 侧的全局序号。**重放时不变**——它就是"只执行一次"的证据
+  - name: data.executed
+    type: boolean
+    description: 业务侧真的跑过了。重放时为 true（缓存的就是这次执行的结果）
+  - name: x-idempotent-replay
+    type: string
+    description: 响应头。true 表示本次是重放，业务没再跑
+  - name: code
+    type: number|string
+    description: 统一响应体的状态码（0 成功 / 字符串错误码）
+
+errors:
+  - code: idempotency_in_flight
+    message: 同键的首个请求还在执行，等不到结果（HTTP 409）
+    trigger: 同键并发且首个超过 wait_timeout；客户端用同键重试即可取回结果
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+  - code: 跨身份复用同键
+    message: 不会重放对方结果，按新请求执行（并记一条 warning 日志）
+    trigger: 两个不同 authorization 用同一个 Idempotency-Key
+
+tester:
+  type: form
+  preset: middleware.idempotent
+
+related:
+  - gateway.middleware-chain
+  - gateway.unified-response

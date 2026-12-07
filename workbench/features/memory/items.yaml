@@ -1,0 +1,78 @@
+feature: memory.items
+title: 记忆列表
+module: memory
+status: stable
+
+description:
+  what: 列出某个主体下的记忆，最近的在前。可按 kind 与 key 前缀过滤。
+  why: 这是「精确原语」那一条路——取配置、取摘要、确认某个 key 到底存了什么，都不该走向量。用语义检索去取一条确定的 key 是绕远路，而且可能取回语义相近的错条目。面板默认查 user/alice，和「召回」面板默认的查询词对比着看：同一批数据，两种取法。
+  notDoing: 不做全文管理界面（只列 key 与 value，不做编辑器）；不做跨 scope 汇总（那需要一个额外的统计接口，而不是把 list 变成聚合）；不做删除（删除是独立端点，避免误触）。
+
+usage:
+  sdk: |
+    from apexpilot.adapters.memory import InMemoryStore
+    from apexpilot.kernel import MemoryScope
+    from apexpilot.modules.memory import MemoryService
+
+    svc = MemoryService(InMemoryStore())
+    alice = MemoryScope("user", "alice")
+
+    items = svc.items(alice, kind="preference")
+    for item in items:
+        print(item.kind, item.key, item.value, item.version)
+    # preference lang {'v': 'python'} 2
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s "localhost:8000/memory/items?scope_type=user&scope_id=alice&kind=preference" \
+      -H "authorization: Bearer $TOKEN"
+    # => {"scope_type":"user","scope_id":"alice","count":1,"items":[...]}
+
+inputs:
+  - name: scope_type
+    type: enum(app|tenant|user|thread)
+    required: true
+    description: 分域类型
+    example: user
+  - name: scope_id
+    type: string
+    required: true
+    description: 具体实体 id
+    example: alice
+  - name: kind
+    type: string
+    required: false
+    description: 只看某一分类
+    example: preference
+  - name: prefix
+    type: string
+    required: false
+    description: key 前缀过滤。% 和 _ 是字面字符，不是通配符
+    example: lang
+  - name: limit
+    type: integer
+    required: false
+    description: 最多返回几条，默认 50
+
+outputs:
+  - name: count
+    type: integer
+    description: 本次返回条数
+  - name: items
+    type: array<object>
+    description: 每条记忆的 kind / key / value / text / version / updated_at
+
+errors:
+  - code: HTTP_400
+    message: scope_type 或 scope_id 缺失
+    trigger: 清空 scope_id 后运行
+
+tester:
+  type: form
+  preset: memory.items
+
+related:
+  - memory.put
+  - memory.recall

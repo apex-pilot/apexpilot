@@ -1,0 +1,111 @@
+feature: model.sse
+title: 模型调用（真 SSE）
+module: model
+status: stable
+
+description:
+  what: 经 ModelGateway 发起流式调用，并把 Provider 的每一片**即刻**推给客户端（`text/event-stream`）。帧类型三种：`chunk` / `done` / `error`，每帧到达时刻就是时间轴上的时刻。
+  why: 聚合返回看着够用，但它把两个问题藏起来了。其一，**首字延迟**：用户要等整段生成完才看到第一个字，感知上是「卡住了」。其二，**中断的代价**：客户端想停时，服务端往往已经算完并结算了用量——聚合端点做不到「停在半路」。真 SSE 让这两件事都变成可观测的：首帧何时到、中止发生在第几帧。
+  notDoing: 不做断线续推（`Last-Event-ID` 重放）——那需要事件持久化，属于事件网关（Q-13）；不做多路复用（一个 HTTP 连接只跑一个流）；不在流中做内容安全过滤（过滤需要完整文本，与流式天然冲突）。
+
+usage:
+  sdk: |
+    # 服务端就是「拿一个异步生成器喂给 Response.stream_response」，
+    # 剩下的事（分块 + flush）由 ASGI 层与宿主负责，SDK 不再包一层。
+    import asyncio
+
+    from apexpilot.adapters.http import Response
+
+
+    async def events():
+        for index, piece in enumerate(["你", "好", "呀"]):
+            yield f'event: chunk\ndata: {{"index": {index}, "text": "{piece}"}}\n\n'.encode()
+        yield b'event: done\ndata: {"chunks": 3}\n\n'
+
+
+    async def main() -> None:
+        response = Response.stream_response(
+            events(),
+            headers={
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache",
+                # 反代默认会 buffer，不写这一行流会被攒成一坨
+                "x-accel-buffering": "no",
+            },
+        )
+        assert response.stream is not None
+        async for chunk in response.stream:
+            print(chunk.decode().split("\n")[0])
+
+
+    asyncio.run(main())
+    # event: chunk
+    # event: chunk
+    # event: chunk
+    # event: done
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # -N 关掉 curl 自己的输出缓冲，否则你看不出「一片一片到」
+    curl -sN -X POST localhost:8000/model/stream/sse \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"model":"smart","message":"数三个数","delay_ms":200}'
+    # event: chunk                        ← 约 0ms
+    # data: {"index":0,"text":"[demo/"}
+    #
+    # event: chunk                        ← 约 200ms
+    # data: {"index":1,"text":"smart]"}
+    # ...
+    # event: done                         ← 约 800ms
+    # data: {"model":"smart","text":"[demo/smart] 收到：数三个数","chunks":4,
+    #        "usage":{"input_tokens":12,"output_tokens":8,"total_tokens":20}}
+
+inputs:
+  - name: model
+    type: string
+    required: false
+    description: 路由名。与 invoke 相同，走同一套路由与配额判定
+    example: smart
+  - name: message
+    type: string
+    required: true
+    description: 用户输入
+    example: 数三个数
+  - name: delay_ms
+    type: integer
+    required: false
+    description: 每片之间的服务端停顿（0..2000），只服务演示；生产里这个间隔由模型速度决定
+    example: 200
+
+outputs:
+  - name: frames
+    type: array<object>
+    description: 收到的全部帧，含 event 名、data 与到达时刻 at
+  - name: gap_ms
+    type: integer
+    description: 首帧与末帧的到达间隔。**大于零才是真推流**——攒完再写时它约等于 0
+  - name: event
+    type: string
+    description: chunk（增量文本）/ done（收尾与用量）/ error（头已发出后的失败）
+
+errors:
+  - code: HTTP_400
+    message: message 为空（在发头之前就拒绝，所以还能返回正常状态码）
+    trigger: 把 message 留空后运行
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉试验台登录态后运行
+  - code: stream_error
+    message: 流中途出错（此时 HTTP 头已发出，只能用事件告知）
+    trigger: 服务端 Provider 在产流过程中抛错
+
+tester:
+  type: stream
+  preset: model.sse
+
+related:
+  - model.stream
+  - model.invoke

@@ -1,0 +1,61 @@
+feature: kernel.audit
+title: 审计事件契约
+module: kernel
+status: stable
+
+description:
+  what: AuditEvent + AuditSink 协议 + 十个必发触发点（REQUIRED_ACTIONS）。SDK 只出契约与触发点，落库表、保留期、查询接口全部由宿主实现；写入失败只累加 dropped，不影响业务。
+  why: 审计是合规链条，字段一改读者的查询就全废，所以字段必须由 SDK 定死；但表结构必须跟宿主的库走（SDK 不拥有数据）。敏感键要「直接丢弃」而不是打码——打码后的 token 前六位仍然不该出现在审计里。
+  notDoing: 不做落库实现、不做保留期与合规导出（SDK 不拥有数据）、不做审计查询 UI；不记录消息正文与模型输出，只记 id 与摘要。
+
+usage:
+  sdk: |
+    from apexpilot.kernel import Actor, AuditTrail, LoggingAuditSink, ResourceRef
+
+    trail = AuditTrail(LoggingAuditSink())      # 落库请实现自己的 AuditSink
+    trail.emit(
+        "authz.denied",                          # 十个必发触发点见 REQUIRED_ACTIONS
+        actor=Actor("user-1", "tenant-a"),
+        resource=ResourceRef("tool", "builtin.echo"),
+        outcome="deny",
+        reason_code="insufficient_capability",
+    )
+  http: |
+    # GET  /audit/state  → {required[], dropped, recent[]}
+    # POST /audit/emit   → {"action": "authz.denied", "outcome": "deny"}
+    curl -s -X POST http://127.0.0.1:8000/audit/emit -d '{"action":"authz.denied"}'
+
+inputs:
+  - name: action
+    type: string
+    required: false
+    description: 稳定英文码；只接受 REQUIRED_ACTIONS 里的十项，或 audit.custom.* 前缀
+    example: authz.denied
+  - name: outcome
+    type: string
+    required: false
+    description: allow / deny / error
+    example: deny
+
+outputs:
+  - name: event
+    type: AuditEvent
+    description: 已落契约的事件（敏感键已丢弃，*_id 引用保留）
+  - name: dropped
+    type: number
+    description: sink 抛异常丢掉的事件数
+
+errors:
+  - code: AUDIT_ACTION_UNKNOWN
+    message: 未知审计 action（只允许内置十项或 audit.custom.* 前缀）
+    trigger: action="whatever.happened"
+  - code: AUDIT_OUTCOME_INVALID
+    message: outcome 必须是 allow/deny/error
+    trigger: outcome="maybe"
+
+tester:
+  type: form
+  preset: kernel.audit
+
+related:
+  - kernel.metrics

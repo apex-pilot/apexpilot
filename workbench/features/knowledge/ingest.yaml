@@ -1,0 +1,108 @@
+feature: knowledge.ingest
+title: 文档入库
+module: knowledge
+status: stable
+
+description:
+  what: 把一篇纯文本按选定策略切块、嵌入、写入知识库；同 doc_id 是整体替换而非追加。
+  why: 切分是检索质量的第一道杠杆，也是最容易被当成小事的一步。切成什么形状，直接决定后面能不能搜到——被从句子中间劈开的片段，嵌入再准也不像原意。所以面板把三套策略摆在明面上，同一篇文章换策略切一次，块数与边界差异直接可见。
+  notDoing: 不做 PDF/Word/HTML 解析（属宿主，SDK 收 str）；不做块级增量更新（切分策略一换块 id 就变，稳定的增量需要一个不会变的分块标识）；不自动清理已删除的 doc_id（那是 delete 的职责）。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.adapters.embedding import HashingEmbedding
+    from apexpilot.adapters.vector import MemoryVectorStore
+    from apexpilot.modules.knowledge import Document, KnowledgeBase, MemoryChunkStore
+
+    kb = KnowledgeBase(
+        embeddings=HashingEmbedding(dim=256),
+        vectors=MemoryVectorStore(),
+        chunks=MemoryChunkStore(),
+    )
+
+    result = asyncio.run(
+        kb.ingest(
+            Document(
+                doc_id="guide",
+                title="模型网关指南",
+                text="## 配额\n配额按 token 计数。\n\n## 路由\n路由表把名字映射到 provider。",
+            )
+        )
+    )
+    print(result.doc_id, result.chunks, result.dimension)  # guide 2 256
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/knowledge/ingest \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"doc_id":"test-doc","title":"测试","text":"第一段。\n\n第二段。","chunker":"structure"}'
+    # => {"doc_id":"test-doc","chunks":2,"dimension":256,"chunker":"structure"}
+
+inputs:
+  - name: doc_id
+    type: string
+    required: true
+    description: 文档唯一标识。重复入库同一个 doc_id 会整体替换旧块（不是追加）
+    example: my-doc
+  - name: title
+    type: string
+    required: false
+    description: 文档标题，会写进每个块的 meta，检索结果里用来标明出处
+    example: 模型网关指南
+  - name: text
+    type: text
+    required: true
+    description: 正文纯文本。段落之间用空行分隔，Markdown 标题会被记进块的 heading
+    example: |
+      ## 配额
+      配额按 token 计数。
+
+      ## 路由
+      路由表把名字映射到 provider。
+  - name: chunker
+    type: enum(structure|fixed|paragraph)
+    required: false
+    description: 切分策略。structure 按段落/标题切（默认）；fixed 按固定长度硬切；paragraph 只按段落切、超长不切
+    example: structure
+  - name: max_chars
+    type: integer
+    required: false
+    description: 单块最大字符数。太小会把句子切碎，太大则一块塞进多个主题
+    example: 800
+  - name: overlap
+    type: integer
+    required: false
+    description: 相邻窗口的重叠字符数，必须小于 max_chars
+    example: 100
+
+outputs:
+  - name: chunks
+    type: integer
+    description: 切出的块数。同一文档换策略后数字会变，这是最直观的对比
+  - name: dimension
+    type: integer
+    description: 向量维度
+  - name: chunker
+    type: string
+    description: 实际使用的切分策略
+
+errors:
+  - code: HTTP_400
+    message: doc_id 或 text 为空
+    trigger: 留空 doc_id 后运行
+  - code: chunking_invalid
+    message: 切分参数非法（overlap 不小于 max_chars）
+    trigger: 把 max_chars 改成 10、overlap 改成 10
+
+tester:
+  type: form
+  preset: knowledge.ingest
+
+related:
+  - knowledge.search
+  - knowledge.stats

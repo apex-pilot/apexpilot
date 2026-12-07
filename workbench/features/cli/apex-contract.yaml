@@ -1,0 +1,57 @@
+feature: cli.contract
+title: 插件契约检查
+module: cli
+status: stable
+
+description:
+  what: 对着一个插件目录跑完十余项契约检查：manifest 是否合法、ABI 是否兼容、register 能否装配、工具命名与描述是否合规。
+  why: 插件作者交给我们之前，应该能自己确认"这个插件装得进去吗"。等到集成阶段才发现 id 撞名或 ABI 不兼容，返工成本高一个数量级。
+  notDoing: 不做功能正确性测试（那是业务自己的测试），不代跑安装（要求先装好就成先有鸡才有蛋），不改插件代码。
+
+usage:
+  sdk: |
+    # 也能当库调用，返回值即退出码
+    from apexpilot.contract import run
+
+    raise SystemExit(run("./user_profile", print))
+  http: |
+    # 无 HTTP 接口，命令入口：
+    apex contract ./user_profile
+    apex contract --json ./user_profile   # 给 CI 解析
+
+inputs:
+  - name: target
+    type: string
+    required: true
+    description: 插件包目录（需含 __init__.py），不要求已安装
+  - name: "--json"
+    type: boolean
+    required: false
+    description: 输出机器可读结果
+
+outputs:
+  - name: checks
+    type: array<Check>
+    description: 每项含 name / status（ok|warn|fail）/ detail
+  - name: exit_code
+    type: integer
+    description: 0 全部通过；有 fail 项即 1
+
+errors:
+  - code: E_NOT_A_PACKAGE
+    message: 目录里没有 __init__.py，不是 Python 包
+    trigger: apex contract ./README.md 所在目录
+  - code: E_IMPORT_FAILED
+    message: 插件 import 时抛异常（含工具 id 形态非法这类装饰期错误）
+    trigger: 把工具 id 写成 "demo_plugin:echo"，@tool 会在 import 期就拒绝
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - apex contract ./user_profile
+    - apex contract --json ./user_profile
+
+related:
+  - cli.apex
+  - kernel.app-factory

@@ -1,0 +1,70 @@
+feature: gateway.tenant
+title: 多租户接入层（解析 / 目录 / 隔离前缀）
+module: gateway
+status: stable
+
+description:
+  what: 从凭证、请求头或域名解析租户，查租户目录校验状态与套餐，再给出 isolated/shared 两种拓扑下的隔离分域键。挂在中间件链的 TenantContext 槽位。
+  why: 租户越权几乎都出在「解析完了但没校验」：头里写了个不存在的租户、已停用的租户、或域名与凭证里的租户不一致，任一放行就是跨客户数据。这里把「解析」和「目录校验」做成两步，缺归属字段时拒绝而不是猜一个默认值。
+  notDoing: 不做租户管理后台与计费套餐定义；不做跨租户数据迁移；不替宿主决定用 isolated 还是 shared 拓扑（它只影响分域键取 app_id 还是 tenant_id）。
+
+usage:
+  sdk: |
+    from apexpilot.gateway.tenant import MemoryTenantStore, Tenant, TenantResolver, TenantTopology
+
+    store = MemoryTenantStore([Tenant(tenant_id="acme", name="Acme")])
+    resolver = TenantResolver()
+    print(resolver.__class__.__name__, store.__class__.__name__, TenantTopology.ISOLATED.value)
+  http: |
+    # 没有独立 HTTP 端点：由宿主挂在中间件链的 TenantContext 槽位。
+    # 验证方式见 tester.commands；行为由 sdk/tests/test_tenant_layer.py 钉住。
+
+inputs:
+  - name: header
+    type: string
+    required: false
+    description: 取租户 id 的请求头名，默认 x-tenant-id
+    example: x-tenant-id
+  - name: allow_header
+    type: boolean
+    required: false
+    description: 是否允许从头解析；关掉后只认凭证里的租户
+    example: true
+  - name: trust_host
+    type: boolean
+    required: false
+    description: 是否允许从子域名解析租户
+    example: false
+
+outputs:
+  - name: tenant
+    type: object
+    description: 解析并经目录校验后的租户，含状态与套餐
+  - name: topology
+    type: "enum(isolated|shared)"
+    description: 隔离拓扑，决定分域键取 app_id 还是 tenant_id
+  - name: tenant_key
+    type: string
+    description: 用于键前缀 / 存储分域的键
+
+errors:
+  - code: TenantRequiredError
+    message: 请求里没有任何租户线索
+    trigger: 跑 tests/test_tenant_layer.py 的缺租户用例
+  - code: TenantMismatchError
+    message: 凭证里的租户与头 / 域名解析出来的不一致
+    trigger: 跑同一测试文件里的 mismatch 用例；生产里应拒绝而不是以头为准
+  - code: TenantSuspendedError
+    message: 租户在目录里是停用状态
+    trigger: 构造 status 非 active 的 Tenant 再解析
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.gateway.tenant import TenantResolver, MemoryTenantStore, Tenant, TenantTopology, TenantMismatchError; print(TenantResolver.__name__, MemoryTenantStore.__name__, Tenant.__name__, TenantTopology.SHARED.value, TenantMismatchError.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_tenant_layer.py -q --basetemp=/tmp/apexpilot-tenant'
+
+related:
+  - policy.tenant
+  - gateway.middleware-chain

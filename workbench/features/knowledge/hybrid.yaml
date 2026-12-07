@@ -1,0 +1,79 @@
+feature: knowledge.hybrid
+title: 混合检索（向量 + BM25，RRF 融合）
+module: knowledge
+status: stable
+
+description:
+  what: 补一条 BM25 关键词召回，与向量路各自排序后用 RRF 只合并**名次**得出最终排序。可选接查询改写器。
+  why: KnowledgeBase 只有向量一条召回路径，在默认 hash embedding 下只有词面能力——同义改写、缩略语、中英混排都是死角。RRF 只合并名次不合并分数，绕开了「余弦 ~1 与 BM25 ~15 不在一个量纲，加权求和必须调参」这个坑；换 embedding 模型或换向量库实现都不会让融合结果突然跑偏。
+  notDoing: 不做学习型融合（需要标注数据）；不做跨语言改写（需要翻译模型）；不自动调 RRF 的 k；查询改写只给协议 + 一个透传实现——真改写要调模型，用哪个模型、什么提示词是产品决策，不该由框架定。
+
+usage:
+  sdk: |
+    from apexpilot.adapters.embedding import HashingEmbedding
+    from apexpilot.adapters.vector import MemoryVectorStore
+    from apexpilot.modules.knowledge import (
+        BM25Index, CallableRewriter, HybridRetriever, MemoryChunkStore,
+    )
+
+    keyword = BM25Index()
+    for chunk in chunks:
+        keyword.add(chunk.chunk_id, chunk.text)
+
+    async def rewrite(q):
+        return q.replace("网关", "gateway")
+
+    retriever = HybridRetriever(
+        embeddings=HashingEmbedding(dim=256),
+        vectors=MemoryVectorStore(dim=256),
+        chunks=MemoryChunkStore(),
+        keyword_index=keyword,
+        rewriter=CallableRewriter(rewrite),
+    )
+    hits = await retriever.search("模型网关", top_k=5)
+
+    # RRF 本身是纯函数，可以单独用：
+    rrf_fuse([["a", "b"], ["b", "a"]], k=60)
+
+  http: |
+    混合检索落在既有检索端点上：POST /knowledge/search 加一个 mode=hybrid 参数即可，不需要新路径。注意 keyword_index 要随 ingest 一起维护，否则关键词通道永远空着。
+
+inputs:
+  - name: query
+    type: string
+    required: true
+    description: 查询文本。空查询直接报错——空查询会召回任意条目，那不是检索
+    example: 模型网关
+  - name: top_k
+    type: integer
+    required: false
+    description: 返回条数，默认 5
+    example: '5'
+  - name: candidates
+    type: integer
+    required: false
+    description: 每路粗召回条数，融合后再重排到 top_k
+
+outputs:
+  - name: hits
+    type: array<SearchHit>
+    description: 融合后按 RRF 分降序；vector_score 保留中间值便于诊断
+  - name: has_keyword_channel
+    type: boolean
+    description: 是否真的接上了关键词通道（索引为空时为 false）
+
+errors:
+  - code: HTTP_400
+    message: 查询为空
+    trigger: 把 query 清空后运行
+  - code: VALUE_ERROR
+    message: rrf_k 必须为正数
+    trigger: 构造 HybridRetriever 时传 rrf_k=0
+
+tester:
+  type: form
+  preset: knowledge.hybrid
+
+related:
+  - knowledge.search
+  - knowledge.embedding

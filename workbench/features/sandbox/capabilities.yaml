@@ -1,0 +1,72 @@
+feature: sandbox.capabilities
+title: 沙箱能力矩阵
+module: sandbox
+status: stable
+
+description:
+  what: 列出每个沙箱实现**实际**强制了哪些限制，以及没强制的原因。
+  why: 沙箱的核心价值是可替换（进程内 / 子进程 / Docker / microVM 四个实现的 execute 签名一模一样），而可替换性一旦成立，调用方就再也无法从代码里看出实现在防什么——子进程做不到 network=none，Docker 没有 rlimit，macOS 连内存上限都设不上。只返回成功/失败的话，上层唯一的判据就变成「配了沙箱 = 安全」，而赌输的表现是「以为隔离了网络，实际没有」。
+  notDoing: 不做策略选择（「什么时候用哪个」是宿主的策略，SDK 只提供名字表）；不内置 Docker / microVM 实现（两者都要求外部守护进程与镜像，做进 SDK 就把「零依赖可嵌入」变成假的）；不做跨实现的性能对比（那不是能力，是基准测试）。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit.sandbox import SandboxRegistry
+
+    registry = SandboxRegistry()   # 内置 inprocess / subprocess
+    for name in registry.names():
+        caps = registry.resolve(name).capabilities()
+        print(name, "->", caps.summary())
+        for note in caps.notes:
+            print("   ", note)
+
+    # inprocess -> inprocess: wall,output
+    #     同进程执行：不防恶意代码，不隔离网络与文件系统
+    # subprocess -> process: cpu,wall,output,file,proc
+    #     本平台不支持内存上限（darwin 上 RLIMIT_AS 设不上），memory_bytes 请求了也不生效
+    #     不做网络隔离：要 network=none 请用容器实现
+
+    # 宿主注入自己的实现：实现 name / capabilities() / execute() 三个成员即可
+    # registry.register(DockerSandbox(image="python:3.11-slim"))
+    # caps = registry.resolve("docker").capabilities()
+  http: |
+    # 先起 demo：cd sdk && PYTHONPATH=examples python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s localhost:8000/sandbox -H "authorization: Bearer $TOKEN"
+    # => {"sandboxes":[{"name":"subprocess","isolation":"process",
+    #      "summary":"process: cpu,wall,output,file,proc",
+    #      "enforced":{"cpu_seconds":true,"memory_bytes":false,"network_isolated":false,...},
+    #      "notes":["本平台不支持内存上限（darwin 上 RLIMIT_AS 设不上）..."]}]}
+
+inputs: []
+
+outputs:
+  - name: sandboxes[].name
+    type: string
+    description: 实现名。内置 inprocess / subprocess，其余由宿主注册
+  - name: sandboxes[].isolation
+    type: string
+    description: 隔离级别：inprocess / process / container / microvm
+  - name: sandboxes[].summary
+    type: string
+    description: '一行摘要，如 process: cpu,wall,output,file,proc'
+  - name: sandboxes[].enforced
+    type: object
+    description: 逐项布尔，说明该实现**真的**强制了哪些限制
+  - name: sandboxes[].notes
+    type: array
+    description: 降级原因。平台限制（macOS 无内存上限）与配置差异都在这里
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: sandbox.capabilities
+
+related:
+  - sandbox.probe

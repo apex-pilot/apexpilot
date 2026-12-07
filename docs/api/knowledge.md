@@ -1,16 +1,161 @@
-<!-- 本文件由 workbench/scripts/gen-docs.mjs 从 workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
+<!-- 本文件由 sdk/workbench/scripts/gen-docs.mjs 从 sdk/workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
 
 # knowledge
 
-共 3 项：可用 3。
+共 6 项：可用 6。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
+| [真语义 embedding（零第三方依赖）](#knowledgeembedding) | 可用 | 走 POST {base_url}/embeddings 的嵌入实现。和 HashingEmbedding 一样满足 EmbeddingProvider 协议，但产出的是**真语义**向量——「模型网关」与「model gateway」在它眼里是相关的。 |
+| [混合检索（向量 + BM25，RRF 融合）](#knowledgehybrid) | 可用 | 补一条 BM25 关键词召回，与向量路各自排序后用 RRF 只合并**名次**得出最终排序。可选接查询改写器。 |
 | [文档入库](#knowledgeingest) | 可用 | 把一篇纯文本按选定策略切块、嵌入、写入知识库；同 doc_id 是整体替换而非追加。 |
+| [知识库文档解析](#knowledgeparsers) | 可用 | 把 PDF / Word / HTML / Markdown / 纯文本字节解析成「文本 + 定位信息」的 ParsedDocument，每个块带 locator（页 / 段 / 行 / 标题路径）；四个内置解析器 + DocumentParser 协议，宿主可注册 OCR / 表格等自己的实现。 |
 | [知识库检索](#knowledgesearch) | 可用 | 先用向量粗召回一批候选，再按选定策略重排，返回带溯源信息的前几条。 |
 | [知识库概况](#knowledgestats) | 可用 | 查看文档数、块数、向量数、维度、当前默认策略，以及每篇文档切了多少块。 |
 
 ---
+
+<a id="knowledgeembedding"></a>
+
+### 真语义 embedding（零第三方依赖）
+
+- 标识：`knowledge.embedding`
+- 状态：**可用**
+
+**是什么。** 走 POST {base_url}/embeddings 的嵌入实现。和 HashingEmbedding 一样满足 EmbeddingProvider 协议，但产出的是**真语义**向量——「模型网关」与「model gateway」在它眼里是相关的。
+
+**解决什么。** HashingEmbedding 能跑通链路，但没有同义词语义，RAG 在默认配置下只有词面能力，而开源用户装完跑 knowledge 拿到无语义结果会判定「框架是坏的」。这个实现用标准库 urllib 发请求，**零第三方依赖**，守住了 dependencies=[] 这条硬约束。
+
+**不做什么。** 不做本地模型推理（那要 onnx/模型文件，属 extras 且体积大）；不做维度自动探测（VectorStore 需要事先知道维度才能建索引，未传 dim 时按已知模型表推断，查不到就要求显式给）；不支持 HTTP/2 与连接复用（低频调用可忽略，真要高频请注入自己的 transport）。
+
+#### SDK 用法
+
+```python
+from apexpilot.adapters.embedding import OpenAICompatEmbedding, HashingEmbedding
+
+emb = OpenAICompatEmbedding(
+    api_key="sk-...",
+    model="text-embedding-3-small",   # 维度按已知表推断（1536）
+)
+vectors = await emb.aembed(["模型网关", "model gateway"])
+len(vectors[0]) == 1536
+emb.is_semantic  # True
+
+# 也可以指向任何 OpenAI 兼容网关（通义、DeepSeek、自建）
+emb2 = OpenAICompatEmbedding(
+    api_key="...", base_url="https://gw.internal/v1",
+    model="bge-m3", dim=1024,
+)
+
+# 零配置时仍是词面级，但会如实标注：
+HashingEmbedding().is_semantic  # False
+```
+
+#### HTTP 用法
+
+```bash
+向量化发生在 ingest / search 内部，没有独立端点。宿主换实现只需在创建 KnowledgeBase 时注入；若要对外暴露，建议给 GET /knowledge/config 回显 provider 与 is_semantic，让调用方知道当前是不是语义检索。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `api_key` | `string` | 是 | 供应商密钥。不必是 OpenAI 的，任何兼容该形状的网关都行<br>例：`"sk-xxx"` |
+| `model` | `string` | 否 | 模型名。同时用于 model_id 与默认维度查表<br>例：`"text-embedding-3-small"` |
+| `base_url` | `string` | 否 | 接口前缀，默认 https://api.openai.com/v1<br>例：`"https://api.openai.com/v1"` |
+| `dim` | `integer` | 否 | 向量维度。不传则按已知模型表推断；查不到必须显式给<br>例：`"1536"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `vectors` | `array<array<float>>` | 否 | 与入参**严格等长**的向量序列；条数或维度不符会抛 EmbeddingError |
+| `is_semantic` | `boolean` | 否 | 该实现是否具备语义能力（OpenAICompat=True / Hashing=False） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `EMBEDDING_ERROR` | 缺少 api_key / 未知模型且未给 dim | 用 model=mystery-model 且不传 dim |
+| `EMBEDDING_ERROR` | 响应条数与入参不符 | 网关少返回一条 |
+| `EMBEDDING_ERROR` | 维度不符（期望 N，实际 M） | 换了模型但没改 dim |
+
+相关：`knowledge.search`、`knowledge.hybrid`
+
+<a id="knowledgehybrid"></a>
+
+### 混合检索（向量 + BM25，RRF 融合）
+
+- 标识：`knowledge.hybrid`
+- 状态：**可用**
+
+**是什么。** 补一条 BM25 关键词召回，与向量路各自排序后用 RRF 只合并**名次**得出最终排序。可选接查询改写器。
+
+**解决什么。** KnowledgeBase 只有向量一条召回路径，在默认 hash embedding 下只有词面能力——同义改写、缩略语、中英混排都是死角。RRF 只合并名次不合并分数，绕开了「余弦 ~1 与 BM25 ~15 不在一个量纲，加权求和必须调参」这个坑；换 embedding 模型或换向量库实现都不会让融合结果突然跑偏。
+
+**不做什么。** 不做学习型融合（需要标注数据）；不做跨语言改写（需要翻译模型）；不自动调 RRF 的 k；查询改写只给协议 + 一个透传实现——真改写要调模型，用哪个模型、什么提示词是产品决策，不该由框架定。
+
+#### SDK 用法
+
+```python
+from apexpilot.adapters.embedding import HashingEmbedding
+from apexpilot.adapters.vector import MemoryVectorStore
+from apexpilot.modules.knowledge import (
+    BM25Index, CallableRewriter, HybridRetriever, MemoryChunkStore,
+)
+
+keyword = BM25Index()
+for chunk in chunks:
+    keyword.add(chunk.chunk_id, chunk.text)
+
+async def rewrite(q):
+    return q.replace("网关", "gateway")
+
+retriever = HybridRetriever(
+    embeddings=HashingEmbedding(dim=256),
+    vectors=MemoryVectorStore(dim=256),
+    chunks=MemoryChunkStore(),
+    keyword_index=keyword,
+    rewriter=CallableRewriter(rewrite),
+)
+hits = await retriever.search("模型网关", top_k=5)
+
+# RRF 本身是纯函数，可以单独用：
+rrf_fuse([["a", "b"], ["b", "a"]], k=60)
+```
+
+#### HTTP 用法
+
+```bash
+混合检索落在既有检索端点上：POST /knowledge/search 加一个 mode=hybrid 参数即可，不需要新路径。注意 keyword_index 要随 ingest 一起维护，否则关键词通道永远空着。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `query` | `string` | 是 | 查询文本。空查询直接报错——空查询会召回任意条目，那不是检索<br>例：`"模型网关"` |
+| `top_k` | `integer` | 否 | 返回条数，默认 5<br>例：`"5"` |
+| `candidates` | `integer` | 否 | 每路粗召回条数，融合后再重排到 top_k |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `hits` | `array<SearchHit>` | 否 | 融合后按 RRF 分降序；vector_score 保留中间值便于诊断 |
+| `has_keyword_channel` | `boolean` | 否 | 是否真的接上了关键词通道（索引为空时为 false） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `HTTP_400` | 查询为空 | 把 query 清空后运行 |
+| `VALUE_ERROR` | rrf_k 必须为正数 | 构造 HybridRetriever 时传 rrf_k=0 |
+
+相关：`knowledge.search`、`knowledge.embedding`
 
 <a id="knowledgeingest"></a>
 
@@ -94,6 +239,80 @@ curl -s -X POST localhost:8000/knowledge/ingest \
 | `chunking_invalid` | 切分参数非法（overlap 不小于 max_chars） | 把 max_chars 改成 10、overlap 改成 10 |
 
 相关：`knowledge.search`、`knowledge.stats`
+
+<a id="knowledgeparsers"></a>
+
+### 知识库文档解析
+
+- 标识：`knowledge.parsers`
+- 状态：**可用**
+
+**是什么。** 把 PDF / Word / HTML / Markdown / 纯文本字节解析成「文本 + 定位信息」的 ParsedDocument，每个块带 locator（页 / 段 / 行 / 标题路径）；四个内置解析器 + DocumentParser 协议，宿主可注册 OCR / 表格等自己的实现。
+
+**解决什么。** 检索结果要能回到原文才算可溯源——只说「在某篇文档里」等于没有溯源。locator 故意是自由字典：.txt 只有行号，.pdf 只有页号，.docx 只有段落号，硬编公共结构会让每个解析器都填一堆用不上的字段。依赖全部在 extras（apexpilot[parsers]），没装就抛 parser_unavailable，绝不静默返回空——那会让用户以为「这份 PDF 是空的」，而不是「你没装解析器」。
+
+**不做什么。** 不做「什么格式都吃」的幻觉（只带四个内置实现，其余靠宿主注册）；不做 OCR / 表格结构还原；不静默降级为空文本；不让解析器自己拼接分隔符（ParsedDocument.text 必须由 blocks 用空行拼出，否则与 chunker 的段落坐标对不上）。
+
+#### SDK 用法
+
+```python
+# runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+from apexpilot.modules.knowledge.parsers import default_registry
+
+registry = default_registry()
+print(registry.extensions())
+# ('.docx', '.htm', '.html', '.markdown', '.md', '.pdf', '.txt')
+
+parsed = registry.parse("# 标题\n\n一段正文".encode("utf-8"), filename="guide.md")
+print(parsed.parser, len(parsed.blocks))
+# text  int
+# 每个 block 带 locator（行号 / 标题路径），入库时进 meta["locators"]
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST localhost:8000/knowledge/parse -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"filename":"guide.md"}'
+# => {"ok":true,"parser":"text","blocks":[{"text":"标题","locator":{"line":1,...}},...]}
+
+# 未知扩展名：明确报错，不静默当纯文本读
+curl -s -X POST localhost:8000/knowledge/parse -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"filename":"x.unknown"}'
+# => {"ok":false,"error_code":"unsupported_format",...}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `data` | `bytes` | 是 | 文档原始字节 |
+| `filename` | `string` | 是 | 文件名（含扩展名），用于选解析器；注册表按扩展名匹配<br>例：`"guide.md"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `text` | `string` | 否 | 由 blocks 用空行拼出的正文（与 chunker 段落坐标对齐） |
+| `blocks` | `array<ParsedBlock>` | 否 | 每段文本 + locator（行号 / 页码 / 段落号 / 标题路径） |
+| `parser` | `string` | 否 | 实际用的解析器名 |
+| `meta` | `object` | 否 | 解析元信息（含 locators 数组，入库时保留） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `parser_unavailable` | 对应格式的 extras 没装（如 apexpilot[parsers]） | 不装 extras 直接解析 .pdf / .docx |
+| `unsupported_format` | 没有解析器认领这个扩展名（或文件名里没有扩展名） | registry.parse(data, filename="x.unknown") |
+| `empty_block` | ParsedBlock.text 不能为空（空块进库只会污染检索） | 构造 ParsedBlock(text="") |
+
+相关：`knowledge.ingest`、`knowledge.search`、`agentkit.recall`
 
 <a id="knowledgesearch"></a>
 

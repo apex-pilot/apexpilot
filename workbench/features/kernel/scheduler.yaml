@@ -1,0 +1,69 @@
+feature: kernel.scheduler
+title: 定时调度器（Cron / Interval / At）
+module: kernel
+status: stable
+
+description:
+  what: 三档时间表达式（间隔带抖动、一次性时间点、标准五字段 Cron）加上 Scheduler / Job / Schedule；任务按名字引用处理器而不是存函数对象，进程重启能把库里的任务装回来，并支持错过时间点的 MisfirePolicy。
+  why: '把巡检写成 `while True: sleep(300)` 有三个具体问题：重启就断、多副本重复跑、错过了没法补。表达式写错也不该等第一次触发才暴露——Cron 在构造时就校验字段数与范围。注意 `Cron("0 0 1 * 1")` 是「每月 1 号**或**每周一」，POSIX 就是取或，别自作聪明改成且。'
+  notDoing: 不做分布式选主与跨副本去重（由宿主接共享存储）；不做 cron 表达式的可视化编辑器；不替宿主决定错过后补跑几次。
+
+usage:
+  sdk: |
+    from datetime import datetime, timezone
+    from apexpilot.kernel.scheduler import At, Cron, CronError, Interval, Scheduler
+
+    nightly = Cron("0 3 * * *")
+    every = Interval(300, jitter=10)
+    once = At(datetime(2026, 12, 7, 3, 0, tzinfo=timezone.utc))
+    print(type(nightly).__name__, type(every).__name__, type(once).__name__, Scheduler.__name__)
+  http: |
+    # 没有独立 HTTP 端点：调度器由宿主在 startup 时注册处理器与任务、重启时装回。
+    # 验证方式见 tester.commands；行为由 sdk/tests/test_scheduler.py 与 test_schedule_module.py 钉住。
+
+inputs:
+  - name: expr
+    type: string
+    required: true
+    description: 标准五字段 cron 表达式；四字段会直接报 CronError
+    example: 0 3 * * *
+  - name: seconds
+    type: number
+    required: false
+    description: Interval 的间隔秒数
+    example: 300
+  - name: jitter
+    type: number
+    required: false
+    description: 抖动秒数，多副本时避免同一秒一起打下游
+    example: 10
+
+outputs:
+  - name: next_run
+    type: datetime
+    description: 下次触发时间
+  - name: job
+    type: object
+    description: 含处理器名、schedule 与 misfire 策略的任务记录
+  - name: run_record
+    type: object
+    description: 本次执行结果，用于判断错过后要不要补
+
+errors:
+  - code: CronError
+    message: 字段数不是 5，或分钟 / 小时等超出范围
+    trigger: 跑 tests/test_scheduler.py 的非法表达式用例，例如 Cron("0 3 * *")
+  - code: DuplicateJobError
+    message: 同名任务重复注册
+    trigger: 跑同一测试文件里的重复注册用例；重启装回时不能重复跑
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.kernel.scheduler import At, Cron, CronError, Interval, Scheduler; print(Cron.__name__, Interval.__name__, At.__name__, Scheduler.__name__, CronError.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_scheduler.py tests/test_schedule_module.py -q --basetemp=/tmp/apexpilot-scheduler'
+
+related:
+  - event.publish
+  - modules.chat

@@ -327,7 +327,58 @@ for i in 1 2 3 4; do curl -s -o /dev/null -w "%{http_code} " -X POST localhost:8
 未知租户    → TenantUnknownError: tenant_unknown: 租户 'nope' 不存在（来源：token）
 ```
 
-## 6.8 现在你的项目能做什么
+## 6.8 换成自家的认证（生产做法）
+
+上面用 `HmacTokenVerifier` 是为了让教程不依赖外部服务。生产里把 verifier 换掉即可——
+SDK 只要一个 `verify(token) -> Claims`，不关心 token 是 JWT、session 还是 introspection 接口。
+
+最常见的一条路是 RS256 + JWKS（公钥轮换不用重启）：
+
+```python
+# 宿主自己装 PyJWT：它属于你的依赖，不是 SDK 的（SDK 零第三方依赖）
+import jwt
+from apexpilot.adapters.http import create_asgi_app
+from apexpilot.gateway.auth import AuthGateway, Claims, RateLimit
+
+
+class MyJwtVerifier:                      # 结构上满足 TokenVerifier Protocol，无需继承
+    def __init__(self, jwks_url: str, audience: str) -> None:
+        self._jwks = jwt.PyJWKClient(jwks_url)   # 自带缓存，按 kid 选公钥
+        self._audience = audience
+
+    def verify(self, token: str) -> Claims:
+        key = self._jwks.get_signing_key_from_jwt(token).key
+        payload = jwt.decode(token, key, algorithms=["RS256"], audience=self._audience)
+        return Claims(
+            subject_id=payload["sub"],                              # 必填
+            tenant_id=payload.get("org_id"),                        # 多租户才有
+            scopes=frozenset(payload.get("scope", "").split()),
+            expires_at=payload.get("exp"),
+        )
+
+
+gateway = AuthGateway(
+    MyJwtVerifier(JWKS_URL, "apexpilot-api"),
+    rate_limit=RateLimit(capacity=60, refill_per_second=1.0),
+)
+app = create_asgi_app(router=router, auth=gateway, public_paths=("/healthz",))
+```
+
+三个容易踩的点：
+
+- `expires_at` **不会被 `AuthGateway` 再校验一次**——过期判定必须在 `verify` 里做
+  （`jwt.decode` 默认会做），拿不到就抛 `ExpiredTokenError`。各家对"过期"的定义不同
+  （有的看 `nbf`，有的容忍时钟偏移），在这一层统一反而会挡住正确实现。
+- 换 **OAuth introspection / 自家 session 接口**时形状一样：`verify` 里发一次请求换 `Claims`。
+  但一定给那次调用设**短超时**，并把它自己的失败映射成 `InvalidTokenError`——否则认证接口
+  挂了会表现为「整个 API 500」而不是「一律 401」。
+- 上游 Ingress / API 网关**已经验过签**时，不要再加 `IdentityMiddleware`：两边都装就是
+  验两次签、扣两次限流额度。`AuthGateway` 靠 `request.principal is None` 自动跳过。
+
+scope 判定是独立一步，不自动发生：handler 里
+`AuthGateway.require_scope(request.principal, "model:invoke")`，缺 scope 抛 `InsufficientScopeError`。
+
+## 6.9 现在你的项目能做什么
 
 - 无凭证 401，凭证无效 401，都不进业务代码；
 - 每次调用都带 `subject_id` 和 `tenant_id`，后面的配额、审计、账单都有归属；

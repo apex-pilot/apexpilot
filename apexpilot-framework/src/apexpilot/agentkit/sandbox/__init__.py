@@ -12,6 +12,15 @@
 from __future__ import annotations
 
 from .docker import DockerSandbox
+from .egress import (
+    EgressDecision,
+    EgressDenied,
+    EgressEndpoint,
+    EgressGateway,
+    EgressPolicy,
+    EgressProxy,
+    EgressProxyConfig,
+)
 from .inprocess import InProcessSandbox
 from .microvm import MicroVMSandbox
 from .protocol import (
@@ -28,6 +37,13 @@ from .subprocess import SubprocessSandbox
 
 __all__ = (
     "DockerSandbox",
+    "EgressDecision",
+    "EgressDenied",
+    "EgressEndpoint",
+    "EgressGateway",
+    "EgressPolicy",
+    "EgressProxy",
+    "EgressProxyConfig",
     "Enforced",
     "InProcessSandbox",
     "IsolationLevel",

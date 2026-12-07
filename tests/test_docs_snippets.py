@@ -117,7 +117,7 @@ def _markdown_files() -> list[Path]:
     """所有要守的文档：docs/ 全部 + sdk/docs/ 全部 + 仓库根 README。
 
     `sdk/docs/` 必须一起扫：SDK 文档搬进 `sdk/` 后仍然是最该守的那批
-    （tutorial 17 章 + quickstart + api 42 页），漏掉它等于把守门砍掉一半。
+    （tutorial 17 章 + api 各模块页），漏掉它等于把守门砍掉一半。
     """
     files = sorted(DOCS.rglob("*.md")) + sorted(SDK_DOCS.rglob("*.md"))
     root_readme = REPO_ROOT / "README.md"
@@ -341,78 +341,40 @@ def test_no_known_wrong_api_usage() -> None:
     assert not offenders, "文档里复发了已知错误的 API 用法：\n" + "\n".join(offenders)
 
 
-# --------------------------------------------------------------------------- 能力清单守门
-
-#: 能力清单「定位」列里的通用词，不参与匹配（每项能力都带这些目录名）。
-_MATRIX_STOPWORDS = frozenset(
-    {"gateway", "adapters", "agentkit", "modules", "kernel", "tests", "apexpilot", "http"}
-)
+# --------------------------------------------------------------------------- 5 可执行片段
 
 
-def _compact(text: str) -> str:
-    """去掉一切非字母数字并小写——``dev-token`` / ``dev_token`` / ``devToken`` 归一到同形。"""
-    return re.sub(r"[^a-z0-9]", "", text.lower())
+def test_marked_runnable_snippets_execute() -> None:
+    """带 ``# runnable`` 标记的 python 块必须能原样执行。
 
+    文档里大多数片段依赖前文变量（``agent`` / ``provider``），硬跑会造出假夹具——
+    所以旧测试只查 import 与 API 契约。这里补的是**显式声明过自包含**的那一小撮：
+    作者在片段首行写 ``# runnable``，等于承诺「复制出来就能跑」，测试就真跑。
 
-def _matrix_available_items() -> list[tuple[str, str]]:
-    """能力清单「一、可用」里的条目：``[(中文名, 定位)]``。
-
-    「定位」列可能有多段反引号（``connector.deliver``<br>``connector.ingest``），
-    不能只匹配一个 ``\\`...\\``` ——那样这类行会被整行漏掉，而它们恰恰是最需要守的。
+    标记是自愿的：没标的片段行为不变；标了的片段一旦漂移（改名、改参数、写错异常），
+    这里立刻红。这样既补上「完整片段能不能粘」的验证，又不把全仓库片段逼成假夹具。
     """
-    text = (SDK_DOCS / "能力清单.md").read_text(encoding="utf-8")
-    section = text.split("## 一、可用", 1)[1].split("## 二、", 1)[0]
-    items: list[tuple[str, str]] = []
-    for name, raw in re.findall(r"\| \*\*(.+?)\*\* \| (.+?) \|", section):
-        parts = re.findall(r"`([^`]+)`", raw)
-        items.append((name, " ".join(parts) if parts else raw))
-    return items
+    import contextlib
+    import io
 
+    executed: list[str] = []
+    failures: list[str] = []
+    for path in _markdown_files():
+        text = path.read_text(encoding="utf-8")
+        for block_lineno, code in _python_blocks(text):
+            if "# runnable" not in code:
+                continue
+            label = f"{_rel(path)}:{block_lineno}"
+            namespace: dict[str, object] = {"__name__": "__doc_snippet__"}
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    exec(compile(code, label, "exec"), namespace)  # noqa: S102 - 显式标记的自包含片段
+            except Exception as exc:  # noqa: BLE001 - 任何失败都是文档失真
+                failures.append(f"{label}\n      {type(exc).__name__}: {exc}")
+            else:
+                executed.append(label)
 
-def _entry_identifiers(loc: str) -> set[str]:
-    """从「定位」列取主标识符：``gateway/ratelimit`` → ``ratelimit``。"""
-    out: set[str] = set()
-    for part in loc.replace("<br>", " ").replace("`", " ").split():
-        for piece in part.split("/"):
-            key = _compact(piece.replace(".py", "").split(".")[-1])
-            if len(key) >= 3 and key not in _MATRIX_STOPWORDS:
-                out.add(key)
-    return out
-
-
-def _doc_evidence_text() -> str:
-    """除能力清单自身之外的文档正文。
-
-    **不能拿清单当自己的证据**：它的「定位」列就写着 `connector.deliver`，
-    一起算进 haystack 的话，任何定位字符串都自动命中——守门等于没守。
-    """
-    matrix = (SDK_DOCS / "能力清单.md").resolve()
-    return _compact(
-        "\n".join(p.read_text(encoding="utf-8") for p in _markdown_files() if p.resolve() != matrix)
+    assert len(executed) >= 3, (
+        f"只跑了 {len(executed)} 个 runnable 片段，标记可能丢了或提取逻辑坏了"
     )
-
-
-def test_capability_matrix_items_have_doc_entry() -> None:
-    """能力清单标了「可用」，教程或 API 文档里就必须能找到入口。
-
-    背景（2026-12 审查）：`连接器` 在能力清单里是可用项，但 tutorial 与 api
-    一次都没提——使用者会以为没这个功能。清单说「有」而文档找不到，比写错更糟，
-    因为没人会去怀疑清单。这条守的是这种脱节。
-
-    判据取「至少一个标识符出现」：一个功能往往有多个入口名
-    （`connector` / `deliver` / `ingest`），文档只写其一也算有路。
-    """
-    items = _matrix_available_items()
-    assert len(items) >= 30, f"只解析到 {len(items)} 项，能力清单的格式可能变了"
-
-    haystack = _doc_evidence_text()
-
-    missing = [
-        f"{name} [{loc}]"
-        for name, loc in items
-        if not any(key in haystack for key in _entry_identifiers(loc))
-    ]
-    assert not missing, (
-        "这些能力在清单里标为「可用」，但文档（不含清单自身）找不到任何入口——"
-        "要么补教程 / API 文档，要么把它移到「计划中」：\n  " + "\n  ".join(missing)
-    )
+    assert not failures, "标记了 runnable 却跑不通的文档片段：\n" + "\n".join(failures)

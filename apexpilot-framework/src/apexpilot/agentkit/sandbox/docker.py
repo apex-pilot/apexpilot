@@ -25,6 +25,7 @@ from typing import Any, Callable
 
 from ..tool import ToolResult, ToolSpec
 from ._runner import build_payload, run_program, tool_result_from_program
+from .egress import EgressPolicy
 from .protocol import Enforced, IsolationLevel, Limits, SandboxError
 
 __all__ = ("DockerSandbox", "RUNNER_SOURCE")
@@ -79,6 +80,8 @@ class DockerSandbox:
     __slots__ = (
         "_cpu_seconds",
         "_docker_bin",
+        "_egress",
+        "_egress_proxy_url",
         "_extra_args",
         "_image",
         "_limits",
@@ -106,6 +109,8 @@ class DockerSandbox:
         extra_args: Sequence[str] = (),
         limits: Limits | None = None,
         tool_entry: Callable[[ToolSpec], tuple[str, str]] | None = None,
+        egress: EgressPolicy | None = None,
+        egress_proxy_url: str | None = None,
     ) -> None:
         if not image or not image.strip():
             raise SandboxError("DockerSandbox 需要镜像名")
@@ -115,6 +120,19 @@ class DockerSandbox:
             raise SandboxError(f"cpu_seconds 必须为正数，当前 {cpu_seconds!r}")
         if pids_limit is not None and pids_limit < 1:
             raise SandboxError(f"pids_limit 至少为 1，当前 {pids_limit!r}")
+        # 出口策略必须有可指向的代理，否则“受限出网”就是句空话。
+        # 宁可构造期报错，也不要在运行期静默退化成全通（bridge 无代理 = 什么都能访）。
+        if egress is not None and not egress_proxy_url:
+            raise SandboxError(
+                "启用 egress 时必须同时给 egress_proxy_url（容器的 HTTP_PROXY 指向它）；"
+                "否则容器能出网却无人把关，等于退回 bridge 全通"
+            )
+        if egress is not None and network == "none":
+            # 全断网下容器连不到代理，白名单无从生效。自动切 bridge 并在
+            # capabilities().notes 里写明——比默默失效诚实，也比要求两个参数友好。
+            network = "bridge"
+        self._egress = egress
+        self._egress_proxy_url = egress_proxy_url
         self._image = image.strip()
         self._docker_bin = docker_bin
         self._python = python
@@ -141,10 +159,16 @@ class DockerSandbox:
             max_file_bytes=True,
             max_processes=True,
             network_isolated=self._network == "none",
+            egress_restricted=self._egress is not None,
             filesystem_isolated=self._read_only,
             notes=(
                 f"镜像 {self._image}；网络 {self._network}；根文件系统"
                 f"{'只读' if self._read_only else '可写'}",
+                *(
+                    (f"出口受 EgressPolicy 限制（{len(self._egress.allow)} 条白名单，"
+                     f"代理 {self._egress_proxy_url}），未命中一律 403",)
+                    if self._egress is not None else ()
+                ),
                 "容器内按函数自身的 __module__ + __qualname__ 定位工具，镜像里必须有同一份代码",
                 "cap-drop ALL + no-new-privileges 是固定基线，不可通过参数关闭",
                 "显存/GPU 不在限制项内：需要时用 extra_args 透传 --gpus",
@@ -204,6 +228,15 @@ class DockerSandbox:
             argv += ["--ulimit", f"fsize={int(limits.max_file_bytes)}"]
 
         argv += list(self._extra_args)
+        # 出口白名单：容器只被允许走代理，代理按 EgressPolicy 判定后转发。
+        # 大小写同时给——不同工具链读的环境变量名不一样（curl 读小写，
+        # requests 读大写，Node 两者都看）。
+        if self._egress_proxy_url:
+            url = self._egress_proxy_url
+            for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                argv += ["-e", f"{key}={url}"]
+            for key in ("NO_PROXY", "no_proxy"):
+                argv += ["-e", f"{key}=localhost,127.0.0.1,::1"]
         argv += [self._image, self._python, "-c", RUNNER_SOURCE]
         return argv
 

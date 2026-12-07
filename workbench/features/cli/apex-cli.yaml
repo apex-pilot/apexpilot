@@ -1,0 +1,65 @@
+feature: cli.apex
+title: 命令行 apex
+module: cli
+status: stable
+
+description:
+  what: 一条命令完成版本查看、环境自检、最小项目生成与插件脚手架生成。
+  why: 装完包之后第一件事是确认「装对了没有」。靠人记一堆 import 路径去自查，迟早漏；doctor 把这些判断变成一条命令和一个退出码，CI 能直接用。
+  notDoing: 不做交互式向导（无参数即打印用法，不在终端里卡住等输入），不替你做 pip install，不做部署。
+
+usage:
+  sdk: |
+    # 四个命令都是纯函数，返回退出码 —— 也能在脚本里直接调用
+    from apexpilot.cli import main
+
+    raise SystemExit(main(["doctor", "--json"]))
+  http: |
+    # CLI 没有 HTTP 接口。四个命令：
+    apex version                 # 版本与宿主 ABI
+    apex doctor                  # 10 项环境自检，有失败项则退出码 1
+    apex doctor --json           # 同一份结果，给 CI 解析
+    apex init .                  # 生成可立即运行的最小项目
+    apex plugin new user_profile            # 生成插件脚手架（含自带契约测试）
+    apex plugin new user_profile --no-tests # 只要骨架
+
+inputs:
+  - name: command
+    type: "enum(version|doctor|init|plugin)"
+    required: true
+    description: 子命令；不带子命令时打印用法并退出 0
+  - name: "--json"
+    type: boolean
+    required: false
+    description: 仅 doctor 与 contract 支持，输出机器可读结果
+  - name: "--no-tests"
+    type: boolean
+    required: false
+    description: 仅 plugin new 支持，不生成 tests/ 目录
+
+outputs:
+  - name: exit_code
+    type: integer
+    description: 0 成功；doctor 检出失败项为 1；非法插件名为 2
+
+errors:
+  - code: EXIT_2
+    message: 插件名不合法（须为小写字母开头的标识符）
+    trigger: apex plugin new Bad-Name
+  - code: EXIT_1
+    message: doctor 检出失败项
+    trigger: 往 kernel 任一模块顶层加一行 import requests，再跑 apex doctor
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - apex version
+    - apex doctor
+    - apex doctor --json
+    - apex init .
+    - apex plugin new user_profile
+    - apex contract ./user_profile
+
+related:
+  - kernel.app-factory

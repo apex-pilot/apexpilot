@@ -1,16 +1,20 @@
-<!-- 本文件由 workbench/scripts/gen-docs.mjs 从 workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
+<!-- 本文件由 sdk/workbench/scripts/gen-docs.mjs 从 sdk/workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
 
 # kernel
 
-共 7 项：可用 7。
+共 11 项：可用 11。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [应用工厂与生命周期](#kernelapp-factory) | 可用 | create_app(Settings) 构建一个 app 实例，startup/shutdown 管理生命周期；不启动端口、不连库、不读环境变量。 |
 | [审计事件契约](#kernelaudit) | 可用 | AuditEvent + AuditSink 协议 + 十个必发触发点（REQUIRED_ACTIONS）。SDK 只出契约与触发点，落库表、保留期、查询接口全部由宿主实现；写入失败只累加 dropped，不影响业务。 |
 | [多实例隔离](#kernelinstance-isolation) | 可用 | 同进程内两个 app 的事件总线、工具注册表、策略、任务队列、模型缓存、模块清单各自独立，互不可见。 |
+| [计量与账单口径（Meter）](#kernelmetering) | 可用 | 记录每次模型 / 工具调用的 UsageEvent，按主体与路由聚合出输入、输出 token、调用次数、失败数与耗时，并支持 Quota 上限判定。写入失败只累加 dropped，不拖垮业务链路。 |
 | [指标聚合与埋点钩子](#kernelmetrics) | 可用 | 进程内 counter / gauge / timer 聚合器，11 个标准指标名，通过 set_metrics_hook(observer) 把样本交给宿主；未设钩子时热路径只判一次 None，不建字典、不取时钟。 |
+| [可观测底座（日志 / trace / 指标钩子）](#kernelobservability) | 可用 | 零第三方依赖的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。 |
 | [细粒度权限（RBAC / ABAC）](#kernelrbac) | 可用 | 角色（capability 集合 + 单链继承）与 ABAC 策略（资源归属 / 租户 / 环境 / 额外 scope）两层判定，结果三态（allow / deny / abstain），默认 fail-closed。 |
+| [定时调度器（Cron / Interval / At）](#kernelscheduler) | 可用 | 三档时间表达式（间隔带抖动、一次性时间点、标准五字段 Cron）加上 Scheduler / Job / Schedule；任务按名字引用处理器而不是存函数对象，进程重启能把库里的任务装回来，并支持错过时间点的 MisfirePolicy。 |
+| [SQLite 持久化适配器（会话 / 任务）](#kernelsqlite) | 可用 | 用 SQLite 落地会话、消息与任务的存储实现，按 seq 游标分页拉历史、按 scope 隔离；实现的是 kernel/storage.py 定义的协议，不反过来定义协议。 |
 | [策略判定](#policycheck) | 可用 | 用三条内置规则（拒匿名 → 需 scope → 租户归属）判定一次操作，返回放行与否、命中的规则，以及拒绝理由。 |
 | [租户分域键](#policytenant) | 可用 | 取当前请求的分域键——isolated 拓扑返回 app_id，shared 拓扑返回主体的 tenant_id。 |
 
@@ -82,7 +86,7 @@ finally:
 
 **解决什么。** 审计是合规链条，字段一改读者的查询就全废，所以字段必须由 SDK 定死；但表结构必须跟宿主的库走（SDK 不拥有数据）。敏感键要「直接丢弃」而不是打码——打码后的 token 前六位仍然不该出现在审计里。
 
-**不做什么。** 不做落库实现、不做保留期与合规导出（non-goals.data-export）、不做审计查询 UI；不记录消息正文与模型输出，只记 id 与摘要。
+**不做什么。** 不做落库实现、不做保留期与合规导出（SDK 不拥有数据）、不做审计查询 UI；不记录消息正文与模型输出，只记 id 与摘要。
 
 #### SDK 用法
 
@@ -184,6 +188,62 @@ assert not b.ctx.tool_registry.has("module:x.echo")   # 互不可见
 
 相关：`kernel.app-factory`
 
+<a id="kernelmetering"></a>
+
+### 计量与账单口径（Meter）
+
+- 标识：`kernel.metering`
+- 状态：**可用**
+
+**是什么。** 记录每次模型 / 工具调用的 UsageEvent，按主体与路由聚合出输入、输出 token、调用次数、失败数与耗时，并支持 Quota 上限判定。写入失败只累加 dropped，不拖垮业务链路。
+
+**解决什么。** 配额靠猜，限流就会变成「谁先来谁占满」；而计量放内存，重启清零、多副本各算一份，额度看起来永远用不完。把「这次能不能调」和「这一次花了多少」放在同一份数据上，账单和限流才不会互相打架。
+
+**不做什么。** 不做账单出账与发票；不做跨副本账本同步（由宿主接共享 Recorder）；不替宿主定价。
+
+#### SDK 用法
+
+```python
+from apexpilot.kernel.metering import Meter, UsageEvent
+
+meter = Meter()
+event = UsageEvent(kind="llm", name="smart", input_tokens=12, output_tokens=8, ok=True)
+print(type(meter).__name__, event.kind, event.name, event.input_tokens + event.output_tokens)
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：计量由网关在调用结算时写入，宿主自行暴露查询接口。
+# 试验台里 /usage 与 /model/quota 是它的两个视图；行为由 sdk/tests/test_metering.py 钉住。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `kind` | `string` | 是 | 事件类别，如 llm / tool<br>例：`"llm"` |
+| `name` | `string` | 是 | 被计量的路由或工具名<br>例：`"smart"` |
+| `input_tokens / output_tokens` | `integer` | 否 | 本次用量，缺省为 0<br>例：`12` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `usage_total` | `object` | 否 | 按主体 / 路由聚合的用量与耗时 |
+| `dropped` | `integer` | 否 | 写入失败被丢弃的事件数，只因出错增长 |
+| `quota` | `object` | 否 | 当前额度与剩余量 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `QuotaExceededError` | 用量超过 Quota 上限，拒绝本次调用 | 跑 tests/test_metering.py 的超额用例 |
+| `MeteringError` | 账本写入或聚合非法 | 跑同一测试文件里的非法事件用例；业务侧只累加 dropped，不抛给调用方 |
+
+相关：`model.quota`、`auth.usage`
+
 <a id="kernelmetrics"></a>
 
 ### 指标聚合与埋点钩子
@@ -244,6 +304,63 @@ curl -s -X POST http://127.0.0.1:8000/metrics/hook -d '{"enabled":true}'
 | `MAX_LABEL_VALUES_INVALID` | max_label_values 必须 >= 1 | MetricsRegistry(max_label_values=0) |
 
 相关：`kernel.audit`
+
+<a id="kernelobservability"></a>
+
+### 可观测底座（日志 / trace / 指标钩子）
+
+- 标识：`kernel.observability`
+- 状态：**可用**
+
+**是什么。** 零第三方依赖的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。
+
+**解决什么。** 一个进程里跑多个 app 实例时，日志混在一起等于没日志——分不清哪条属于谁。把 app_id / trace_id 做成过滤器的固有字段，比在每个业务函数里手拼前缀可靠。指标钩子未设置时热路径只判一次 None，不建字典、不取时钟，观测不能反过来拖慢业务。
+
+**不做什么。** 不做 Prometheus / OTLP exporter 实现（由宿主接自己的 exporter）；不做日志落库与检索；不改标准库 logging 的全局配置。
+
+#### SDK 用法
+
+```python
+import logging
+from apexpilot.kernel.logging import AppLogFilter, AppLogFormatter, get_logger
+from apexpilot.kernel.trace import Tracer, TraceContext
+from apexpilot.kernel.metrics import METRIC_NAMES, MetricsRegistry
+
+tracer = Tracer("demo")
+print(type(tracer).__name__, TraceContext.__name__, len(METRIC_NAMES), AppLogFilter.__name__)
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：日志与 trace 由宿主接 exporter，指标由 set_metrics_hook 交给宿主。
+# 试验台里 /metrics/state 与 /audit/state 是两个视图；行为由 sdk/tests/test_trace.py 等钉住。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `app_id` | `string` | 是 | 实例标识，注入每条日志与 span<br>例：`"demo"` |
+| `observer` | `callable` | 否 | set_metrics_hook 的观察者；不设时热路径只判一次 None<br>例：`"my_prometheus_hook"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `logger` | `logging.Logger` | 否 | 带 app_id / trace_id 过滤器的 logger |
+| `span` | `object` | 否 | 一次操作的 trace 段，含 trace_id 与耗时 |
+| `samples` | `array<MetricSample>` | 否 | 交给 observer 的指标样本 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `NO_HOOK` | 未设 metrics hook，样本不落任何地方但热路径不额外开销 | 不调 set_metrics_hook 直接跑业务，观察 MetricsRegistry 不建字典、不取时钟 |
+| `TRACE_MISSING` | 日志缺 trace_id 时无法串联同一次请求 | 跑 tests/test_trace.py 的无上下文用例；生产里应由中间件链最外层注入 |
+
+相关：`kernel.metrics`、`kernel.audit`
 
 <a id="kernelrbac"></a>
 
@@ -361,6 +478,120 @@ curl -s -X POST localhost:8000/rbac/assign -H "authorization: Bearer $TOKEN" \
 | `policy_unavailable` | 角色源 / 策略源不可用（fail-closed） | 自定义 RoleStore 抛异常时 |
 
 相关：`kernel.metrics`、`kernel.audit`、`auth.whoami`
+
+<a id="kernelscheduler"></a>
+
+### 定时调度器（Cron / Interval / At）
+
+- 标识：`kernel.scheduler`
+- 状态：**可用**
+
+**是什么。** 三档时间表达式（间隔带抖动、一次性时间点、标准五字段 Cron）加上 Scheduler / Job / Schedule；任务按名字引用处理器而不是存函数对象，进程重启能把库里的任务装回来，并支持错过时间点的 MisfirePolicy。
+
+**解决什么。** 把巡检写成 `while True: sleep(300)` 有三个具体问题：重启就断、多副本重复跑、错过了没法补。表达式写错也不该等第一次触发才暴露——Cron 在构造时就校验字段数与范围。注意 `Cron("0 0 1 * 1")` 是「每月 1 号**或**每周一」，POSIX 就是取或，别自作聪明改成且。
+
+**不做什么。** 不做分布式选主与跨副本去重（由宿主接共享存储）；不做 cron 表达式的可视化编辑器；不替宿主决定错过后补跑几次。
+
+#### SDK 用法
+
+```python
+from datetime import datetime, timezone
+from apexpilot.kernel.scheduler import At, Cron, CronError, Interval, Scheduler
+
+nightly = Cron("0 3 * * *")
+every = Interval(300, jitter=10)
+once = At(datetime(2026, 12, 7, 3, 0, tzinfo=timezone.utc))
+print(type(nightly).__name__, type(every).__name__, type(once).__name__, Scheduler.__name__)
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：调度器由宿主在 startup 时注册处理器与任务、重启时装回。
+# 验证方式见 tester.commands；行为由 sdk/tests/test_scheduler.py 与 test_schedule_module.py 钉住。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `expr` | `string` | 是 | 标准五字段 cron 表达式；四字段会直接报 CronError<br>例：`"0 3 * * *"` |
+| `seconds` | `number` | 否 | Interval 的间隔秒数<br>例：`300` |
+| `jitter` | `number` | 否 | 抖动秒数，多副本时避免同一秒一起打下游<br>例：`10` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `next_run` | `datetime` | 否 | 下次触发时间 |
+| `job` | `object` | 否 | 含处理器名、schedule 与 misfire 策略的任务记录 |
+| `run_record` | `object` | 否 | 本次执行结果，用于判断错过后要不要补 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `CronError` | 字段数不是 5，或分钟 / 小时等超出范围 | 跑 tests/test_scheduler.py 的非法表达式用例，例如 Cron("0 3 * *") |
+| `DuplicateJobError` | 同名任务重复注册 | 跑同一测试文件里的重复注册用例；重启装回时不能重复跑 |
+
+相关：`event.publish`、`modules.chat`
+
+<a id="kernelsqlite"></a>
+
+### SQLite 持久化适配器（会话 / 任务）
+
+- 标识：`kernel.sqlite`
+- 状态：**可用**
+
+**是什么。** 用 SQLite 落地会话、消息与任务的存储实现，按 seq 游标分页拉历史、按 scope 隔离；实现的是 kernel/storage.py 定义的协议，不反过来定义协议。
+
+**解决什么。** 会话与任务在进程内放着，重启就没了，出问题时连「当时跑到哪一步」都查不到。给一个零依赖、开箱可用的落盘实现，宿主可以先跑起来，等需要多副本再换成自己的存储后端——换的是适配器，不是业务代码。
+
+**不做什么。** 不做数据库迁移框架与 schema 版本管理；不做多副本同步与连接池；不把 SQLite 当成唯一存储（同协议还有内存 / SQL / Redis 实现）。
+
+#### SDK 用法
+
+```python
+from apexpilot.adapters.sqlite import SqliteChatStore, SqliteTaskStore
+
+chats = SqliteChatStore(":memory:")
+tasks = SqliteTaskStore(":memory:")
+print(type(chats).__name__, type(tasks).__name__)
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：存储由宿主在 create_app 时注入，业务只认协议。
+# 验证方式见 tester.commands；行为由 sdk/tests/test_sqlite_store.py 钉住。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `path` | `string` | 是 | 数据库文件路径；:memory: 用于测试<br>例：`":memory:"` |
+| `conversation_id` | `string` | 否 | 按会话取消息时的 id<br>例：`"conv-1"` |
+| `seq` | `integer` | 否 | 分页游标，从该序号之后取<br>例：`0` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `conversation` | `object` | 否 | 会话记录（含归属与创建时间） |
+| `messages` | `array<object>` | 否 | 按 seq 升序的消息，含完整消息体可回灌模型 |
+| `task` | `object` | 否 | 任务记录（input / output / error / duration_ms） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `ConversationNotFoundError` | 指定会话不存在 | 跑 tests/test_sqlite_store.py 的未存在会话用例 |
+| `ChatInvalidError` | 消息体或角色非法 | 跑同一测试文件里的非法消息用例；写入前拦掉，不落半条脏数据 |
+
+相关：`modules.chat`、`session.pool`
 
 <a id="policycheck"></a>
 

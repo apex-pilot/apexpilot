@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from apexpilot.adapters.embedding import HashingEmbedding
+from apexpilot.adapters.embedding import EmbeddingError, HashingEmbedding, OpenAICompatEmbedding
 from apexpilot.adapters.http import (
     LAYER_ORDER,
     AuditMiddleware,
@@ -45,7 +45,14 @@ from apexpilot.adapters.http import (
 from apexpilot.adapters.memory import InMemoryStore
 from apexpilot.adapters.session import PooledSessionProvider, SessionPoolError
 from apexpilot.adapters.vector import MemoryVectorStore
-from apexpilot.agentkit import Agent, AgentBudgetExceededError, AgentInputError, AgentLimits
+from apexpilot.agentkit import (
+    Agent,
+    AgentBudgetExceededError,
+    AgentInputError,
+    AgentLimits,
+    TracingSink,
+)
+from apexpilot.agentkit.cache import CachePolicy, CachingProvider
 from apexpilot.agentkit.checkpoint import (
     AlreadyResumedError,
     InterruptStatus,
@@ -70,7 +77,7 @@ from apexpilot.agentkit.engine import (
     RouterRegistry,
     check_cancelled,
 )
-from apexpilot.agentkit.mcp import MCPClient, StdioTransport
+from apexpilot.agentkit.mcp import MCPClient, OAuthClient, OAuthError, OAuthToken, StdioTransport
 from apexpilot.agentkit.message import Message, Role, ToolCall
 from apexpilot.agentkit.model import (
     BaseModelProvider,
@@ -91,11 +98,14 @@ from apexpilot.agentkit.replay import (
 )
 from apexpilot.agentkit.sandbox import (
     DockerSandbox,
+    EgressDenied,
+    EgressPolicy,
     MicroVMSandbox,
     Sandbox,
     SandboxError,
     SandboxRegistry,
 )
+from apexpilot.agentkit.structured import ResponseFormat, StructuredRunner
 from apexpilot.agentkit.tool import register_tools, tool, validate_arguments
 from apexpilot.gateway.a2a import (
     A2ARole,
@@ -188,6 +198,7 @@ from apexpilot.kernel.policy_rules import DenyAnonymous, RequireScope, TenantMat
 # `Role` 在本文件里已被 agentkit.message 的消息角色占用（Message(role=Role.USER)），
 # 直接 import 会被静默遮蔽：构造能过、行为全错。所以显式改名。
 from apexpilot.kernel.rbac import Role as KernelRole
+from apexpilot.kernel.trace import Tracer
 from apexpilot.modules.app import GROUP_NODE_TYPE, App, AppAgent
 from apexpilot.modules.chat import ChatService
 from apexpilot.modules.connector import (
@@ -199,6 +210,7 @@ from apexpilot.modules.connector import (
     OutboundMessage,
 )
 from apexpilot.modules.knowledge import (
+    BM25Index,
     ChunkingError,
     Document,
     EmptyQueryError,
@@ -206,6 +218,7 @@ from apexpilot.modules.knowledge import (
     MemoryChunkStore,
     chunker_by_name,
     reranker_by_name,
+    rrf_fuse,
 )
 from apexpilot.modules.memory import ExtractionPolicy, MemoryExtractor, MemoryService
 from apexpilot.providers import AnthropicProvider, OpenAICompatibleProvider
@@ -831,6 +844,10 @@ def build(
         tools=(demo_clock,),
         limits=AgentLimits(max_steps=4),
     )
+    # 运行时模型配置（Q-28）：用户从面板把自己的模型接进来，让 /agent/run 真的走它。
+    # 只存进程内存 —— 不落盘（磁盘上留一份明文 key 不可接受）、不回显完整 key、
+    # 不做多租户（一个 demo 进程服务一个人）。空 dict = 未配置 = 走脚本 provider。
+    runtime_model: dict[str, Any] = {}
     # 会话与消息：账本是内存实现，重启即空（生产换一张表，协议只有五个方法）
     chat = ChatService(InMemoryChatStore())
 
@@ -2168,6 +2185,408 @@ def build(
             }
         )
 
+    # ======================================================================
+    # 补齐的 6 项：库内 API 的端点
+    #
+    # 这几项没有 gateway 路由，但面板本来就不是「只能调 gateway」——它要的是
+    # 「能力真的跑过一次」。所以每个端点都在里面把 SDK 的实现真调一遍，
+    # 唯一被替换的外部依赖（授权服务器的 HTTP 一跳）在响应里如实标出。
+    # ======================================================================
+
+    # 默认策略刻意混了四种形态：精确域名+端口、子域通配、CIDR、以及一个
+    # 不会被命中的外部域名。面板上一眼就能看出「哪种写法生效了」。
+    _EGRESS_DEMO_POLICY = {
+        "allow": [
+            {"host": "api.openai.com", "port": 443},
+            {"host": "*.npmjs.org"},
+            {"host": "10.0.0.0/8"},
+        ],
+        "allow_dns": True,
+    }
+    _EGRESS_DEMO_TARGETS = [
+        {"host": "api.openai.com", "port": 443},
+        {"host": "api.openai.com", "port": 80},
+        {"host": "registry.npmjs.org", "port": 443},
+        {"host": "evil.example.com", "port": 443},
+        {"host": "10.1.2.3", "port": 5432},
+    ]
+
+    def sandbox_egress(request: Request) -> Response:
+        """真跑 ``EgressPolicy``：白名单命中 / 未命中 / 通配 / CIDR / 空策略 fail-closed。"""
+        payload = _as_object(request.json())
+        spec = payload.get("policy") or _EGRESS_DEMO_POLICY
+        try:
+            policy = EgressPolicy.from_mapping(spec)
+        except ValueError as exc:
+            # from_mapping 不允许静默忽略坏条目：写错的白名单必须当场报错
+            raise _BadRequest(f"策略格式不对：{exc}") from exc
+
+        targets = payload.get("targets") or _EGRESS_DEMO_TARGETS
+        if not isinstance(targets, list) or not targets:
+            raise _BadRequest("targets 必须是非空列表")
+
+        checked = []
+        for item in targets:
+            if not isinstance(item, Mapping):
+                raise _BadRequest("targets 里每项必须是 {host, port} 对象")
+            host = str(item.get("host") or "").strip()
+            port = item.get("port")
+            if not host:
+                raise _BadRequest("targets 里每项都要有 host")
+            denied: str | None = None
+            try:
+                policy.require(host, port)
+            except EgressDenied as exc:
+                denied = str(exc)
+            checked.append(
+                {
+                    "host": host,
+                    "port": port,
+                    "allowed": policy.allows(host, port),
+                    "require_error": denied,
+                }
+            )
+
+        # 空策略恒为拒绝——这是「安全默认值」的全部意义，值得单列出来看
+        empty = EgressPolicy.deny_all()
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "policy": policy.to_mapping(),
+                "is_empty": policy.is_empty,
+                "checked": checked,
+                "deny_all_probe": {
+                    "host": "api.openai.com",
+                    "allowed": empty.allows("api.openai.com", 443),
+                },
+            }
+        )
+
+    _EMBED_DEMO_TEXTS = ["模型网关", "model gateway", "数据库迁移"]
+
+    def _cosine(left: list[float], right: list[float]) -> float:
+        dot = sum(a * b for a, b in zip(left, right))
+        norm_left = sum(a * a for a in left) ** 0.5
+        norm_right = sum(b * b for b in right) ** 0.5
+        if not norm_left or not norm_right:
+            return 0.0
+        return dot / (norm_left * norm_right)
+
+    async def knowledge_embedding(request: Request) -> Response:
+        """同一批文本两种 provider 的可观测差异：词面 vs 语义。
+
+        **不代用户调外部**：面板一旦依赖某个 key，就变成「没 key 跑不了」。
+        所以这里真跑零依赖实现拿相似度，同时对真语义实现跑它的两条构造期
+        校验——那正是使用者最常踩的两脚坑。
+        """
+        payload = _as_object(request.json())
+        raw_texts = payload.get("texts") or _EMBED_DEMO_TEXTS
+        if not isinstance(raw_texts, list) or len(raw_texts) < 2:
+            raise _BadRequest("texts 至少给两条，否则没法排相似度")
+        texts = [str(item) for item in raw_texts]
+
+        hashing = HashingEmbedding(dim=256)
+        vectors = await hashing.aembed(texts)
+        pairs = [
+            {
+                "left": texts[i],
+                "right": texts[j],
+                "cosine": round(_cosine(vectors[i], vectors[j]), 4),
+            }
+            for i in range(len(texts))
+            for j in range(i + 1, len(texts))
+        ]
+
+        probes = []
+        for label, kwargs in (
+            ("缺 api_key", {"api_key": ""}),
+            ("未知模型且未给 dim", {"api_key": "sk-demo", "model": "mystery-model"}),
+        ):
+            try:
+                OpenAICompatEmbedding(**kwargs)
+                probes.append({"case": label, "ok": True, "error": None})
+            except EmbeddingError as exc:
+                probes.append({"case": label, "ok": False, "error": str(exc)})
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "texts": texts,
+                "hashing": {
+                    "impl": "HashingEmbedding",
+                    "dim": hashing.dim,
+                    "is_semantic": False,
+                    "pairs": pairs,
+                },
+                "openai_compat": {
+                    "impl": "OpenAICompatEmbedding",
+                    "is_semantic": True,
+                    "note": "真语义需要真实 key，面板不代调；这里验证构造期校验",
+                    "probes": probes,
+                },
+            }
+        )
+
+    _HYBRID_DEMO_DOCS = [
+        ("d0", "模型网关负责在多个供应商之间做路由与限流"),
+        ("d1", "model gateway routes traffic across providers"),
+        ("d2", "知识库把文档切块后写入向量索引"),
+        ("d3", "数据库迁移脚本必须先备份再执行"),
+    ]
+
+    async def knowledge_hybrid(request: Request) -> Response:
+        """真跑两路召回（BM25 与余弦），再用 RRF 只合并名次。"""
+        payload = _as_object(request.json())
+        query = str(payload.get("query") or "模型网关限流").strip()
+        if not query:
+            raise _BadRequest("查询不能为空：空查询几乎一定是拼参数出了 bug")
+
+        raw_docs = payload.get("docs")
+        docs = (
+            [(f"d{index}", str(text)) for index, text in enumerate(raw_docs)]
+            if isinstance(raw_docs, list) and raw_docs
+            else _HYBRID_DEMO_DOCS
+        )
+        text_of = dict(docs)
+
+        # 路 1：BM25（IDF + 长度归一），只在词面命中时给分
+        keyword = BM25Index()
+        for doc_id, text in docs:
+            keyword.add(doc_id, text)
+        keyword_rank = keyword.search(query, top_k=len(docs))
+
+        # 路 2：向量余弦。实现是词面级的（零依赖），但排序算法与 BM25 完全不同，
+        # 两路名次天然会不一致——RRF 的必要性就这么看出来了。
+        embeddings = HashingEmbedding(dim=256)
+        query_vector = (await embeddings.aembed([query]))[0]
+        doc_vectors = await embeddings.aembed([text for _, text in docs])
+        vector_rank = sorted(
+            (
+                (doc_id, _cosine(query_vector, vector))
+                for (doc_id, _), vector in zip(docs, doc_vectors)
+            ),
+            key=lambda item: item[1],
+            reverse=True,
+        )
+
+        keyword_ids = [doc_id for doc_id, _ in keyword_rank]
+        vector_ids = [doc_id for doc_id, _ in vector_rank]
+        fused = rrf_fuse([keyword_ids, vector_ids])
+        fused_order = sorted(fused.items(), key=lambda pair: pair[1], reverse=True)
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "query": query,
+                "keyword_channel": {
+                    "size": keyword.size,
+                    "rank": [
+                        {"id": doc_id, "score": round(score, 4)}
+                        for doc_id, score in keyword_rank
+                    ],
+                },
+                "vector_channel": {
+                    "rank": [
+                        {"id": doc_id, "cosine": round(score, 4)}
+                        for doc_id, score in vector_rank
+                    ],
+                },
+                "fused": [
+                    {"id": doc_id, "rrf": round(score, 6), "text": text_of.get(doc_id, "")}
+                    for doc_id, score in fused_order
+                ],
+                "order_changed": keyword_ids != [doc_id for doc_id, _ in fused_order],
+                "note": (
+                    "HybridRetriever 就是这两路 + rrf_fuse 的组装器；"
+                    "这里把三步拆开，便于看见名次怎么变"
+                ),
+            }
+        )
+
+    async def memory_ttl(request: Request) -> Response:
+        """真跑 TTL：写入 → 立刻可见 → 过期不可见 → purge 才真删。
+
+        「不可见」与「已删除」分开是为了排查时能对上账：一次读取顺带删数据，
+        事后就分不清「它本来就不存在」还是「刚刚被清掉了」。
+        """
+        payload = _as_object(request.json())
+        try:
+            ttl = float(payload.get("ttl") or 1.0)
+        except (TypeError, ValueError) as exc:
+            raise _BadRequest("ttl 必须是数字（秒）") from exc
+        if ttl <= 0:
+            raise _BadRequest("ttl 必须为正数：0 或负数会让条目写入即过期")
+        wait = float(payload.get("wait") or max(1.2, ttl + 0.3))
+
+        # 独立的 scope，不与面板上其他记忆面板共享数据
+        scope = MemoryScope("user", f"ttl-demo-{uuid.uuid4().hex[:8]}")
+        kind, key = "demo", "draft"
+        entry = await memory.put(
+            scope, kind, key, {"v": 1}, text="带 TTL 的记忆", ttl=ttl
+        )
+
+        visible_now = memory.get(scope, kind, key) is not None
+        items_before = len(memory.items(scope))
+        await asyncio.sleep(wait)
+        visible_after = memory.get(scope, kind, key) is not None
+        items_after_expiry = len(memory.items(scope))
+        purged = memory.purge_expired(scope)
+        items_after_purge = len(memory.items(scope))
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "scope": {"type": scope.type, "id": scope.id},
+                "ttl_seconds": ttl,
+                "expires_at": entry.expires_at.isoformat() if entry.expires_at else None,
+                "visible_now": visible_now,
+                "items_before": items_before,
+                "waited_seconds": round(wait, 2),
+                "visible_after_expiry": visible_after,
+                "items_after_expiry": items_after_expiry,
+                "purged": purged,
+                "items_after_purge": items_after_purge,
+                "note": "过期后 items 也不再返回它，但记录仍在库里；purge_expired 才物理删",
+            }
+        )
+
+    def agent_trace_sink(request: Request) -> Response:
+        """真跑一次两节点图，让 ``TracingSink`` 把引擎事件配成 span 树。"""
+        tracer = Tracer(app_id="demo.trace")
+        sink = TracingSink(tracer)
+
+        registry = NodeRegistry(app_id="demo.trace")
+
+        def plan_node(config: Any, state: Any) -> dict[str, Any]:
+            return {"plan": ["查文档", "写摘要"]}
+
+        def write_node(config: Any, state: Any) -> dict[str, Any]:
+            return {"draft": "摘要草稿"}
+
+        registry.register(NodeDecl(type="plan", versions=(1,)), plan_node)
+        registry.register(NodeDecl(type="write", versions=(1,)), write_node)
+        graph = GraphSpec(
+            id="demo-trace",
+            nodes=(
+                NodeSpec(id="plan", type="plan"),
+                NodeSpec(id="write", type="write"),
+            ),
+            edges=(EdgeSpec(source="plan", target="write", router=None),),
+            entry="plan",
+        )
+        engine = Engine(graph, registry, RouterRegistry())
+        run_id = f"trace-{uuid.uuid4().hex[:8]}"
+        result = engine.run(run_id=run_id, on_event=sink)
+
+        spans = [
+            {
+                "name": span.name,
+                "span_id": span.span_id,
+                "parent_span_id": span.parent_span_id,
+                "status": span.status,
+                "duration_ms": round(span.duration * 1000, 2),
+            }
+            for span in tracer.spans()
+        ]
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "run_id": run_id,
+                "status": result.status,
+                "path": list(result.path),
+                "state": dict(result.state),
+                "spans": spans,
+                "open_spans": sink.open_spans,
+                "orphan_ends": sink.orphan_ends,
+                "closed_spans": sink.closed_spans,
+                "note": "引擎一行未改：TracingSink 是 EventSink 实现，不注入时零开销",
+            }
+        )
+
+    async def mcp_oauth(request: Request) -> Response:
+        """真跑 PKCE 流程与令牌刷新；**只有 token 端点那一跳**被注入的 transport 顶替。
+
+        面板不可能要求用户先在某家授权服务器注册一个客户端，所以这里用注入的
+        transport 回一个形如授权服务器的响应。PKCE 的 code_challenge 生成、
+        state 拼接、过期判定与自动刷新都是真逻辑——被替换的只有 HTTP 传输。
+        """
+        payload = _as_object(request.json())
+        seen: list[dict[str, Any]] = []
+
+        def fake_transport(
+            url: str, headers: Mapping[str, str], body: bytes, timeout: float
+        ) -> Mapping[str, Any]:
+            form = body.decode("utf-8", errors="replace")
+            is_refresh = "grant_type=refresh_token" in form
+            seen.append({"url": url, "body": form, "refresh": is_refresh})
+            if is_refresh:
+                return {
+                    "access_token": f"refreshed-{len(seen)}",
+                    "expires_in": 3600,
+                    "refresh_token": "refresh-demo",
+                    "scope": "mcp",
+                    "token_type": "Bearer",
+                }
+            return {
+                "access_token": f"access-{len(seen)}",
+                "expires_in": 3600,
+                "refresh_token": "refresh-demo",
+                "scope": "mcp",
+                "token_type": "Bearer",
+            }
+
+        client = OAuthClient(
+            client_id=str(payload.get("client_id") or "demo-client"),
+            authorization_endpoint=str(
+                payload.get("authorization_endpoint") or "https://auth.example.com/authorize"
+            ),
+            token_endpoint=str(
+                payload.get("token_endpoint") or "https://auth.example.com/token"
+            ),
+            redirect_uri=str(payload.get("redirect_uri") or "http://localhost:8080/cb"),
+            scopes=["mcp"],
+            transport=fake_transport,
+        )
+
+        authorization_url, verifier = client.authorization_url(state="demo-state")
+
+        # 错误路径也真跑一次：空 code 换 token 必须被拒，而不是静默拿到一个废令牌
+        missing_code_error: str | None = None
+        try:
+            await client.exchange("", verifier)
+        except OAuthError as exc:
+            missing_code_error = str(exc)
+
+        token = await client.exchange("demo-code", verifier)
+        headers_before = dict(await client.aheaders())
+
+        # 把令牌拨到过期，验证「取头时自动刷新」这条线上真会撞到的路径
+        client.set_token(
+            OAuthToken(
+                access_token=token.access_token,
+                expires_at=time.time() - 10,
+                refresh_token=token.refresh_token,
+            )
+        )
+        headers_after = dict(await client.aheaders())
+        refreshed = client.token
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "authorization_url": authorization_url,
+                "code_verifier": verifier,
+                "missing_code_error": missing_code_error,
+                "authorization_calls": seen,
+                "access_token": token.access_token,
+                "expires_at": token.expires_at,
+                "headers_before_expiry": headers_before,
+                "headers_after_refresh": headers_after,
+                "refreshed_token": refreshed.access_token if refreshed else None,
+                "note": "token 端点的 HTTP 一跳被注入 transport 顶替；PKCE/state/刷新是真逻辑",
+            }
+        )
+
     def plugins_list(request: Request) -> Response:
         """已装上的插件 + 可试装的示例包。"""
         _record(meter, request, ok=True)
@@ -2494,6 +2913,94 @@ def build(
                 ],
             }
         )
+
+    async def agent_structured(request: Request) -> Response:
+        """真跑一次 ``StructuredRunner.ainvoke``：换 payload 看校验结果与走了哪级。"""
+        payload = _as_object(request.json())
+        bad = bool(payload.get("bad"))
+        fact_provider = _FactProvider("demo/structured")
+        fact_provider.payload = {"ok": "不是布尔值"} if bad else {"ok": True}
+        fmt = ResponseFormat(
+            schema={
+                "type": "object",
+                "properties": {"ok": {"type": "boolean"}},
+                "required": ["ok"],
+            },
+            repair_attempts=1,
+        )
+        runner = StructuredRunner(fact_provider, fmt)
+        try:
+            result = await runner.ainvoke([Message.user("给出结构化结论")])
+            _record(meter, request, ok=True)
+            return Response.json({
+                "ok": True,
+                "value": result.value,
+                "via": result.via,
+                "repairs": result.repairs,
+                "calls": fact_provider.calls,
+            })
+        except Exception as exc:  # StructuredOutputError：带原文与错误清单
+            _record(meter, request, ok=False)
+            return Response.json({
+                "ok": False,
+                "error_code": getattr(exc, "code", type(exc).__name__),
+                "errors": list(getattr(exc, "errors", []) or [str(exc)]),
+                "text": getattr(exc, "text", ""),
+                "calls": fact_provider.calls,
+            })
+
+    async def model_cache_demo(request: Request) -> Response:
+        """真跑两次同一请求：第二次命中缓存，看 hits 与 skip_reasons。"""
+        payload = _as_object(request.json())
+        enabled = payload.get("enabled")
+        policy = CachePolicy(
+            enabled=bool(enabled) if enabled is not None else True,
+            temperature_max=0.2,
+        )
+        cached = CachingProvider(_EchoProvider("demo/cache", pieces=2), policy=policy)
+        messages = [Message.user("同一句话，问两次")]
+        outputs = []
+        for _ in range(2):
+            response = await cached.ainvoke(messages)
+            outputs.append(response.message.text)
+        stats = cached.stats.as_dict()
+        _record(meter, request, ok=True)
+        return Response.json({
+            "enabled": policy.enabled,
+            "same_text": outputs[0] == outputs[1],
+            "text": outputs[0],
+            "hits": stats["hits"],
+            "misses": stats["misses"],
+            "skip_reasons": stats["skip_reasons"],
+        })
+
+    async def knowledge_parse_demo(request: Request) -> Response:
+        """真跑一次文档解析：换 filename 看选了哪个解析器、块带什么 locator。"""
+        from apexpilot.modules.knowledge.parsers import default_registry
+
+        payload = _as_object(request.json())
+        filename = str(payload.get("filename") or "guide.md")
+        text = str(payload.get("text") or "# 标题\n\n第一段正文\n\n第二段正文")
+        registry = default_registry()
+        try:
+            parsed = registry.parse(text.encode("utf-8"), filename=filename)
+        except Exception as exc:
+            _record(meter, request, ok=False)
+            return Response.json({
+                "ok": False,
+                "error_code": getattr(exc, "code", type(exc).__name__),
+                "message": str(exc),
+            })
+        _record(meter, request, ok=True)
+        return Response.json({
+            "ok": True,
+            "parser": parsed.parser,
+            "blocks": [
+                {"text": block.text, "locator": dict(block.locator)}
+                for block in parsed.blocks
+            ],
+            "extensions": list(registry.extensions()),
+        })
 
     async def agent_compress(request: Request) -> Response:
         """真跑一次 ``compress_history``：改 ``turns`` 看压了几条，连点两次看缓存命中。"""
@@ -3154,6 +3661,137 @@ def build(
             }
         )
 
+    # ------------------------------------------------------ 运行时模型配置（Q-28）
+    #
+    # 为什么需要这一段：/model/*/probe 只做装配自检（不发真实请求），而 /agent/run
+    # 一直跑脚本 provider。结果是「用户在面板填了自己的模型，方案里却还在回显」——
+    # 配置和执行是断的。这里把那段接上。
+    #
+    # 刻意不做的：
+    #   - 不落盘：写进文件等于在磁盘上留一份明文 key，而这只是个 demo。
+    #   - 不回显：GET 只给后四位，避免截图、日志、复制粘贴造成二次泄露。
+    #   - 不做多租户：配置是进程级的，一个 demo 进程服务一个人。
+    #   - 不做「失败兜底成脚本」：配了真模型却静默回退，会让人以为配好了。
+    #   - 一旦把 demo_server 暴露到公网，任何人都能改这个配置并烧你的额度。
+
+    def _key_hint(key: str) -> str:
+        """只留后四位；短 key 全遮，避免「后四位就是全文」的假脱敏。"""
+        return f"***{key[-4:]}" if len(key) > 8 else "***"
+
+    def _provider_from(config: Mapping[str, Any]) -> BaseModelProvider:
+        """按配置造**真** provider。不传 transport 就是真发 HTTP —— 这正是目的。"""
+        if config["kind"] == "anthropic":
+            return AnthropicProvider(
+                api_key=config["api_key"],
+                model=config["model"],
+                base_url=config["base_url"],
+                vendor=config["vendor"],
+                max_tokens=config["max_tokens"],
+                timeout=config["timeout"],
+            )
+        return OpenAICompatibleProvider(
+            api_key=config["api_key"],
+            model=config["model"],
+            base_url=config["base_url"],
+            vendor=config["vendor"],
+            timeout=config["timeout"],
+        )
+
+    def _model_config_payload() -> dict[str, Any]:
+        if not runtime_model:
+            return {
+                "configured": False,
+                "provider": "scripted",
+                "note": "未配置：/agent/run 走 demo 脚本 provider（回显 + 固定 usage）",
+            }
+        return {
+            "configured": True,
+            "provider": f"real:{runtime_model['vendor']}:{runtime_model['model']}",
+            "kind": runtime_model["kind"],
+            "vendor": runtime_model["vendor"],
+            "model": runtime_model["model"],
+            "base_url": runtime_model["base_url"],
+            "max_tokens": runtime_model["max_tokens"],
+            "timeout": runtime_model["timeout"],
+            "key_hint": _key_hint(runtime_model["api_key"]),
+            "note": "配置只在进程内存：重启 demo_server 即回到脚本 provider",
+        }
+
+    def model_config_get(request: Request) -> Response:
+        gateway.require_scope(request.principal, "chat")
+        return Response.json(_model_config_payload())
+
+    def model_config_set(request: Request) -> Response:
+        gateway.require_scope(request.principal, "chat")
+        payload = _as_object(request.json())
+        kind = str(payload.get("kind") or "openai-compat").strip()
+        if kind not in ("openai-compat", "anthropic"):
+            raise _BadRequest(f"kind 只支持 openai-compat / anthropic，收到 {kind!r}")
+        api_key = str(payload.get("api_key") or "").strip()
+        if not api_key:
+            raise _BadRequest("api_key 不能为空：不填没法真调；要清除配置请用 DELETE")
+        model = str(payload.get("model") or "").strip()
+        if not model:
+            raise _BadRequest("model 不能为空：它就是发给端点的 model 字段")
+        base_url = str(payload.get("base_url") or "").strip()
+        if not base_url.startswith(("http://", "https://")):
+            raise _BadRequest("base_url 必须带 http:// 或 https:// 前缀")
+        vendor = str(
+            payload.get("vendor") or ("anthropic" if kind == "anthropic" else "openai-compat")
+        ).strip()
+        # 超时上限是刻意的：180s 默认值会让面板一直转圈，用户以为卡死了
+        raw_timeout = payload.get("timeout")
+        timeout = 30.0 if raw_timeout in (None, "") else float(raw_timeout)
+        if not 0.5 <= timeout <= 300:
+            raise _BadRequest("timeout 必须在 0.5–300 秒之间")
+        raw_max = payload.get("max_tokens")
+        max_tokens = 4096 if raw_max in (None, "") else int(raw_max)
+        if max_tokens < 1:
+            raise _BadRequest("max_tokens 必须是正整数")
+
+        config = {
+            "kind": kind,
+            "vendor": vendor,
+            "model": model,
+            "base_url": base_url,
+            "api_key": api_key,
+            "timeout": timeout,
+            "max_tokens": max_tokens,
+        }
+        # 先装配一次再存：参数不合法当场报，而不是等用户点「跑方案」才炸
+        provider = _provider_from(config)
+        runtime_model.clear()
+        runtime_model.update(config)
+        _record(meter, request, ok=True)
+        capabilities = provider.capabilities
+        return Response.json(
+            {
+                "configured": True,
+                "provider": f"real:{vendor}:{model}",
+                "model_id": provider.model_id,
+                "capabilities": {
+                    "supports_tools": capabilities.supports_tools,
+                    "supports_streaming": capabilities.supports_streaming,
+                    "supports_vision": capabilities.supports_vision,
+                },
+                "key_hint": _key_hint(api_key),
+                "note": "已生效：/agent/run 现在走真 provider；重启 demo_server 即失效",
+            }
+        )
+
+    def model_config_clear(request: Request) -> Response:
+        gateway.require_scope(request.principal, "chat")
+        had = bool(runtime_model)
+        runtime_model.clear()
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "cleared": had,
+                "provider": "scripted",
+                "note": "已回到脚本 provider" if had else "本来就没配置",
+            }
+        )
+
     # ------------------------------------------------------------ 单 Agent 运行
     #
     # 与 /model/invoke 的区别：这里走完整执行链——模型发起工具调用、Agent 解析并执行、
@@ -3172,7 +3810,42 @@ def build(
                 raise _BadRequest(f"max_steps 必须是正整数，收到 {limit!r}")
             # 只改本次预算，不动共享实例：面板点一次不该影响下一次
             agent = replace(agent_demo, limits=AgentLimits(max_steps=limit))
-        result = await agent.run([Message.user(text)])
+
+        # 配了真模型就走真模型，没配才用脚本。provider 字段必须如实报——否则
+        # 「配了没生效」会一直藏着，而那正是这个端点以前的问题。
+        if runtime_model:
+            provider_label = f"real:{runtime_model['vendor']}:{runtime_model['model']}"
+            # 真模型的指令要中性：原来那句「先用 demo.clock 查时间」是为脚本 provider
+            # 写死的编排，套到真模型上会变成「不管问什么都要先调工具」。
+            agent = replace(
+                agent,
+                model=_provider_from(runtime_model),
+                instructions="你是 demo 智能体：用一句话回答用户。需要当前时间就调用 demo.clock。",
+            )
+            note = "模型是你配置的真 provider：链路真跑，回复内容来自你的模型"
+        else:
+            provider_label = "scripted"
+            note = "模型是 demo 的假供应商：先发起一次工具调用，再据结果作答"
+
+        try:
+            result = await agent.run([Message.user(text)])
+        except Exception as exc:
+            if not runtime_model:
+                raise
+            # 真模型的失败原样告诉调用方（401 / 超时 / 模型不存在），不兜底成脚本：
+            # 静默回退会让人以为配好了，其实一次都没通。
+            _record(meter, request, ok=False)
+            return Response.json(
+                {
+                    "provider": provider_label,
+                    "error": {
+                        "code": "MODEL_UPSTREAM",
+                        "message": f"真模型调用失败：{type(exc).__name__}: {exc}",
+                    },
+                    "note": "这是上游（你的端点）的错误，不是 demo 链路的问题；改配置后重试",
+                },
+                status=502,
+            )
         _record(meter, request, ok=True)
         return Response.json(
             {
@@ -3207,7 +3880,8 @@ def build(
                     }
                     for event in result.events
                 ],
-                "note": "模型是 demo 的假供应商：先发起一次工具调用，再据结果作答",
+                "provider": provider_label,
+                "note": note,
             }
         )
 
@@ -3448,6 +4122,43 @@ def build(
         _record(meter, request, ok=True)
         return Response.json({"event": event.as_dict(), "dropped": audit.dropped})
 
+    # 公开演示模式（APEX_DEMO_READONLY=1）：有副作用的端点一律返回 403 说明。
+    #
+    # 这些端点本地开发要能点（面板就靠它们演示），所以用环境变量控制：
+    # 不设该变量时行为与以前完全一致，本地与 CI 零影响。
+    #
+    # 为什么必须在线上关掉：``/plugins/load`` 能加载任意 Python 包（等于远程代码执行），
+    # ``/sandbox/probe`` 与 ``/mcp/client/probe`` 会拉子进程，``/model/config`` 会改全局
+    # 模型配置。演示站是公网可访问的，这几个入口不能开。
+    readonly_demo = (os.environ.get("APEX_DEMO_READONLY") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+    def _readonly(name: str) -> Any:
+        """把一个有副作用的 handler 换成说明性的 403。
+
+        返回 JSON 而不是让 nginx 拦：面板要能把「为什么不行」展示给人看，
+        而不是一句看不出原因的 403 页面。
+        """
+
+        def denied(request: Request) -> Response:
+            return Response.json(
+                {
+                    "error": {
+                        "code": "readonly_demo",
+                        "message": (
+                            f"在线演示禁用了「{name}」：它会起子进程、加载代码或改动全局状态。"
+                            "要看完整效果，请本地运行 `cd sdk && python -m demo_server`"
+                        ),
+                    }
+                },
+                status=403,
+            )
+
+        return denied
+
     router.get("/healthz", healthz)
     # 中间件：这两个端点专门用来演示统一响应与幂等（真实走过整条链）
     router.get("/mw/unified", mw_unified)
@@ -3461,7 +4172,10 @@ def build(
     router.post("/model/governed", model_governed)
     router.post("/model/openai-compat/probe", model_openai_compat_probe)
     router.post("/model/anthropic/probe", model_anthropic_probe)
-    router.post("/mcp/client/probe", mcp_client_probe)
+    router.post(
+        "/mcp/client/probe",
+        _readonly("MCP 客户端探针（起子进程）") if readonly_demo else mcp_client_probe,
+    )
     router.post("/model/stream", model_stream)
     router.post("/model/stream/sse", model_stream_sse)
     router.get("/model/quota", model_quota)
@@ -3479,7 +4193,11 @@ def build(
     router.post("/memory/recall", memory_recall)
     # Router 只给 get/post 便捷方法，其余方法走 add——为 DELETE 加个便捷方法
     # 只服务一个调用点，不值得往公开 API 里塞
-    router.add("DELETE", "/memory/{kind}/{key}", memory_forget)
+    router.add(
+        "DELETE",
+        "/memory/{kind}/{key}",
+        _readonly("记忆删除（多人共用同一份演示数据）") if readonly_demo else memory_forget,
+    )
     router.get("/memory/extract/state", memory_extract_state)
     router.post("/memory/extract", memory_extract)
     router.post("/policy/check", policy_check)
@@ -3489,16 +4207,34 @@ def build(
     router.get("/policy/tenant", policy_tenant)
     # 沙箱：能力矩阵（GET，无副作用）+ 实测跨进程（POST）
     router.get("/sandbox", sandboxes_capabilities)
-    router.post("/sandbox/probe", sandbox_probe)
+    router.post("/sandbox/probe", _readonly("沙箱跳进程实测") if readonly_demo else sandbox_probe)
+    # 补齐的 6 项：都是库内 API，没有 gateway 路由；这里是试验台的面板入口
+    router.post("/sandbox/egress", sandbox_egress)
+    router.post("/knowledge/embedding", knowledge_embedding)
+    router.post("/knowledge/hybrid", knowledge_hybrid)
+    router.post("/memory/ttl", memory_ttl)
+    router.post("/agent/trace-sink", agent_trace_sink)
+    router.post("/mcp/oauth", mcp_oauth)
     # 插件：列表（已装 + 示例）+ 真实装配（预检 + 回滚）
     router.get("/plugins", plugins_list)
-    router.post("/plugins/load", plugins_load)
+    router.post(
+        "/plugins/load",
+        _readonly("插件安装（可执行任意代码）") if readonly_demo else plugins_load,
+    )
     router.get("/admin/panel", admin_panel)
     # 会话池：统计（GET 无副作用）+ 借一条（看复用）+ 并发借 n 条（看上限）
     router.get("/session/stats", session_stats)
     router.post("/session/borrow", session_borrow)
     router.post("/session/burst", session_burst)
     # 上下文压缩：真跑 compress_history（含降级与缓存）
+    # 运行时模型配置：让 /agent/run 走用户自己的模型（进程内存，重启即失效）
+    router.get("/model/config", model_config_get)
+    router.post("/model/config", _readonly("模型配置写入") if readonly_demo else model_config_set)
+    router.add(
+        "DELETE",
+        "/model/config",
+        _readonly("模型配置清除") if readonly_demo else model_config_clear,
+    )
     router.post("/agent/run", agent_run)
     router.get("/chat/conversations", chat_conversations)
     router.post("/chat/conversations", chat_create)
@@ -3507,6 +4243,10 @@ def build(
     router.post("/agent/compress", agent_compress)
     # 上下文组装：真跑 ContextAssembler.build，调小 budget 看谁被丢
     router.post("/context/assemble", context_assemble)
+    # 三项纯库能力的真实端点：结构化输出 / 响应缓存 / 文档解析
+    router.post("/agent/structured", agent_structured)
+    router.post("/model/cache", model_cache_demo)
+    router.post("/knowledge/parse", knowledge_parse_demo)
     # 执行取消（Q-19）：真跑三节点图，取消后看 cancelled + 检查点 + 审计
     router.post("/run/cancel-demo", run_cancel_demo)
     # 检索式注入：真跑 recall_relevant（换个 query 命中另一条）

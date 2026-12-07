@@ -53,6 +53,7 @@ def main() -> None:
     print('                     -d \'{"sub":"alice","scopes":["chat","admin"]}\'')
     print("  查身份      curl -s localhost:8000/auth/whoami -H 'authorization: Bearer <token>'")
     print("  查用量      curl -s localhost:8000/usage -H 'authorization: Bearer <token>'")
+    print("  模型配置    GET/POST/DELETE /model/config（接自己的模型；不配则脚本 provider）")
     print(f"  知识库      预置 {seeded} 块；POST /knowledge/search 可检索")
     print("  MCP         POST /mcp（Streamable）· GET /sse + POST /messages（旧版）")
     print(

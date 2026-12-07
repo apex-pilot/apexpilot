@@ -1,0 +1,66 @@
+feature: kernel.metrics
+title: 指标聚合与埋点钩子
+module: kernel
+status: stable
+
+description:
+  what: 进程内 counter / gauge / timer 聚合器，11 个标准指标名，通过 set_metrics_hook(observer) 把样本交给宿主；未设钩子时热路径只判一次 None，不建字典、不取时钟。
+  why: 观测数据要在「SDK 侧统一命名」和「宿主侧选 exporter」之间切开。两边都做一遍，最终会得到两套名字对不上的指标——出了问题连不上同一条时间线。而默认开着的聚合器会拖慢嵌入式形态，所以未设钩子必须是零开销。
+  notDoing: 不做 exporter（Prometheus / OTel / statsd 一律留在宿主）；不做指标存储、查询接口、告警阈值；不做后台 flush 线程（一进程多实例时会重复上报）。
+
+usage:
+  sdk: |
+    from apexpilot.kernel import MetricsRegistry
+    from apexpilot.kernel.metrics import API_LATENCY, LLM_TOKENS
+
+    metrics = MetricsRegistry()
+    metrics.set_hook(lambda sample: print(sample.as_dict()))   # 你的 exporter 写在这里
+
+    metrics.counter(LLM_TOKENS, 128, route="smart", kind="in")
+    with metrics.timer(API_LATENCY, route="/chat", status="200"):
+        ...
+  http: |
+    # GET  /metrics/state   → {enabled, dropped, standard[], samples[]}
+    # POST /metrics/hook    → {"enabled": true|false}
+    # POST /metrics/record  → {"name": "llm_tokens", "value": 1}
+    curl -s -X POST http://127.0.0.1:8000/metrics/hook -d '{"enabled":true}'
+
+inputs:
+  - name: enabled
+    type: boolean
+    required: false
+    description: 是否挂上钩子。关掉之后 record 仍然成功，但样本不再增长（这就是零开销的验证方式）
+    example: "true"
+  - name: name
+    type: string
+    required: false
+    description: 指标名，取自 METRIC_NAMES
+    example: llm_tokens
+  - name: value
+    type: number
+    required: false
+    description: 本次累加值
+    example: "128"
+
+outputs:
+  - name: samples
+    type: MetricSample[]
+    description: 当前聚合值（未设钩子时恒为空数组）
+  - name: dropped
+    type: number
+    description: 钩子抛异常丢掉的样本数
+
+errors:
+  - code: SAMPLE_RATE_INVALID
+    message: sample_rate 必须在 (0, 1] 区间
+    trigger: MetricsRegistry(sample_rate=0)
+  - code: MAX_LABEL_VALUES_INVALID
+    message: max_label_values 必须 >= 1
+    trigger: MetricsRegistry(max_label_values=0)
+
+tester:
+  type: form
+  preset: kernel.metrics
+
+related:
+  - kernel.audit

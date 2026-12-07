@@ -1,0 +1,128 @@
+feature: agentkit.recall
+title: 检索式注入（按 query 捞原话）
+module: agentkit
+status: stable
+
+description:
+  what: 从早期历史里按 query 捞出最相关的几条**原话**，拼成一条可插入的消息（带「【相关历史片段】」前缀）。默认用字符 bigram 覆盖率打分，零依赖；要向量相似度就注入自己的 `scorer`。
+  why: 压缩解决「放不下」，注入解决「压掉了但还想要」。摘要留结论、丢原话，而后续问题常常正好要某一句原话（「你上次说的保留策略具体是什么」）。只做压缩的话，模型只看到「用户提过保留策略」，却看不到「保留 90 天」——而那个数字恰好就是被追问的东西。另一个容易忽略的点是**别重复注入**：最近几条本来就在上下文里，再捞一遍只是白烧 token。
+  notDoing: 不内置向量库或远程 embedding（历史是几十条的量级，线性打分足够；为此拉基建会把「可嵌入」变成「必须带基建」——要向量就注入 `scorer`）；不检索最近窗口内的消息（那是重复 token）；不截断超出预算的片段（半句话比没有更糟，模型会把它当完整事实读）；不改调用方的 `history`，也不替调用方决定插在哪儿。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit import Message, recall_relevant
+
+    history = [
+        Message.user("合规要求：审计日志保留 90 天，不能短。"),
+        Message.assistant("已记录：审计日志保留 90 天。"),
+        Message.user("性能目标：压测跑满 200 并发。"),
+        Message.user("刚才说的日志要求是什么来着？"),   # 最近一条，不参与检索
+    ]
+
+    result = recall_relevant(
+        history,
+        "审计日志要保留多久",
+        top_k=3,          # 最多注入几条
+        min_score=0.2,    # 低于这个分不注入（没命中是正常结果）
+        max_chars=600,    # 预算；放不下的整条跳过，不截断
+        keep_recent=1,    # 最近 1 条视为已在窗口内，不重复注入
+    )
+
+    print(result.message.text if result.message else None)
+    # 【相关历史片段】
+    # 以下是更早对话里与当前问题相关的原话（不是摘要）：
+    # - [user] 合规要求：审计日志保留 90 天，不能短。
+    # - [assistant] 已记录：审计日志保留 90 天。
+    print(result.hits[0].index, round(result.hits[0].score, 2))   # 0 0.71
+
+    # 用法就是「拿到 message 自己插」——通常插在摘要之后、最近消息之前：
+    # messages = [*messages[:1], result.message, *messages[1:]] if result.message else messages
+
+    # 要向量相似度：注入自己的打分器（返回 0..1），SDK 不因此背上基建依赖
+    # result = recall_relevant(history, query, scorer=my_embedding_scorer)
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # demo 的历史是编好的 6 轮（每轮内容不同），所以「挑得准」看得出来
+    curl -s -X POST localhost:8000/agent/recall -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"query":"审计日志保留多久"}'
+    # => {"query":"审计日志保留多久","injected":2,"scanned":10,
+    #     "hits":[{"index":2,"role":"user","score":0.714,"text":"合规要求：审计日志保留 90 天，不能短。"},
+    #             {"index":3,"role":"assistant","score":0.714,"text":"已记录：审计日志保留 90 天。"}],
+    #     "message":"【相关历史片段】\n以下是更早对话里…","note":"命中 2 条 / 扫描 10 条（最近 2 条不参与）"}
+
+    # 换个 query：命中的是**另一条**（这才叫检索，不是「取最近 N 条」）
+    curl -s -X POST localhost:8000/agent/recall -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"query":"压测的并发目标是多少"}'
+    # => {"injected":1,"hits":[{"index":4,...,"text":"性能目标：压测跑满 200 并发，P99 小于 800ms。"}],...}
+
+    # 无关的 query：不注入（injected=0，message=null）——这是正常结果，不是错误
+    curl -s -X POST localhost:8000/agent/recall -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"query":"今天晚上吃什么"}'
+
+inputs:
+  - name: query
+    type: string
+    required: true
+    description: 当前问题。空值直接拒绝——空 query 去检索只会捞回一堆噪声
+    example: 审计日志保留多久
+  - name: turns
+    type: integer
+    required: false
+    description: demo 用几轮历史（每轮 user + assistant，默认 6 轮 = 12 条）
+    example: 6
+  - name: top_k
+    type: integer
+    required: false
+    description: 最多注入几条（默认 3）
+    example: 3
+  - name: min_score
+    type: number
+    required: false
+    description: 相关度阈值 0..1（默认 0.2）。调高到 0.9 可以看到「一条都不注入」
+    example: 0.2
+  - name: keep_recent
+    type: integer
+    required: false
+    description: 最近这么多条视为已在窗口内，不参与检索（默认 2）
+    example: 2
+  - name: max_chars
+    type: integer
+    required: false
+    description: 注入内容的字符预算（默认 600）。调小能看到「超预算整条跳过」
+    example: 600
+
+outputs:
+  - name: scanned
+    type: integer
+    description: 参与打分的条数（历史总数减去最近窗口）
+  - name: injected
+    type: integer
+    description: 实际注入的条数。为 0 表示没命中或不值得注入
+  - name: message
+    type: string
+    description: 拼好的注入消息（带「【相关历史片段】」前缀）；没命中时为 null
+  - name: hits
+    type: array<object>
+    description: 命中的片段，含 index（原始历史下标）、role、score、text
+  - name: note
+    type: string
+    description: 为什么没注入 / 命中了多少——降级时也写在这里
+
+errors:
+  - code: HTTP_400
+    message: query 为空 / min_score 不在 0..1 / top_k 等参数越界
+    trigger: 把 query 留空后运行
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉试验台登录态后运行
+
+tester:
+  type: form
+  preset: agentkit.recall
+
+related:
+  - agentkit.compress

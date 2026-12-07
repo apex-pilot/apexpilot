@@ -1,0 +1,125 @@
+feature: agentkit.compress
+title: 上下文压缩（失败降级）
+module: agentkit
+status: stable
+
+description:
+  what: 历史超过阈值时，把最早的一段对话压成**一条摘要**再发给模型；最近几条保留原文。摘要失败（超时 / 供应商 500 / 返回空）一律降级为截断，调用方永远拿到一个可用的历史。
+  why: 只做硬截断的代价不报错——早期说过的约束被悄悄丢掉，表现成「模型突然不遵守一开始的要求」。这类故障最难查：对话看起来完全正常。而压缩本身要多一次模型调用，所以它必须**可关、可降级、不改调用方数据**，否则等于用一个新失败点换掉一个旧问题。
+  notDoing: 不做检索式注入（按 query 捞相关**原话**是另一件事，见 `agentkit.recall`）；不改调用方的 `history`（摘要不可逆，同一份历史可能被重试/换模型各用一遍）；不把摘要写成 system 消息（很多中转只允许第一条是 system，中途插会被静默丢弃——那比报错更糟）。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.agentkit import BaseModelProvider, Message, ModelChunk
+    from apexpilot.agentkit.compress import compress_history
+
+
+    class StubSummary(BaseModelProvider):
+        """演示用摘要供应商。真实项目里换成你的模型适配器。"""
+
+        @property
+        def model_id(self) -> str:
+            return "demo/summarizer"
+
+        async def _astream(self, messages, *, tools=(), **options):
+            yield ModelChunk(delta_text="用户要求按方案 A 推进，审计日志保留。", finish_reason="stop")
+
+
+    history = []
+    for i in range(1, 9):
+        history.append(Message.user(f"第 {i} 轮：继续按方案 A，审计日志必须保留。"))
+        history.append(Message.assistant(f"已处理第 {i} 轮。"))
+
+    result = asyncio.run(
+        compress_history(
+            history,
+            model=StubSummary(),
+            threshold=6,      # 超过 6 条才压
+            keep_recent=2,    # 最近 2 条保留原文
+            timeout=1.0,      # 摘要调用超时即降级
+        )
+    )
+
+    print(len(history), len(result.messages), result.summarized)
+    # 16 3 14 —— 14 条压成 1 条摘要，最近 2 条原文保留
+    print(result.messages[0].text.split("\n")[0], result.used_model)
+    # 【早期对话摘要】 True
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/agent/compress -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"turns":8,"threshold":6,"keep_recent":2}'
+    # => {"before":16,"after":3,"summarized":14,"used_model":true,"cached":false,
+    #     "model_calls":1,"note":"","summary":"【早期对话摘要】\n用户先后提出 7 条要求；…"}
+
+    # 再点一次（同样的输入）：命中缓存，不再调模型
+    # => {..., "used_model":false, "cached":true, "model_calls":0}
+
+inputs:
+  - name: turns
+    type: integer
+    required: false
+    description: 造几轮对话（每轮 user + assistant 两条），默认 8
+    example: 8
+  - name: threshold
+    type: integer
+    required: false
+    description: 超过这么多条才压，默认 6
+    example: 6
+  - name: keep_recent
+    type: integer
+    required: false
+    description: 最近多少条保留原文，必须小于 threshold，默认 2
+    example: 2
+  - name: fail
+    type: boolean
+    required: false
+    description: 勾选后让摘要供应商抛错，用来看「降级到截断」。勾选时**不走缓存**，否则先成功一次就会命中缓存、永远看不到降级
+    example: false
+
+outputs:
+  - name: before
+    type: integer
+    description: 压缩前的消息条数
+  - name: after
+    type: integer
+    description: 压缩后的消息条数（含那 1 条摘要）
+  - name: summarized
+    type: integer
+    description: 被压成摘要的原始消息条数；降级时为 0
+  - name: used_model
+    type: boolean
+    description: 这次是否真的调了模型（缓存命中时为 false）
+  - name: cached
+    type: boolean
+    description: 是否命中摘要缓存
+  - name: model_calls
+    type: integer
+    description: 本次新增的模型调用次数
+  - name: summary
+    type: string
+    description: 摘要正文，带「【早期对话摘要】」前缀；降级时为 null
+  - name: note
+    type: string
+    description: 为什么没压 / 为什么降级（面板上最该看的一栏）
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉试验台登录态后点击运行
+  - code: HTTP_400
+    message: keep_recent 不小于 threshold（那样永远不会触发压缩）
+    trigger: 把 threshold 填成 2、keep_recent 填成 2
+
+tester:
+  type: form
+  preset: agentkit.compress
+
+related:
+  - agentkit.agent-run
+  - agentkit.recall

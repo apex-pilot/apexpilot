@@ -1,0 +1,78 @@
+feature: gateway.middleware-chain
+title: 中间件链（10 层固定序）
+module: gateway
+status: stable
+
+description:
+  what: >-
+    十条槽位按 ADR-008 固定顺序装配：Trace / SubdomainPreview（留槽）/ CORS / Idempotency / Identity / TenantContext / QuotaMeter / RateLimit / Audit / UnifiedResponse。没装的槽位直接跳过，装了的层顺序不可能被传入顺序改掉。
+  why: >-
+    顺序错了**不会报错**，只会让结果悄悄变样——限流排到认证前面就拿不到 subject、只能按 IP 限（刷新 token 即绕过）；统一响应排到最内就包不住外层的 401/429。这类问题在联调时表现为"有的接口对、有的接口不对"，比缺功能难查一个量级。所以本项把「层序」与「执行序」分开表达并各有测试：LAYER_ORDER 是文档里的逻辑顺序，execution_order 把 UnifiedResponse 提到最前——语义最内、实现最外，两者关系只在一处表达。
+  notDoing: >-
+    不实现 SubdomainPreview（旧系统的子域名预览特性，留槽由宿主注入，SDK 不猜业务）；不做跨进程幂等（进程内表，多副本换 Redis 是宿主的事）；不在中间件里做业务判定（权限规则、配额口径都由 kernel 给）。
+
+usage:
+  sdk: |
+    from apexpilot.adapters.http import build_default_chain, create_asgi_app
+
+    base = create_asgi_app(router=router, auth=gateway, public_paths={"/healthz"})
+    app = build_default_chain(
+        base,
+        auth=gateway,                      # 装 Identity 层
+        public_paths={"/healthz"},         # Identity 放行的路径
+        cors_origins=("http://localhost:5174",),
+        unified_paths={"/mw/unified"},     # 只对显式点名的路径改响应体
+    )
+
+    print([layer.value for layer in app.layers()])   # 逻辑序
+    # ['trace_context', 'cors', 'idempotency', 'identity',
+    #  'tenant_context', 'audit', 'unified_response']
+    print([layer.value for layer in app.order()])    # 执行序（统一响应在最前）
+    # ['unified_response', 'trace_context', 'cors', 'idempotency', ...]
+
+    # 装配期就会拒的三种错：同一层装两次、整不出名字的层、
+    # Identity 与 RateLimit 共用同一个 RateLimiter（一个请求扣两次额度）
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s localhost:8000/mw/chain -H "authorization: Bearer $TOKEN"
+    # => {"declared":["trace_context","subdomain_preview","cors","idempotency",
+    #                 "identity","tenant_context","quota_meter","rate_limit",
+    #                 "audit","unified_response"],
+    #     "layers":["trace_context","idempotency","audit","unified_response"],
+    #     "order":["unified_response","trace_context","idempotency","audit"]}
+
+    # declared 是架构声明的 10 层（永不随装配变化），layers 是本宿主真装了的，
+    # order 是实际执行顺序。三者一起看才分得清「没装」和「装错序」。
+
+inputs: []
+
+outputs:
+  - name: declared
+    type: array
+    description: 架构声明的 10 层（逻辑序），不随装配变化
+  - name: layers
+    type: array
+    description: 本宿主实际装配的层，按逻辑序
+  - name: order
+    type: array
+    description: 实际执行顺序。UnifiedResponse 恒在最前（语义最内 = 实现最外）
+
+errors:
+  - code: layering_conflict
+    message: 同一层装两次 / 认不出的层 / Identity 与 RateLimit 共用限流器
+    trigger: 装配期抛 ValueError，不会拖到运行期才发现
+  - code: HTTP_401
+    message: 未携带凭证（Identity 层拦下，且该响应本身也被统一响应包装）
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: middleware.chain
+
+related:
+  - gateway.unified-response
+  - gateway.idempotency

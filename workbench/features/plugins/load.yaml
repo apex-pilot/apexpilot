@@ -1,0 +1,100 @@
+feature: plugins.load
+title: 装插件
+module: plugins
+status: stable
+
+description:
+  what: 真实装配一个插件包，返回是否成功；失败时给出卡在哪一步、为什么、怎么改。
+  why: 装配最容易出的问题是**留下半成品**——register 注册了工具后崩，工具进了注册表但 manifest 不在；或者反过来。这种状态不报错，只是行为诡异（工具能调但模块查不到）。所以加载器做成事务：所有能预检的（ABI、重名、命名空间、依赖）都在调用插件代码之前判完，剩下的用装配前后的快照整批回滚。面板把 stage 摊出来正是为了区分「没配」和「配错了」——只说「加载失败」，运维不知道该改 abi 还是改代码。
+  notDoing: 不自动扫描目录（装配期代码持有 AppContext 全权，发现来源必须显式声明）；不接管依赖安装（缺包就报缺哪个，不自己 pip install）；不做热卸载；不校验插件工具的行为对不对（那是测试的事）。
+
+usage:
+  sdk: |
+    from apexpilot.kernel import PluginLoader, Settings, create_app
+
+    app = create_app(Settings(app_name="demo").validate())
+    loader = PluginLoader(app)
+
+    report = loader.load("my_plugin")
+    if report.ok:
+        print("装上了", report.module_id, report.tools)
+    else:
+        # stage 告诉你卡在预检的哪一步：import / contract / manifest / abi /
+        # duplicate / namespace / dependency / register / verify
+        print("拒载于", report.stage, "：", report.reason)
+        print("怎么改：", report.remedy)
+
+    # 批量装时一个失败不影响其它，逐个看结果
+    for item in loader.load_all(["plugin_a", "plugin_b"]):
+        print(item.package, item.ok, item.stage)
+
+    # 失败的插件不会留下任何痕迹——这是事务的承诺
+    print([m.id for m in app.ctx.modules.all_manifests()])
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # 合格插件
+    curl -s -X POST localhost:8000/plugins/load \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"package":"demo_plugins.hello"}'
+    # => {"ok":true,"module_id":"demo_hello","tools":["module_demo_hello__greet"],...}
+
+    # ABI 不兼容：注意 HTTP 仍是 200，失败在 body 里
+    curl -s -X POST localhost:8000/plugins/load \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"package":"demo_plugins.too_new"}'
+    # => {"ok":false,"stage":"abi","reason":"插件使用了宿主 99.x 才提供的接口",
+    #      "remedy":"升级宿主到 ABI 99.x，或安装该插件面向 ABI 1.x 的版本"}
+
+inputs:
+  - name: package
+    type: string
+    required: true
+    description: 插件包名（import 名）。demo 可用 demo_plugins.hello / demo_plugins.too_new 对比两种结果
+    example: demo_plugins.hello
+
+outputs:
+  - name: ok
+    type: boolean
+    description: 是否真正装配完成（manifest 与全部工具都已登记）
+  - name: stage
+    type: enum(import|contract|manifest|abi|duplicate|namespace|dependency|register|verify)
+    description: 失败时卡在预检的哪一步；成功时为 null
+  - name: reason
+    type: string
+    description: 具体原因。abi 阶段会写出插件要的版本与宿主版本
+  - name: remedy
+    type: string
+    description: 怎么改。没有它，这条失败信息只能用来叹气
+  - name: tools
+    type: array
+    description: 成功时装上的工具扁平名
+  - name: duration_ms
+    type: float
+    description: 加载耗时（含 import 与 register）
+
+errors:
+  - code: PLUGIN_abi
+    message: ABI 不兼容被拒
+    trigger: package 填 demo_plugins.too_new
+  - code: PLUGIN_duplicate
+    message: 同一个插件重复装配
+    trigger: 连续两次装 demo_plugins.hello
+  - code: PLUGIN_import
+    message: 包不存在或导入失败
+    trigger: package 填一个不存在的包名
+  - code: PLUGIN_register
+    message: 插件的 register() 抛异常，已回滚
+    trigger: 插件代码在注册一半时抛错（SDK 测试里覆盖，面板不演示）
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: plugins.load
+
+related:
+  - plugins.list

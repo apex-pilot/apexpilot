@@ -1,0 +1,77 @@
+feature: event.stats
+title: 网关统计
+module: event
+status: stable
+
+description:
+  what: 读事件网关的累计计数：订阅者数、已投递、观测类丢弃、领域类断开、白名单拒绝，以及 `replay` 是否可用。
+  why: 「有没有人在听」与「谁掉队了」只能靠计数看。两种配置错都会先出现在这里：`delivered` 一直涨而 `subscribers` 是 0，说明**有人在推、没人在听**（渲染端断了但业务还在干活）；`overflowed` 涨说明订阅者消费得比产生慢——已经按「至少一次」把它断开了，它会带 `Last-Event-ID` 回来，但反复出现就说明该扩容或该降级成轮询了。只看订阅端界面是看不出这些的：那边永远只看到自己收到的几条。
+  notDoing: 不做历史趋势与导出（只给当前累计值，要曲线就接 Prometheus，那需要时间序列存储，不是事件总线的职责）；不做按订阅者维度的明细（排障时必要，但首页堆明细会让人把「个例」当「全局」）；不做告警阈值（阈值是宿主的策略）。
+
+usage:
+  sdk: |
+    from apexpilot.gateway.event import EventGateway
+
+    events = EventGateway(bus, allowed_topics=("domain.", "telemetry."))
+
+    stats = events.stats()
+    print(stats)
+    # {'subscribers': 2, 'delivered': 40, 'dropped': 0, 'overflowed': 0,
+    #  'rejected': 1, 'replay': 'offset', 'allowed_topics': ['domain.', 'telemetry.']}
+
+    # 想把它接进自己的监控：只要拿得到这几个数字就行，SDK 不预设上报方式
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' \
+      -d '{"sub":"alice","tenant":"acme","scopes":["event:subscribe","event:publish"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # 先订阅一条（另开终端），再回来看计数：subscribers 会变成 1
+    curl -s localhost:8000/events/stats -H "authorization: Bearer $TOKEN"
+    # => {"subscribers":1,"delivered":2,"dropped":0,"overflowed":0,"rejected":0,
+    #     "replay":"offset","allowed_topics":["domain.","telemetry."]}
+
+inputs: []
+
+outputs:
+  - name: subscribers
+    type: integer
+    description: 当前还活着的订阅者数（断开的不算）
+  - name: delivered
+    type: integer
+    description: 推给订阅者的条数。**同一事件给 3 个订阅者就是 3**——不是事件的条数
+  - name: dropped
+    type: integer
+    description: 按「最多一次」背压丢掉的条数。判定依据见下面两个字段
+  - name: dropped_by_kind
+    type: integer
+    description: 上面 `dropped` 里**按事件显式声明的 kind** 判定的条数
+  - name: dropped_by_topic
+    type: integer
+    description: 上面 `dropped` 里**按主题前缀兜底**判定的条数。这个数一直涨，说明大家在靠命名约定而不是显式声明——改名就会静默改掉投递保证
+  - name: overflowed
+    type: integer
+    description: 领域类背压**断开**的订阅者数。> 0 说明有人消费得比产生慢
+  - name: rejected
+    type: integer
+    description: 被白名单拒掉的请求数。涨了说明有人在订/发不该订的主题
+  - name: replay
+    type: string
+    description: offset（能续推）/ none（没配存储）
+
+errors:
+  - code: HTTP_403
+    message: 令牌缺少 event:subscribe
+    trigger: 用只带 chat 的票点运行
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉试验台登录态后运行
+
+tester:
+  type: form
+  preset: event.stats
+
+related:
+  - event.subscribe
+  - event.publish

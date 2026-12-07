@@ -1,0 +1,63 @@
+feature: plugins.list
+title: 已装插件
+module: plugins
+status: stable
+
+description:
+  what: 列出当前 app 上已装配好的插件（包名、模块 id、提供的工具），以及可试装的示例包。
+  why: 「插件装了没」不能靠翻日志确认。装配是事务的——只有走完预检、register、事后校验三段的才算装上。这个列表就是那三段的产物，也是「回滚是否干净」最现成的证据：装失败之后再来看，坏插件不应该出现在这里。
+  notDoing: 不做插件的启用/禁用开关（enabled_by_default 写在 manifest 里，改它要重新装配）；不做热卸载（卸不干净就不承诺，见规格判断点 4）；不显示版本历史或源码（那是包管理器的事）。
+
+usage:
+  sdk: |
+    from apexpilot.kernel import PluginLoader, Settings, create_app
+
+    app = create_app(Settings(app_name="demo").validate())
+    loader = PluginLoader(app)
+
+    report = loader.load("my_plugin")
+    print(report.ok, report.module_id, report.tools)
+
+    for item in loader.loaded:
+        print(item.module_id, item.package, item.tools)
+
+    # 同一件事在模块登记表里也看得见
+    print([manifest.id for manifest in app.ctx.modules.all_manifests()])
+  http: |
+    # 先起 demo：cd sdk && PYTHONPATH=examples python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s localhost:8000/plugins -H "authorization: Bearer $TOKEN"
+    # => {"loaded":[{"package":"demo_plugins.hello","module_id":"demo_hello",
+    #      "tools":["module_demo_hello__greet"]}],
+    #     "samples":["demo_plugins.hello","demo_plugins.too_new"]}
+
+inputs: []
+
+outputs:
+  - name: loaded[].package
+    type: string
+    description: 插件包名（就是 import 名）
+  - name: loaded[].module_id
+    type: string
+    description: manifest 里的模块 id，也是工具命名空间里 `module:` 后面那段
+  - name: loaded[].tools
+    type: array
+    description: 该插件提供的工具扁平名（如 module_demo_hello__greet）
+  - name: samples
+    type: array
+    description: demo 提供的可试装包名：一个合格、一个 ABI 不兼容，用来对比两种结果
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: plugins.list
+
+related:
+  - plugins.load

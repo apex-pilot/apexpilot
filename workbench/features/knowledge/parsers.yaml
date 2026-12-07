@@ -1,0 +1,82 @@
+feature: knowledge.parsers
+title: 知识库文档解析
+module: knowledge
+status: stable
+
+description:
+  what: 把 PDF / Word / HTML / Markdown / 纯文本字节解析成「文本 + 定位信息」的 ParsedDocument，每个块带 locator（页 / 段 / 行 / 标题路径）；四个内置解析器 + DocumentParser 协议，宿主可注册 OCR / 表格等自己的实现。
+  why: 检索结果要能回到原文才算可溯源——只说「在某篇文档里」等于没有溯源。locator 故意是自由字典：.txt 只有行号，.pdf 只有页号，.docx 只有段落号，硬编公共结构会让每个解析器都填一堆用不上的字段。依赖全部在 extras（apexpilot[parsers]），没装就抛 parser_unavailable，绝不静默返回空——那会让用户以为「这份 PDF 是空的」，而不是「你没装解析器」。
+  notDoing: 不做「什么格式都吃」的幻觉（只带四个内置实现，其余靠宿主注册）；不做 OCR / 表格结构还原；不静默降级为空文本；不让解析器自己拼接分隔符（ParsedDocument.text 必须由 blocks 用空行拼出，否则与 chunker 的段落坐标对不上）。
+
+usage:
+  sdk: |
+    # runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+    from apexpilot.modules.knowledge.parsers import default_registry
+
+    registry = default_registry()
+    print(registry.extensions())
+    # ('.docx', '.htm', '.html', '.markdown', '.md', '.pdf', '.txt')
+
+    parsed = registry.parse("# 标题\n\n一段正文".encode("utf-8"), filename="guide.md")
+    print(parsed.parser, len(parsed.blocks))
+    # text  int
+    # 每个 block 带 locator（行号 / 标题路径），入库时进 meta["locators"]
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/knowledge/parse -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"filename":"guide.md"}'
+    # => {"ok":true,"parser":"text","blocks":[{"text":"标题","locator":{"line":1,...}},...]}
+
+    # 未知扩展名：明确报错，不静默当纯文本读
+    curl -s -X POST localhost:8000/knowledge/parse -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"filename":"x.unknown"}'
+    # => {"ok":false,"error_code":"unsupported_format",...}
+
+inputs:
+  - name: data
+    type: bytes
+    required: true
+    description: 文档原始字节
+  - name: filename
+    type: string
+    required: true
+    description: 文件名（含扩展名），用于选解析器；注册表按扩展名匹配
+    example: guide.md
+
+outputs:
+  - name: text
+    type: string
+    description: 由 blocks 用空行拼出的正文（与 chunker 段落坐标对齐）
+  - name: blocks
+    type: array<ParsedBlock>
+    description: 每段文本 + locator（行号 / 页码 / 段落号 / 标题路径）
+  - name: parser
+    type: string
+    description: 实际用的解析器名
+  - name: meta
+    type: object
+    description: 解析元信息（含 locators 数组，入库时保留）
+
+errors:
+  - code: parser_unavailable
+    message: 对应格式的 extras 没装（如 apexpilot[parsers]）
+    trigger: 不装 extras 直接解析 .pdf / .docx
+  - code: unsupported_format
+    message: 没有解析器认领这个扩展名（或文件名里没有扩展名）
+    trigger: registry.parse(data, filename="x.unknown")
+  - code: empty_block
+    message: ParsedBlock.text 不能为空（空块进库只会污染检索）
+    trigger: 构造 ParsedBlock(text="")
+
+tester:
+  type: form
+  preset: knowledge.parsers
+
+related:
+  - knowledge.ingest
+  - knowledge.search
+  - agentkit.recall

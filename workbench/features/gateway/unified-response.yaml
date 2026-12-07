@@ -1,0 +1,94 @@
+feature: gateway.unified-response
+title: 统一响应封装
+module: gateway
+status: stable
+
+description:
+  what: >-
+    纯 ASGI 中间件把业务返回与异常包成 `{"code","message","data","trace_id"}`；`text/event-stream` 与多分片响应原样透传，不改写一个字节。只包 `paths` 显式点名的路径。
+  why: >-
+    前端与集成方只认一种响应结构与一套错误码。用 BaseHTTPMiddleware 会把流式响应攒齐再发，导致 SSE 全废——旧系统 21 处 StreamingResponse 就是被这么废掉的。另一个同样重要的取舍：**包装 send 的动作必须发生在最外层**。写在 app 隔壁（语义上的"最内"）时，外层中间件自己发出的 401/429 不经过它，"包住全部异常"当场落空，症状是"有的错误是统一体、有的不是"。
+  notDoing: >-
+    不改造 text/event-stream 与多分片响应（必须透传，违反等于废掉流式）；不处理非 http scope（websocket 直接放行）；不做全局默认开启（统一响应是对外契约，改它等于改所有客户端的解析代码，宿主该按路径逐个接管）；包装失败降级为透传，中间件不能自己变成单点故障。
+
+usage:
+  sdk: |
+    from apexpilot.adapters.http import UnifiedResponseMiddleware, MiddlewareChain
+
+    # 只包 /mw/unified 与 /mw/idempotent：存量端点全部保持原形状
+    app = MiddlewareChain(
+        base,
+        [UnifiedResponseMiddleware(paths={"/mw/unified", "/mw/idempotent"})],
+    )
+
+    # 业务侧什么都不用改：它照旧返回 Response.json({...})，
+    # 包成统一体是中间件的事。手写两份迟早不一致。
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s localhost:8000/mw/unified -H "authorization: Bearer $TOKEN"
+    # => {"code":0,"message":"ok",
+    #     "data":{"endpoint":"mw/unified","subject":"alice","note":"业务返回的原样内容在 data 里"},
+    #     "trace_id":"ff0e775feadb40818d104a67af40dfd5"}
+
+    # 没被点名的端点保持原形状（对照）：
+    curl -s localhost:8000/usage -H "authorization: Bearer $TOKEN"
+    # => {"totals":{"calls":5,...},"by_route":[...]}   ← 顶层没有被包
+
+    # 错误也成统一体（认证失败在 Identity 层发出，同样被包住）：
+    curl -s -o /dev/null -w '%{http_code}\n' localhost:8000/mw/unified
+    # 401
+    curl -s localhost:8000/mw/unified
+    # => {"code":"missing_credential","message":"请求未携带凭证","data":null,"trace_id":"..."}
+
+    # 流式端点不受影响（SSE 必须逐帧到达）：
+    curl -sN -X POST localhost:8000/model/stream/sse \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"message":"你好","delay_ms":120}'
+    # 实测首帧 0ms、第二帧 +121ms、第三帧 +242ms、done +364ms —— 没有被攒齐
+
+inputs:
+  - name: path
+    type: string
+    required: false
+    description: 要验证的路径。demo 里只有 /mw/unified 与 /mw/idempotent 被接管
+    example: /mw/unified
+
+outputs:
+  - name: code
+    type: number|string
+    description: 成功为 0，失败为字符串错误码（如 missing_credential）
+  - name: message
+    type: string
+    description: 给人看的说明；成功固定 "ok"
+  - name: data
+    type: object
+    description: 业务原本的返回。失败时为 null
+  - name: trace_id
+    type: string
+    description: 当前请求的 trace id；客户端带了合法 x-trace-id 就沿用
+  - name: x-trace-id
+    type: string
+    description: 响应头里的 trace id，与 body 中一致（便于在代理日志里 grep）
+
+errors:
+  - code: missing_credential
+    message: 未携带凭证。401 响应本身也是统一体
+    trigger: 清掉登录态后访问 /mw/unified
+  - code: UNIFIED_RESPONSE_BUFFERED
+    message: 流式响应被缓冲（用 BaseHTTPMiddleware 实现时的典型症状）
+    trigger: 用 curl -N 观察 SSE 是否逐帧到达；G-MW 门禁会直接挂
+  - code: trace_id 注入
+    message: 回显客户端 trace id 前必须过滤字符集与长度
+    trigger: '把 x-trace-id 设成 "abcd\r\nX-Evil: 1"，服务端会丢弃并重新生成'
+
+tester:
+  type: form
+  preset: middleware.unified
+
+related:
+  - gateway.middleware-chain
+  - gateway.idempotency

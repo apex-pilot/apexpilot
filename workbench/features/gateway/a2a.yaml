@@ -1,0 +1,156 @@
+feature: gateway.a2a
+title: A2A 智能体间协议（服务端）
+module: gateway
+status: stable
+
+description:
+  what: 让别的智能体来调你——`AgentCard` 声明能力（skills / 输入输出模态 / 是否支持流式），`message/send` 建任务，`tasks/get` 查状态，`tasks/cancel` 取消。任务走六态状态机（submitted / working / input-required / completed / failed / canceled），`input-required` 用来向调用方要补充信息。三个方法都是标准 JSON-RPC 2.0，复用与 MCP 同一份信封实现。
+  why: 多智能体协作里最容易腐烂的是**跨进程的契约**：谁负责取消、任务状态到底几个、失败了算不算终态。如果每个项目自己拍一套，「这个 agent 能不能被中断」这种问题就要读对方的代码才知道。A2A 把这些定成协议：终态不可再改（调用方据此停止轮询）、取消终态必须报错（不能让它误以为结果不会再有了）、参数错误与对象不存在用不同的错误码（一个改代码、一个换 id）。有了状态机在前，`input-required` 才不是「随便挂起」，而是「必须带一条提问消息」的可恢复中断。
+  notDoing: 不做客户端（谁去连、怎么鉴权、怎么重试是宿主的事，SDK 做客户端等于替宿主选型）；不做 `message/stream`（流式任务要与事件网关的背压语义对齐，单独一批做才有意义）；不做 Push Notification（需要出站 HTTP + 签名 + 重试，与 connector 的出站熔断高度重叠）；不做 agent card 的发现与注册（那是平台侧服务）；不与审批 `durability` 联动——`ApprovalPolicy` 目前没有这个字段，假装接上就是编造一个不存在的保证，本批只保证状态与消息经 `TaskStore` 可恢复；不在协议核心再存一份 `tenant_id`（租户边界由宿主在传输层用 `Principal` 做）。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.gateway.a2a import (
+        A2AServer,
+        AgentCard,
+        AgentSkill,
+        Artifact,
+        Task,
+        TaskState,
+        TextPart,
+        advance,
+    )
+
+
+    async def my_agent_run(text: str) -> str:
+        return f"收到：{text}"
+
+
+    class MyExecutor:
+        """宿主实现：怎么跑一个任务。
+
+        用 advance() 推进状态，别自己构造 Task——否则状态机校验会被绕过。
+        """
+
+        async def execute(self, task: Task) -> Task:
+            answer = await my_agent_run(task.history[-1].text)
+            return advance(
+                task,
+                TaskState.COMPLETED,
+                artifacts=(Artifact(name="answer", parts=(TextPart(text=answer),)),),
+            )
+
+
+    card = AgentCard(
+        name="my-agent",
+        description="把发布顺序讲一遍",
+        version="0.1.0",
+        url="https://example.com/a2a/rpc",
+        skills=(AgentSkill(id="explain", name="解释发布流程"),),
+        # 如实声明：本批没有流式与推送，调用方据此决定用轮询
+        capabilities={"streaming": False, "pushNotifications": False},
+    )
+
+    # 默认是内存 TaskStore：**重启即空**，而 A2A 客户端可能隔很久才来 tasks/get。
+    # 生产换持久版（协议与内存版完全一致，换掉不动业务代码）：
+    #   from apexpilot.adapters.sqlite import SqliteTaskStore
+    #   server = A2AServer(card=card, executor=MyExecutor(), store=SqliteTaskStore("a2a.db"))
+    server = A2AServer(card=card, executor=MyExecutor())
+
+    task = asyncio.run(
+        server.handle(
+            "message/send",
+            {
+                "message": {
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "讲讲发布顺序"}],
+                    "messageId": "m-1",
+                }
+            },
+        )
+    )
+    print(task["status"]["state"])                 # completed
+    print(task["artifacts"][0]["parts"][0]["text"])  # 收到：讲讲发布顺序
+
+    # 标准 JSON-RPC 入口：吃一段文本、吐一段文本，传输层只管搬字节
+    raw = '{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"%s"}}' % task["id"]
+    print(asyncio.run(server.handle_rpc(raw)))
+
+    # 对象不存在用业务错误码 -32001，不是参数错 -32602：
+    # 前者该换 id 重试，后者该改代码——混用会让调用方选错方向
+    miss = '{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"id":"nope"}}'
+    print(asyncio.run(server.handle_rpc(miss)))     # error.code == -32001
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # ① 能力声明（纯声明，能缓存）
+    curl -s localhost:8000/a2a/card -H "authorization: Bearer $TOKEN"
+    # => {"name":"apexpilot-demo","skills":[{"id":"explain",...}],
+    #     "capabilities":{"streaming":false,"pushNotifications":false},...}
+
+    # ② 完整链路：先要补充输入，再补一句后完成（同一个 taskId）
+    curl -s -X POST localhost:8000/a2a/demo -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"scenario":"interactive"}'
+    # => steps[0].state = "input-required"，且 status.message.role = "agent"
+    #    steps[1].state = "completed"，产出 artifacts[0]（模型真的回了话）
+
+    # ③ 对已完成的任务取消：必须被拒绝（否则调用方会以为结果不会再有了）
+    curl -s -X POST localhost:8000/a2a/demo -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"scenario":"cancel-terminal"}'
+    # => steps[1].code = -32002，error 里写着「取消没有意义」
+
+    # ④ 标准 JSON-RPC：请求体原样交给协议核心
+    curl -s -X POST localhost:8000/a2a/rpc -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"nope"}}'
+    # => {"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"任务 nope 不存在…"}}
+
+inputs:
+  - name: scenario
+    type: enum(complete|interactive|cancel|cancel-terminal)
+    required: true
+    description: complete 短任务直接完成 / interactive 先要补充输入再完成 / cancel 取消进行中的任务 / cancel-terminal 取消已终态的任务（必须被拒绝）
+    example: complete
+  - name: text
+    type: string
+    required: false
+    description: 发给智能体的一句话。demo 的 executor 会真的调一次模型（用回显代替推理）
+    example: 把发布顺序讲一遍
+
+outputs:
+  - name: steps
+    type: array<object>
+    description: 按调用排列的轨迹。每步带 call、state；有 task 时带完整任务快照（status / history / artifacts），被拒绝的步骤带 error 与 code
+  - name: state
+    type: string
+    description: 该步结束时任务的状态。input-required 说明在等调用方补充信息
+  - name: artifacts
+    type: array<object>
+    description: 任务产出。与 message 分开：artifact 是「结果」，message 是「对话」
+
+errors:
+  - code: HTTP_400
+    message: scenario 不在四个取值内 / text 为空
+    trigger: 把 scenario 改成 whatever 后点运行
+  - code: HTTP_403
+    message: 没有 chat scope
+    trigger: 换成不带 chat scope 的 token 后点运行
+  - code: "-32001"
+    message: 任务不存在（业务错误码，不是参数错 -32602）
+    trigger: 对 /a2a/rpc 发一个 id 不存在的 tasks/get
+  - code: "-32002"
+    message: 任务已在终态，取消没有意义
+    trigger: scenario 选 cancel-terminal
+
+tester:
+  type: form
+  preset: gateway.a2a
+
+related:
+  - gateway.middleware-chain
+  - gateway.idempotency

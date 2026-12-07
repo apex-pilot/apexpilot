@@ -9,15 +9,33 @@ description = "ApexPilot Framework 内核：零第三方依赖的 SDK 内核骨�
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-keywords = ["agent", "sdk", "kernel", "embedded"]
+license-files = ["LICENSE"]
+keywords = ["agent", "sdk", "kernel", "embedded", "llm", "tool-calling"]
+authors = [{ name = "ApexPilot" }]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
 ]
 
 # 硬性约束：核心依赖必须为空。
 # 任何第三方依赖只能出现在下面的 optional-dependencies 里，由使用方按需安装。
 dependencies = []
+
+# 注意：这张表必须放在 [project] 的所有字段之后。TOML 的表一旦开始，
+# 后续裸键就都算它的——曾经把它插在 classifiers 后面，结果 dependencies
+# 被解析成 project.urls.dependencies，构建直接报错。
+[project.urls]
+Homepage = "https://sdk.itstudy.vip"
+Documentation = "https://sdk.itstudy.vip/docs/"
+# 仓库地址：建好 GitHub 仓库后把 owner 换成实际的
+Repository = "https://github.com/zhengzhengli/apexpilot"
+Issues = "https://github.com/zhengzhengli/apexpilot/issues"
 
 # CLI 只用标准库实现，装完包即可用 `apex`
 [project.scripts]

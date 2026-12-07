@@ -21,6 +21,7 @@ from .errors import (
     MCPToolError,
 )
 from .http_stream import StreamableHttpTransport
+from .oauth import OAuthClient, OAuthError, OAuthToken
 from .sse import LegacySseTransport
 from .stdio import StdioTransport
 from .tools import mcp_tools
@@ -33,6 +34,9 @@ __all__ = (
     "MCPProtocolError",
     "MCPTimeoutError",
     "MCPToolError",
+    "OAuthClient",
+    "OAuthError",
+    "OAuthToken",
     "Sampler",
     "SamplingRequest",
     "SamplingResult",

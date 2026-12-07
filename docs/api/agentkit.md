@@ -1,17 +1,21 @@
-<!-- 本文件由 workbench/scripts/gen-docs.mjs 从 workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
+<!-- 本文件由 sdk/workbench/scripts/gen-docs.mjs 从 sdk/workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
 
 # agentkit
 
-共 6 项：可用 6。
+共 10 项：可用 10。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [单 Agent 运行](#agentkitagent-run) | 可用 | 给定角色设定、模型与工具集，跑一轮 ReAct 循环：问模型 → 执行工具 → 回填结果 → 再问，直到模型给出不含工具调用的答复，或撞上 `max_steps` 预算。轨迹里每一步都可观察（`model_start` / `tool_call` / `tool_result` / `text_delta` / `step_end` / `final`）。 |
+| [人工审批与检查点中断恢复](#agentkitapproval) | 可用 | 执行到敏感节点时抛 NodeInterrupt 落下检查点与待审批记录；批准后带 fencing token 从检查点恢复，同一条审批第二次恢复必须被拒。响应里给出 side_effects.commit_executions（副作用实际执行次数）与 resume_again.rejected。 |
 | [上下文压缩（失败降级）](#agentkitcompress) | 可用 | 历史超过阈值时，把最早的一段对话压成**一条摘要**再发给模型；最近几条保留原文。摘要失败（超时 / 供应商 500 / 返回空）一律降级为截断，调用方永远拿到一个可用的历史。 |
 | [检索式注入（按 query 捞原话）](#agentkitrecall) | 可用 | 从早期历史里按 query 捞出最相关的几条**原话**，拼成一条可插入的消息（带「【相关历史片段】」前缀）。默认用字符 bigram 覆盖率打分，零依赖；要向量相似度就注入自己的 `scorer`。 |
 | [执行重放（模型响应 tape）](#agentkitreplay) | 可用 | 把一次模型调用的完整响应录成 tape（单文件 JSON，按请求内容哈希索引），之后用**同一份请求**放回来，逐 chunk 一致。`record` 打真实模型并落盘，`replay` 的 provider 是 `None`——回放这条路径上没有任何供应商可打，所以 CI 里不需要 API key。 |
 | [工具调用序列对比（执行重放的 A 层）](#agentkitreplay-sequence) | 可用 | 同输入跑两遍，比**模型的工具调用序列**——还是不是按原来的顺序调同样的工具、传同样的参数。基准可以从 tape 里直接读（`tool_sequence_from_chunks`），也可以来自上一次真实执行（`tool_sequence` 读 `AgentEvent` 流）。结论给一个布尔，证据给「首个分歧在第几位、哪种形态、参数路径从什么变成了什么」。 |
+| [后台执行与事件级断线续推](#agentkitstream) | 可用 | 把一次执行的每个节点事件（RUN_START / NODE_START / NODE_END / NODE_ERROR / INTERRUPT / RESUME / RUN_END）按 seq 写进 ExecutionStore，客户端带 Last-Event-ID 重连时从断点接着收，而不是从头重放一遍。 |
+| [结构化输出（三级降级）](#agentkitstructured) | 可用 | 用 ResponseFormat 声明 JSON Schema，StructuredRunner 按 json_schema → json_object → 提示词兜底三级链拿到结构化结果；失败时带原文和走了哪条路（via / repairs）返回，不静默吞掉。 |
 | [工具定义与参数校验](#agentkittool-schema) | 可用 | 用 @tool 装饰器把 Python 函数变成工具，自动生成 JSON Schema 并按 Schema 校验模型传来的参数。 |
+| [引擎事件自动配对成 trace span](#agentkittrace-sink) | 可用 | 一个 EventSink 实现：收到 run_start / node_start / node_end / node_error / run_end 时自动开合 Span，跑完就能拿到一棵完整 span 树。 |
 
 ---
 
@@ -147,7 +151,7 @@ curl -s -X POST localhost:8000/agent/run -H "authorization: Bearer $TOKEN" \
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `text` | `string` | 是 | 发给 agent 的一句话。demo 的模型会据此发起一次 demo.clock 调用<br>例：`"现在几点？"` |
-| `max_steps` | `integer` | 否 | 最多几轮，不填用服务端默认（4）。填 1 能稳定看到「超预算」这条路径<br>例：`"1"` |
+| `max_steps` | `integer` | 否 | 最多几轮，不填用服务端默认（4）。脚本 provider 每轮都要先发一次工具调用再作答，所以至少要 2 轮才收敛；想专门看「超预算」这条路径，把它改成 1<br>例：`"2"` |
 
 #### 输出
 
@@ -169,6 +173,78 @@ curl -s -X POST localhost:8000/agent/run -H "authorization: Bearer $TOKEN" \
 | `HTTP_403` | 没有 chat scope | 换成不带 chat scope 的 token 后点运行 |
 
 相关：`agentkit.tool-schema`、`agentkit.compress`、`modules.chat`
+
+<a id="agentkitapproval"></a>
+
+### 人工审批与检查点中断恢复
+
+- 标识：`agentkit.approval`
+- 状态：**可用**
+
+**是什么。** 执行到敏感节点时抛 NodeInterrupt 落下检查点与待审批记录；批准后带 fencing token 从检查点恢复，同一条审批第二次恢复必须被拒。响应里给出 side_effects.commit_executions（副作用实际执行次数）与 resume_again.rejected。
+
+**解决什么。** 审批最容易在演示里被跳过——大家通常只验证「工具能调」，不验证「没批的时候真的没执行」「批了之后真的只执行一次」。把中断落在检查点而不是在业务函数里阻塞，超时、重试、并发才不会咬人；恢复时用 fencing token 拒绝迟到的旧执行，避免两个执行同时恢复、后写覆盖先写。
+
+**不做什么。** 不做审批 UI 与审批人目录（决策在宿主）；不做审批策略 DSL；不替宿主决定超时后是自动拒绝还是自动批准。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.checkpoint import (
+    AlreadyResumedError,
+    InterruptStatus,
+    MemoryCheckpointStore,
+    MemoryInterruptStore,
+)
+
+# 执行器遇到 NodeInterrupt 时把状态写进 CheckpointStore，并往 InterruptStore
+# 登记一条待审批记录；恢复时按 approval_id 认领，认领过的再认领会抛
+# AlreadyResumedError —— 这就是「批准只算一次」的落地方式。
+checkpoints, interrupts = MemoryCheckpointStore(), MemoryInterruptStore()
+print(InterruptStatus.APPROVED.value, AlreadyResumedError.__name__)
+```
+
+#### HTTP 用法
+
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST localhost:8000/agent/resume -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"approver":"alice","target":"prod.yaml"}'
+# => {"resumed":{"committed":true},"side_effects":{"commit_executions":1},
+#     "resume_again":{"rejected":true,"type":"already_resumed"},...}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `approver` | `string` | 否 | 批准人，默认 alice<br>例：`"alice"` |
+| `target` | `string` | 否 | 待变更的目标，仅用于展示这次审批针对什么<br>例：`"prod.yaml"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `interrupted` | `object` | 否 | 中断点状态、节点与请求说明 |
+| `waiting` | `array<object>` | 否 | 落下的待审批记录（approval_id / status / request / node_id） |
+| `resumed` | `object` | 否 | 恢复后的状态，committed 表示副作用是否真的发生 |
+| `side_effects.commit_executions` | `integer` | 否 | 提交节点实际执行次数，必须是 1 |
+| `resume_again.rejected` | `boolean` | 否 | 同一条审批再恢复一次是否被拒，必须是 true |
+| `timeline` | `array<object>` | 否 | draft → gate → commit 的时间线 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `already_resumed` | 同一条审批重复恢复被 fencing token 拒绝 | 运行面板即可——它会在同一次调用里用同一个 approval_id 再恢复一次 |
+| `HTTP_401` | 未携带凭证 / scope 不足 | 清掉登录态后运行 |
+
+相关：`agentkit.agent-run`、`agentkit.tool-schema`
 
 <a id="agentkitcompress"></a>
 
@@ -609,6 +685,148 @@ done
 
 相关：`agentkit.replay`、`agentkit.compress`
 
+<a id="agentkitstream"></a>
+
+### 后台执行与事件级断线续推
+
+- 标识：`agentkit.stream`
+- 状态：**可用**
+
+**是什么。** 把一次执行的每个节点事件（RUN_START / NODE_START / NODE_END / NODE_ERROR / INTERRUPT / RESUME / RUN_END）按 seq 写进 ExecutionStore，客户端带 Last-Event-ID 重连时从断点接着收，而不是从头重放一遍。
+
+**解决什么。** 长任务断线后从头收，等于把已经处理过的事件再处理一次——副作用翻倍且日志上看不出谁赢了。事件级重放靠显式游标，和「模型响应 tape 重放」（agentkit.replay）是两件不同的事：前者是过程可见性，后者是 CI 确定性。事件流的 SSE / WS 两条传输共用这里的 seq 口径。
+
+**不做什么。** 不做事件的业务消费与去重（由订阅方决定）；不做跨进程事件存储（由宿主换 ExecutionStore 实现）；不把事件总线当外部消息通道用。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.stream import (
+    InvalidLastEventIdError, MemoryExecutionStore, StreamEvent, StreamSession,
+)
+
+# StreamSession(handle, last_event_id=...) 从游标之后读；
+# last_event_id 非法时抛 InvalidLastEventIdError，而不是静默从头开始。
+print(StreamSession.__name__, MemoryExecutionStore.__name__, StreamEvent.__name__)
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：SSE / WS 传输由 gateway/event 暴露，底层事件序列在这里。
+# 试验台里 /events/subscribe（SSE）与 event.ws 面板是它的两个视图；
+# 行为由 sdk/tests/test_stream.py 钉住。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `last_event_id` | `string \| integer \| null` | 否 | 断线重连游标；空值表示从头读<br>例：`42` |
+| `batch_size` | `integer` | 否 | 每次从 store 取多少条，默认 64<br>例：`64` |
+| `poll_timeout` | `number` | 否 | 等待新事件的轮询间隔，默认 0.05 秒<br>例：`0.05` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `events` | `array<StreamEvent>` | 否 | 按 seq 递增的事件，每条带类型、节点与时间戳 |
+| `seq` | `integer` | 否 | 当前游标，客户端把它当 Last-Event-ID 回传 |
+| `terminal` | `boolean` | 否 | 是否已收到 RUN_END / NODE_ERROR 之类的终止事件 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `InvalidLastEventIdError` | 游标不是合法序号，或指向已被清理的事件 | 跑 tests/test_stream.py 的非法游标用例；必须报错，不能静默从头重放 |
+| `ExecutionNotStartedError` | 执行还没开始就尝试订阅 | 跑同一测试文件里的未启动用例 |
+
+相关：`event.subscribe`、`event.ws`
+
+<a id="agentkitstructured"></a>
+
+### 结构化输出（三级降级）
+
+- 标识：`agentkit.structured`
+- 状态：**可用**
+
+**是什么。** 用 ResponseFormat 声明 JSON Schema，StructuredRunner 按 json_schema → json_object → 提示词兜底三级链拿到结构化结果；失败时带原文和走了哪条路（via / repairs）返回，不静默吞掉。
+
+**解决什么。** 让模型"返回 JSON"光靠提示词不可靠——中转可能不支持 response_format，模型也可能第一次输出不合 schema。三级降级把这条链变成可观察的一次调用：排障时能看到走了哪级、修了几次，而不是拿到一个不知道从哪来的字典。与流式互斥是硬约束：流式片段无法在途中校验完整对象，强行允许只会得到半截 JSON。
+
+**不做什么。** 不与流式同时启用（配置期抛 StructuredRequiresNonStreamError）；不做任意 JSON Schema 子集之外的校验（只支持 object / array / string / integer / number / boolean / null 与 required / properties / items / enum）；不替业务决定字段含义，只保证形状与类型。
+
+#### SDK 用法
+
+```python
+# runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+from apexpilot.agentkit import ResponseFormat
+from apexpilot.agentkit.structured import StructuredRunner
+
+fmt = ResponseFormat(
+    schema={
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}, "reason": {"type": "string"}},
+        "required": ["ok"],
+    },
+    repair_attempts=1,
+)
+print(fmt.enabled, fmt.kind)  # True json_schema
+
+# 交给 StructuredRunner 跑一轮：
+# result = asyncio.run(StructuredRunner(agent, fmt).run(messages))
+# result.value 是通过校验的对象；result.via 说明走了哪级；result.repairs 是修复次数。
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+# 合法输出
+curl -s -X POST localhost:8000/agent/structured -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"bad":false}'
+# => {"ok":true,"value":{"ok":true},"via":"json_object","repairs":0,"calls":1}
+
+# 故意让 ok 不是布尔值：修复 1 次后仍失败
+curl -s -X POST localhost:8000/agent/structured -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"bad":true}'
+# => {"ok":false,"error_code":"structured_output_invalid",
+#     "errors":["$.ok: 期望 boolean，实际 str"],"calls":2}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `schema` | `object` | 是 | JSON Schema（type / properties / required / items / enum），kind=json_schema 时必填<br>例：`"{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}"` |
+| `kind` | `enum(json_schema\|json_object\|none)` | 否 | 想要的形状；none 等于不启用，默认 json_schema<br>例：`"json_schema"` |
+| `repair_attempts` | `integer` | 否 | 输出不合 schema 时让模型修几次，默认 1，不能为负<br>例：`1` |
+| `strict` | `boolean` | 否 | 严格模式，默认 true<br>例：`true` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `value` | `object` | 否 | 通过校验的结构化结果 |
+| `via` | `string` | 否 | 实际走了哪一级（json_schema / json_object / instruction） |
+| `repairs` | `integer` | 否 | 修了几次才通过 |
+| `response` | `object` | 否 | 原始模型响应，排障时看原文 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `structured_requires_non_stream` | 流式与结构化同时启用（配置错误） | 给 StructuredRunner 传一个开启 stream 的调用 |
+| `structured_output_invalid` | 输出不合 schema 且修复次数用尽（带原文） | 让 provider 始终返回非 JSON，repair_attempts=0 |
+
+相关：`agentkit.agent-run`、`agentkit.tool-schema`
+
 <a id="agentkittool-schema"></a>
 
 ### 工具定义与参数校验
@@ -665,3 +883,60 @@ print(echo.schema()["parameters"])
 | `TOOL_ARGUMENT_INVALID` | 实参不符合 Schema（含类型不符与未知参数） | 传 times="2"（字符串） |
 
 相关：`agentkit.agent-run`
+
+<a id="agentkittrace-sink"></a>
+
+### 引擎事件自动配对成 trace span
+
+- 标识：`agentkit.trace-sink`
+- 状态：**可用**
+
+**是什么。** 一个 EventSink 实现：收到 run_start / node_start / node_end / node_error / run_end 时自动开合 Span，跑完就能拿到一棵完整 span 树。
+
+**解决什么。** kernel/trace.py 早就有 Span/Tracer，但引擎的节点事件不自动开 span，等于每个宿主都要重写一遍同样的胶水。做成 EventSink 而不是改引擎，是因为 engine/events.py 的契约明确写着「引擎只回答发生了什么，不负责存到哪、推给谁」——这样引擎一行未改、不注入时零开销、还能与存储 sink 串联。
+
+**不做什么。** 不映射 fanout / interrupt / cancel / resume 为 span（它们没有天然的开始-结束配对，硬套会造出一堆零长度 span）；不做 span 属性写入（Tracer 目前没有 set_attribute）；不做 OTLP 导出（那是 SpanExporter 的事）。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit import TracingSink
+from apexpilot.kernel.trace import Tracer
+
+tracer = Tracer(app_id="demo")
+sink = TracingSink(tracer)              # 也可 TracingSink(tracer, store_sink) 串联落库
+await engine.run(..., on_event=sink)
+
+for span in tracer.spans():
+    print(span.name, span.parent_span_id, span.status)
+# run / node:worker / node:writer，父子关系完整
+```
+
+#### HTTP 用法
+
+```bash
+这是事件侧订阅，不是 HTTP 端点。宿主把它接在引擎的 on_event 上；查询已有 span 走既有的 GET /trace/{run_id}，TracingSink 只是让那次运行真的有 span 可查。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `tracer` | `object` | 是 | 目标 Tracer 实例 |
+| `downstream` | `object` | 否 | 下游 sink（通常是落库/推送那个）。本类先处理事件再转发 |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `open_spans` | `integer` | 否 | 尚未配对的 span 数。正常结束应为 0 |
+| `orphan_ends` | `integer` | 否 | 找不到配对 start 的 end 事件数。子图与并发下正常 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `NONE_RAISED` | 本类不向上抛异常（EventSink 协议硬约束） | 传入脏 payload 时只会记 debug 日志，不影响业务运行 |
+
+相关：`agentkit.agent-run`、`kernel.observability`

@@ -1,0 +1,97 @@
+feature: connector.ingest
+title: 入站幂等
+module: connector
+status: stable
+
+description:
+  what: 把外部通道的一条消息收成统一模型，并按 `(channel, external_id)` 去重。同一个 id 再投一次返回 `duplicate=true`，HTTP 仍是 200。
+  why: Webhook 重试是常态——我们处理慢，发送方就重发，同一条消息会来第二次。不去重就是同一句话被处理两遍：重复回复、重复扣费、重复建任务。而这类故障在日志里看起来像「用户说了两次」，几乎无法从现象反推原因。反过来，重复投递**报错**也不行：那会让发送方认为失败而继续重试，形成重试风暴。
+  notDoing: 不做入站签名校验（签名算法逐家不同且需要原始 body，由宿主 HTTP 层验完再交给 receive）；不做消息持久化与重放（事件总线已有 store 与 replay）；不做「帮调用方生成 external_id」——生成的 id 每次都不一样，去重永远不生效，比不实现更糟。
+
+usage:
+  sdk: |
+    from apexpilot.modules.connector import ConnectorService, InboundMessage
+
+    service = ConnectorService()
+
+    message = InboundMessage(
+        channel="webhook",          # 哪家通道
+        external_id="evt-9001",     # 通道内唯一 id；重试时必须相同
+        sender="alice",
+        text="帮我把这份报表发出去",
+    )
+
+    first = service.receive(message)
+    print(first.accepted, first.duplicate)   # True False
+
+    # 发送方超时重发：同一条消息又来一次
+    second = service.receive(message)
+    print(second.accepted, second.duplicate)  # False True
+    print(second.first_seen_at is not None)   # True（首次时间，用于排障）
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/connector/inbound -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"channel":"echo","external_id":"m-1","sender":"alice","text":"在吗"}'
+    # => {"accepted":true,"duplicate":false,"key":"echo:m-1","first_seen_at":null,...}
+
+    # 同一条再投一次（模拟发送方重试）
+    curl -s -X POST localhost:8000/connector/inbound -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"channel":"echo","external_id":"m-1","sender":"alice","text":"在吗"}'
+    # => {"accepted":false,"duplicate":true,"key":"echo:m-1","first_seen_at":1786...}
+
+inputs:
+  - name: external_id
+    type: string
+    required: true
+    description: 通道内唯一 id。**重试时必须相同**，它是幂等的唯一依据；留空会被 400 拒掉
+    example: m-1
+  - name: sender
+    type: string
+    required: false
+    description: 发送者标识
+    example: alice
+  - name: text
+    type: string
+    required: false
+    description: 消息正文。与附件都为空时会被拒（没内容的消息不是消息）
+    example: 在吗
+  - name: channel
+    type: string
+    required: false
+    description: 通道标识，默认 echo。不同通道的同名 id 不算重复
+    example: echo
+
+outputs:
+  - name: accepted
+    type: boolean
+    description: 是否是首次收到（false 表示重复）
+  - name: duplicate
+    type: boolean
+    description: 是否重复投递。**这是正常结果，不是错误**
+  - name: key
+    type: string
+    description: 实际使用的去重键 `channel:external_id`
+  - name: first_seen_at
+    type: float
+    description: 首次收到的时间（epoch 秒）；仅 duplicate 时有值
+
+errors:
+  - code: HTTP_400
+    message: 缺 external_id / 缺 channel / text 与附件都为空
+    trigger: 把 external_id 留空后点击运行
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉试验台登录态后点击运行
+
+tester:
+  type: form
+  preset: connector.ingest
+
+related:
+  - connector.deliver

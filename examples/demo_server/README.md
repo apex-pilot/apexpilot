@@ -39,6 +39,21 @@ uvicorn demo_server.app:app --reload
 | POST | `/echo` | Bearer + `chat` scope | 演示 403 |
 | GET | `/usage` | Bearer | 回显计量汇总 |
 
+以上五个是「入门五件套」，用来把认证与中间件跑通。**这之后 demo 已经长到 60+ 个端点**——它们是给 `sdk/workbench` 面板逐个真跑 SDK 用的，完整清单以 `app.py` 末尾的 `router.*` 注册为准（那是唯一真相，手写一份在这里必然漂移）。
+
+其中 6 个专为「库内 API 也得上面板」而加（它们没有 gateway 路由，只是把 SDK 实现真跑一遍）：
+
+| 方法 | 路径 | 面板 | 真跑什么 |
+|---|---|---|---|
+| POST | `/sandbox/egress` | `sandbox.egress` | 策略判定 + 空策略 fail-closed 探针 |
+| POST | `/knowledge/embedding` | `knowledge.embedding` | 两两余弦 + 语义实现的两条构造期校验 |
+| POST | `/knowledge/hybrid` | `knowledge.hybrid` | BM25 路 + 余弦路 + `rrf_fuse` |
+| POST | `/memory/ttl` | `memory.ttl` | 写入 → 过期不可见 → `purge_expired` |
+| POST | `/agent/trace-sink` | `agentkit.trace-sink` | 两节点图 → `TracingSink` 配出 span 树 |
+| POST | `/mcp/oauth` | `mcp.oauth` | PKCE 授权 URL → 换令牌 → 自动刷新 |
+
+`/mcp/oauth` 有一处如实标注的顶替：token 端点的 HTTP 一跳用注入的 `transport` 回了假响应（面板不可能要求你先去授权服务器注册客户端），其余都是真逻辑，响应里的 `note` 写明这一点。
+
 ---
 
 ## 手工走一遍

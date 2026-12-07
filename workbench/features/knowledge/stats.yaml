@@ -1,0 +1,76 @@
+feature: knowledge.stats
+title: 知识库概况
+module: knowledge
+status: stable
+
+description:
+  what: 查看文档数、块数、向量数、维度、当前默认策略，以及每篇文档切了多少块。
+  why: 最关键的是 chunks 与 vectors 是否相等。入库是「先写块再写向量」，中途失败就会留下孤儿向量（检索命中、取不出原文）——这种数据不报错、只在引用里表现为空白，靠这个数字才能发现。
+  notDoing: 不做索引重建（换嵌入模型要换 backend 实例，不是在这里点一下）；不做文档内容预览（那会把大段文本塞进面板）；不做历史趋势（需要时序库）。
+
+usage:
+  sdk: |
+    from apexpilot.adapters.embedding import HashingEmbedding
+    from apexpilot.adapters.vector import MemoryVectorStore
+    from apexpilot.modules.knowledge import KnowledgeBase, MemoryChunkStore
+
+    kb = KnowledgeBase(
+        embeddings=HashingEmbedding(dim=256),
+        vectors=MemoryVectorStore(),
+        chunks=MemoryChunkStore(),
+    )
+
+    stats = kb.stats()
+    print(stats.documents, stats.chunks, stats.vectors, stats.consistent)
+    # 0 0 0 True（空库）
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s localhost:8000/knowledge/stats -H "authorization: Bearer $TOKEN"
+    # => {"documents":3,"chunks":6,"vectors":6,"consistent":true,
+    #     "dimension":256,"embedding_model":"hashing-v1-dim256-n2",...}
+
+inputs:
+  - name: token
+    type: string
+    required: false
+    description: 留空用试验台登录态
+    example: （留空，用登录态）
+
+outputs:
+  - name: documents
+    type: integer
+    description: 已入库文档数
+  - name: chunks
+    type: integer
+    description: 总块数
+  - name: vectors
+    type: integer
+    description: 向量库条数
+  - name: consistent
+    type: boolean
+    description: chunks 是否等于 vectors。false 说明有过中途失败，存在孤儿数据
+  - name: dimension
+    type: integer
+    description: 向量维度
+  - name: embedding_model
+    type: string
+    description: 嵌入模型标识。换过模型就该整库重建
+  - name: docs
+    type: array<object>
+    description: 每篇文档的 doc_id / title / 块数
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: knowledge.stats
+
+related:
+  - knowledge.ingest
+  - knowledge.search

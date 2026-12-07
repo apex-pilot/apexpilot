@@ -1,12 +1,13 @@
-<!-- 本文件由 workbench/scripts/gen-docs.mjs 从 workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
+<!-- 本文件由 sdk/workbench/scripts/gen-docs.mjs 从 sdk/workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
 
 # modules
 
-共 1 项：可用 1。
+共 2 项：可用 2。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [会话与消息](#moduleschat) | 可用 | 多轮对话的账本：一条会话（`Conversation`）由若干条消息组成，消息带角色、正文与完整消息体（能原样回灌给模型），按 `seq` 游标分页拉取历史，并与 Agent 串成「追加用户消息 → 跑一轮 → 落库答复」的完整对话。 |
+| [多 Agent 编排（角色协作）](#modulesorchestration) | 可用 | 把多个 Agent 装进同一张图，按角色轮流发言；每轮重建上下文，后一位能看到前一位的发言。四种编排（group / planner / supervisor / module）共用同一套检查点、流式与审批底座。 |
 
 ---
 
@@ -133,4 +134,70 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 | `HTTP_403` | 没有 chat scope | 换成不带 chat scope 的 token 后点运行 |
 | `aborted` | agent 流结束但没给最终消息，只留下用户那条 | 需要直接调 SDK（模型适配器异常结束） |
 
-相关：`agentkit.agent-run`、`agentkit.compress`、`workbench.chat-selfcheck`、`workbench.chat-selfcheck`
+相关：`agentkit.agent-run`、`agentkit.compress`
+
+<a id="modulesorchestration"></a>
+
+### 多 Agent 编排（角色协作）
+
+- 标识：`modules.orchestration`
+- 状态：**可用**
+
+**是什么。** 把多个 Agent 装进同一张图，按角色轮流发言；每轮重建上下文，后一位能看到前一位的发言。四种编排（group / planner / supervisor / module）共用同一套检查点、流式与审批底座。
+
+**解决什么。** A2A 只解决「别的进程怎么调你」，不解决「一个进程里几个 Agent 怎么协作」。把编排塞进 prompt 里靠模型自己点名，最常见的失败是共享一个 messages 列表——第二位会在历史里看到「自己说过的话」，于是顺着复述。面板返回 transcript，角色是否交替、发言是否递增一眼可查。
+
+**不做什么。** 不做动态调度决策的默认选项（supervisor 每轮多一次模型调用，成本翻倍）；不做跨进程编排（那是 A2A 的职责）；不替宿主决定谁有最终决策权。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit import Agent, AgentLimits
+from apexpilot.modules.app import GROUP_NODE_TYPE, App, AppAgent
+
+# graph 用 GROUP_NODE_TYPE 节点声明 participants / max_turns / transcript_key；
+# agents 是 AppAgent(name=..., agent=Agent(...)) 的列表。
+team = App(name="triage", graph=graph, agents=agents)
+report = await team.arun({"input": "把 SDK 的可观测性补齐"})
+print(report.state["transcript"])   # 形如 ["[产品] ...", "[架构] ..."]，角色交替
+```
+
+#### HTTP 用法
+
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST localhost:8000/app/orchestrate -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"topic":"把 SDK 的可观测性补齐","max_turns":4}'
+# => {"mode":"group","transcript":["[产品] ...","[架构] ...",...],"steps":4,...}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `topic` | `string` | 否 | 讨论主题；留空用默认值，传空串会被服务端拒绝<br>例：`"把 SDK 的可观测性补齐"` |
+| `max_turns` | `integer` | 否 | 最多交替几轮，取值 2–8，默认 4<br>例：`4` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `mode` | `string` | 否 | 编排形态，本端点固定为 group |
+| `transcript` | `array<string>` | 否 | 按时间顺序的发言记录，每条带角色前缀 |
+| `steps` | `integer` | 否 | 实际跑了几轮 |
+| `participants` | `array<string>` | 否 | 参与角色 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `HTTP_400` | topic 不能为空 | 传 {"topic":""} —— 没有主题时两个角色只会互相打招呼 |
+| `HTTP_422` | max_turns 必须在 2–8 之间 | 传 {"max_turns":1} 或 {"max_turns":99} |
+| `HTTP_401` | 未携带凭证 / scope 不足 | 清掉登录态后运行，或凭证不含 chat scope |
+
+相关：`gateway.a2a`、`modules.chat`

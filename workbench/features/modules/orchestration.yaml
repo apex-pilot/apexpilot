@@ -1,0 +1,74 @@
+feature: modules.orchestration
+title: 多 Agent 编排（角色协作）
+module: modules
+status: stable
+
+description:
+  what: 把多个 Agent 装进同一张图，按角色轮流发言；每轮重建上下文，后一位能看到前一位的发言。四种编排（group / planner / supervisor / module）共用同一套检查点、流式与审批底座。
+  why: A2A 只解决「别的进程怎么调你」，不解决「一个进程里几个 Agent 怎么协作」。把编排塞进 prompt 里靠模型自己点名，最常见的失败是共享一个 messages 列表——第二位会在历史里看到「自己说过的话」，于是顺着复述。面板返回 transcript，角色是否交替、发言是否递增一眼可查。
+  notDoing: 不做动态调度决策的默认选项（supervisor 每轮多一次模型调用，成本翻倍）；不做跨进程编排（那是 A2A 的职责）；不替宿主决定谁有最终决策权。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit import Agent, AgentLimits
+    from apexpilot.modules.app import GROUP_NODE_TYPE, App, AppAgent
+
+    # graph 用 GROUP_NODE_TYPE 节点声明 participants / max_turns / transcript_key；
+    # agents 是 AppAgent(name=..., agent=Agent(...)) 的列表。
+    team = App(name="triage", graph=graph, agents=agents)
+    report = await team.arun({"input": "把 SDK 的可观测性补齐"})
+    print(report.state["transcript"])   # 形如 ["[产品] ...", "[架构] ..."]，角色交替
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/app/orchestrate -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"topic":"把 SDK 的可观测性补齐","max_turns":4}'
+    # => {"mode":"group","transcript":["[产品] ...","[架构] ...",...],"steps":4,...}
+
+inputs:
+  - name: topic
+    type: string
+    required: false
+    description: 讨论主题；留空用默认值，传空串会被服务端拒绝
+    example: 把 SDK 的可观测性补齐
+  - name: max_turns
+    type: integer
+    required: false
+    description: 最多交替几轮，取值 2–8，默认 4
+    example: 4
+
+outputs:
+  - name: mode
+    type: string
+    description: 编排形态，本端点固定为 group
+  - name: transcript
+    type: array<string>
+    description: 按时间顺序的发言记录，每条带角色前缀
+  - name: steps
+    type: integer
+    description: 实际跑了几轮
+  - name: participants
+    type: array<string>
+    description: 参与角色
+
+errors:
+  - code: HTTP_400
+    message: topic 不能为空
+    trigger: 传 {"topic":""} —— 没有主题时两个角色只会互相打招呼
+  - code: HTTP_422
+    message: max_turns 必须在 2–8 之间
+    trigger: 传 {"max_turns":1} 或 {"max_turns":99}
+  - code: HTTP_401
+    message: 未携带凭证 / scope 不足
+    trigger: 清掉登录态后运行，或凭证不含 chat scope
+
+tester:
+  type: form
+  preset: app.orchestrate
+
+related:
+  - gateway.a2a
+  - modules.chat

@@ -11,7 +11,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import Any, Mapping, Sequence, Tuple
 
 from apexpilot.kernel import (
     EmbeddingProvider,
@@ -76,13 +77,19 @@ class MemoryService:
         text: str | None = None,
         meta: Mapping[str, Any] | None = None,
         expected_version: int | None = None,
+        ttl: float | int | timedelta | None = None,
     ) -> MemoryEntry:
         """写入或覆盖一条记忆，并（可选）同步语义索引。
 
         顺序不能换：先写正文，再写向量。反过来会产生「向量库有一条、正文查不到」
         的孤儿——检索时能命中，回查时崩溃。代价是反向可能（有正文无向量），那
         只是语义召回漏掉这条，是降级而不是错误。
+
+        ``ttl`` 给出存活时长（秒或 :class:`~datetime.timedelta`）。
+        覆盖写入时 **ttl 必须重给**：沿用旧值的做法会让「临时覆写成长期」变成
+        静默失效，而这恰好是最容易出的错。
         """
+        expires_at = _expires_at(ttl)
         entry = MemoryEntry(
             scope=scope,
             kind=kind,
@@ -90,6 +97,7 @@ class MemoryService:
             value=value,
             text=text,
             meta=dict(meta or {}),
+            expires_at=expires_at,
         )
         stored = self._store.put(entry, expected_version=expected_version)
         await self._sync_index(stored)
@@ -104,7 +112,11 @@ class MemoryService:
 
     # ------------------------------------------------------------------ 查询
     def get(self, scope: MemoryScope, kind: str, key: str) -> MemoryEntry | None:
-        return self._store.get(scope, kind, key)
+        """取一条。已过期视为不存在（返回 ``None``）。"""
+        entry = self._store.get(scope, kind, key)
+        if entry is not None and entry.is_expired():
+            return None
+        return entry
 
     def items(
         self,
@@ -114,17 +126,48 @@ class MemoryService:
         limit: int = 100,
         prefix: str | None = None,
     ) -> Tuple[MemoryEntry, ...]:
-        return self._store.list(scope, kind=kind, limit=limit, prefix=prefix)
+        """列一批。已过期的不返回（因此结果可能少于 ``limit``）。"""
+        return tuple(
+            entry
+            for entry in self._store.list(scope, kind=kind, limit=limit, prefix=prefix)
+            if not entry.is_expired()
+        )
+
+    def purge_expired(self, scope: MemoryScope | Sequence[MemoryScope]) -> int:
+        """物理删除已过期的记忆（连同语义索引）。返回删除条数。
+
+        **不自动触发**：过期后``get`` 看不见、``recall`` 不返回，但记录仍在库里。
+        删除是写操作，应该由宿主的定时任务显式调——一次读取顺带删数据，会让人
+        在排查问题时对不上帐。
+
+        ``MemoryStore`` 协议不提供全局枚举，所以必须告诉它清哪些 scope。
+        """
+        removed = 0
+        for one in _scope_list(scope):
+            # 多取一批：过期的可能夹在当中，只取 limit 条会漏
+            for entry in self._store.list(one, limit=1000):
+                if not entry.is_expired():
+                    continue
+                if self._store.delete(one, entry.kind, entry.key):
+                    removed += 1
+                    if self._vectors is not None:
+                        self._vectors.delete([entry.vector_id(self._namespace)])
+        return removed
 
     async def recall(
         self,
         query: str,
-        scope: MemoryScope,
+        scope: MemoryScope | Sequence[MemoryScope],
         *,
         kind: str | None = None,
         top_k: int = 5,
     ) -> Tuple[MemoryHit, ...]:
         """召回最相关的若干条。
+
+        ``scope`` 可以是**单个 scope 或一组 scope**。给一组时按各 scope 分别召回、
+        合并后统一按分数截断——跨层级回忆（先用 user 层的偏好，再用 thread 层的
+        上下文）靠这个，而不是让调用方自己发两次请求再手工合并（合并的截断
+        取舍很难写对，写错了表现为「明明有 6 条，只回来 5 条」）。
 
         没注入嵌入时退化为子串匹配（不报错）——「没有嵌入模型」是合法配置，
         本地小工具就常常不要语义。
@@ -133,11 +176,32 @@ class MemoryService:
             raise MemoryError("recall 的 query 不能为空：空查询会召回任意条目，那不是检索")
         if top_k <= 0:
             raise MemoryError(f"top_k 必须为正数，当前为 {top_k!r}")
+
+        scopes = _scope_list(scope)
+        if len(scopes) == 1:
+            return await self._recall_one(str(query).strip(), scopes[0], kind=kind, top_k=top_k)
+
+        merged: list[MemoryHit] = []
+        for one in scopes:
+            merged.extend(
+                await self._recall_one(str(query).strip(), one, kind=kind, top_k=top_k)
+            )
+        merged.sort(key=lambda hit: hit.score, reverse=True)
+        return tuple(merged[:top_k])
+
+    async def _recall_one(
+        self,
+        query: str,
+        scope: MemoryScope,
+        *,
+        kind: str | None,
+        top_k: int,
+    ) -> Tuple[MemoryHit, ...]:
         if not self.semantic_enabled:
-            return self._recall_substring(str(query).strip(), scope, kind=kind, top_k=top_k)
+            return self._recall_substring(query, scope, kind=kind, top_k=top_k)
 
         assert self._embeddings is not None and self._vectors is not None
-        vectors = await self._embeddings.aembed([str(query).strip()])
+        vectors = await self._embeddings.aembed([query])
         if not vectors:
             return ()
 
@@ -168,6 +232,8 @@ class MemoryService:
             if entry is None:
                 # 孤儿索引：向量还在、正文已删。默默跳过——报错会让一次正常
                 # 删除把之后的每次召回都搞崩
+                continue
+            if entry.is_expired():
                 continue
             hits.append(MemoryHit(entry=entry, score=candidate.score))
             if len(hits) >= top_k:
@@ -217,6 +283,8 @@ class MemoryService:
         needle = query.lower()
         hits: list[MemoryHit] = []
         for entry in candidates:
+            if entry.is_expired():
+                continue
             haystack = entry.text or ""
             if not haystack:
                 haystack = json.dumps(entry.value, ensure_ascii=False)
@@ -229,3 +297,36 @@ class MemoryService:
 
 def _vector_id(namespace: str, scope: MemoryScope, kind: str, key: str) -> str:
     return f"{namespace}:{scope.type}:{scope.id}:{kind}:{key}"
+
+
+def _expires_at(ttl: float | int | timedelta | None) -> datetime | None:
+    """把 ttl 换算成绝对过期时刻。``None`` 表示不过期。"""
+    if ttl is None:
+        return None
+    if isinstance(ttl, timedelta):
+        seconds = ttl.total_seconds()
+    elif isinstance(ttl, bool):
+        # bool 是 int 的子类，不拦的话 ttl=True 会静默变成 1 秒
+        raise MemoryError("ttl 不能是布尔值")
+    elif isinstance(ttl, (int, float)):
+        seconds = float(ttl)
+    else:
+        raise MemoryError(
+            f"ttl 必须是秒数、timedelta 或 None，当前为 {type(ttl).__name__}"
+        )
+    if seconds <= 0:
+        raise MemoryError(f"ttl 必须为正数，当前为 {seconds}：否则条目一写入就过期")
+    return datetime.now(timezone.utc) + timedelta(seconds=seconds)
+
+
+def _scope_list(scope: MemoryScope | Sequence[MemoryScope]) -> Tuple[MemoryScope, ...]:
+    """把单个 scope / 一组 scope 归一化成元组。"""
+    if isinstance(scope, MemoryScope):
+        return (scope,)
+    scopes = tuple(scope)
+    if not scopes:
+        raise MemoryError("scope 不能为空序列：至少给一个分域主体")
+    for one in scopes:
+        if not isinstance(one, MemoryScope):
+            raise MemoryError(f"scope 序列里有非法元素：{type(one).__name__}")
+    return scopes

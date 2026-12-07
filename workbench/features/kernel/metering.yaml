@@ -1,0 +1,67 @@
+feature: kernel.metering
+title: 计量与账单口径（Meter）
+module: kernel
+status: stable
+
+description:
+  what: 记录每次模型 / 工具调用的 UsageEvent，按主体与路由聚合出输入、输出 token、调用次数、失败数与耗时，并支持 Quota 上限判定。写入失败只累加 dropped，不拖垮业务链路。
+  why: 配额靠猜，限流就会变成「谁先来谁占满」；而计量放内存，重启清零、多副本各算一份，额度看起来永远用不完。把「这次能不能调」和「这一次花了多少」放在同一份数据上，账单和限流才不会互相打架。
+  notDoing: 不做账单出账与发票；不做跨副本账本同步（由宿主接共享 Recorder）；不替宿主定价。
+
+usage:
+  sdk: |
+    from apexpilot.kernel.metering import Meter, UsageEvent
+
+    meter = Meter()
+    event = UsageEvent(kind="llm", name="smart", input_tokens=12, output_tokens=8, ok=True)
+    print(type(meter).__name__, event.kind, event.name, event.input_tokens + event.output_tokens)
+  http: |
+    # 没有独立 HTTP 端点：计量由网关在调用结算时写入，宿主自行暴露查询接口。
+    # 试验台里 /usage 与 /model/quota 是它的两个视图；行为由 sdk/tests/test_metering.py 钉住。
+
+inputs:
+  - name: kind
+    type: string
+    required: true
+    description: 事件类别，如 llm / tool
+    example: llm
+  - name: name
+    type: string
+    required: true
+    description: 被计量的路由或工具名
+    example: smart
+  - name: input_tokens / output_tokens
+    type: integer
+    required: false
+    description: 本次用量，缺省为 0
+    example: 12
+
+outputs:
+  - name: usage_total
+    type: object
+    description: 按主体 / 路由聚合的用量与耗时
+  - name: dropped
+    type: integer
+    description: 写入失败被丢弃的事件数，只因出错增长
+  - name: quota
+    type: object
+    description: 当前额度与剩余量
+
+errors:
+  - code: QuotaExceededError
+    message: 用量超过 Quota 上限，拒绝本次调用
+    trigger: 跑 tests/test_metering.py 的超额用例
+  - code: MeteringError
+    message: 账本写入或聚合非法
+    trigger: 跑同一测试文件里的非法事件用例；业务侧只累加 dropped，不抛给调用方
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.kernel.metering import Meter, UsageEvent, Quota, QuotaExceededError; print(Meter.__name__, UsageEvent.__name__, Quota.__name__, QuotaExceededError.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_metering.py -q --basetemp=/tmp/apexpilot-metering'
+
+related:
+  - model.quota
+  - auth.usage

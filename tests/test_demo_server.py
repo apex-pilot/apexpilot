@@ -2611,9 +2611,11 @@ def test_sandbox_matrix_probes_unregistered_candidates() -> None:
         assert name in by_name
         candidate = by_name[name]
         assert candidate["registered"] is False
-        # 这台机器上两者都不可用（没有 docker、没有 microvm-runner），但**不能报错**
-        assert candidate["available"] is False
-        assert candidate["unavailable_reason"]
+        # 探测结果取决于运行机装没装 docker / microvm-runner，测试不能假设其中一种。
+        # 唯一不变的是：探测必须给出明确结论——可用或带原因地不可用，且不抛错。
+        assert isinstance(candidate["available"], bool)
+        if not candidate["available"]:
+            assert candidate["unavailable_reason"]
         assert candidate["isolation"] in {"container", "microvm"}
 
     # 内置两项仍在，且没被候选"顶掉"
@@ -2633,3 +2635,114 @@ def test_sandbox_matrix_rejects_unknown_candidate() -> None:
     entry = next(item for item in payload["sandboxes"] if item["name"] == "firecracker")
     assert entry["available"] is False
     assert "未知的候选后端" in entry["unavailable_reason"]
+
+
+# -------------------------------------------------------- 运行时模型配置（Q-28）
+#
+# 这组测试守的是「配置与执行不能是断的」这件事：以前 /model/*/probe 只做装配，
+# /agent/run 永远跑脚本，用户配了模型也不生效，而且看不出来。
+
+
+def test_model_config_is_process_local_and_never_echoes_the_key() -> None:
+    """能下发、只回后四位、能清除；未配置时明确报 scripted 而不是假装。"""
+    client, _ = make_client()
+    token = login(client)
+    auth = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request("GET", "/model/config", headers=auth)
+    assert status == 200, payload
+    assert payload["configured"] is False
+    assert payload["provider"] == "scripted"
+
+    # 空 key 必须当场拒绝，而不是存一条「看起来配好了」的配置
+    status, _, payload = client.request(
+        "POST",
+        "/model/config",
+        headers=auth,
+        body={
+            "kind": "openai-compat",
+            "vendor": "deepseek",
+            "model": "deepseek-chat",
+            "base_url": "https://api.deepseek.com",
+            "api_key": "",
+        },
+    )
+    assert status == 400, payload
+
+    secret = "sk-very-secret-abcd1234"
+    status, _, payload = client.request(
+        "POST",
+        "/model/config",
+        headers=auth,
+        body={
+            "kind": "openai-compat",
+            "vendor": "deepseek",
+            "model": "deepseek-chat",
+            "base_url": "https://api.deepseek.com",
+            "api_key": secret,
+        },
+    )
+    assert status == 200, payload
+    assert payload["configured"] is True
+    assert payload["provider"] == "real:deepseek:deepseek-chat"
+    assert payload["key_hint"] == "***1234"
+    # 完整 key 不能出现在任何响应里 —— 包括下一次 GET
+    assert secret not in json.dumps(payload)
+
+    status, _, again = client.request("GET", "/model/config", headers=auth)
+    assert status == 200
+    assert again["configured"] is True
+    assert again["key_hint"] == "***1234"
+    assert secret not in json.dumps(again)
+
+    status, _, payload = client.request("DELETE", "/model/config", headers=auth)
+    assert status == 200, payload
+    assert payload["cleared"] is True
+    assert payload["provider"] == "scripted"
+    status, _, payload = client.request("GET", "/model/config", headers=auth)
+    assert payload["configured"] is False
+
+
+def test_agent_run_uses_real_provider_and_reports_upstream_failure() -> None:
+    """配了真模型就走真模型；不可达时如实报 502，绝不静默退回脚本假装成功。"""
+    client, _ = make_client()
+    token = login(client)
+    auth = {"authorization": f"Bearer {token}"}
+
+    # 127.0.0.1:9 必然拒绝：不依赖外网，也不会真的拖很久
+    status, _, payload = client.request(
+        "POST",
+        "/model/config",
+        headers=auth,
+        body={
+            "kind": "openai-compat",
+            "vendor": "dead",
+            "model": "m",
+            "base_url": "http://127.0.0.1:9",
+            "api_key": "sk-dead",
+            "timeout": 0.5,
+        },
+    )
+    assert status == 200, payload
+
+    status, _, payload = client.request(
+        "POST", "/agent/run", headers=auth, body={"text": "你好"}
+    )
+    assert status == 502, payload
+    assert payload["provider"] == "real:dead:m"
+    assert payload["error"]["code"] == "MODEL_UPSTREAM"
+    assert "真模型调用失败" in payload["error"]["message"]
+
+
+def test_agent_run_still_reports_scripted_when_unconfigured() -> None:
+    """没配就还是脚本 provider，但必须在响应里写明 —— 让人知道这次验的是哪件事。"""
+    client, _ = make_client()
+    token = login(client)
+    auth = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request(
+        "POST", "/agent/run", headers=auth, body={"text": "你好"}
+    )
+    assert status == 200, payload
+    assert payload["provider"] == "scripted"
+    assert "假供应商" in payload["note"]

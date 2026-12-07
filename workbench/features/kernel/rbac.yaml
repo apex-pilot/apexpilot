@@ -1,0 +1,140 @@
+feature: kernel.rbac
+title: 细粒度权限（RBAC / ABAC）
+module: kernel
+status: stable
+
+description:
+  what: 角色（capability 集合 + 单链继承）与 ABAC 策略（资源归属 / 租户 / 环境 / 额外 scope）两层判定，结果三态（allow / deny / abstain），默认 fail-closed。
+  why: scope 只能表达「一类操作」，表达不了「这条记录归谁」。没有细粒度层时，要么把权限塞进 scope 字符串（组合爆炸且改一次要重新发 token），要么在每个模块里各写一遍 if 判断（漏一处就是越权）。统一到一层后，越权只可能发生在这一处。
+  notDoing: 不做通用策略 DSL（能算表达式就得有人维护解释器，而九成条件是「自己的资源」或「某租户」）；不做跨租户角色共享；不做管理 UI/API（宿主自建）；不替代 gateway/auth 的 scope 准入，两者是「与」关系。
+
+usage:
+  sdk: |
+    from apexpilot.kernel import (
+        Action,
+        MemoryPolicyStore,
+        MemoryRoleStore,
+        Principal,
+        RbacPolicy,
+        RbacEngine,
+        Role,
+    )
+
+    roles = MemoryRoleStore()
+    roles.add_role(Role("viewer", frozenset({"doc:read"})))
+    roles.add_role(Role("editor", frozenset({"doc:write"}), inherits="viewer"))  # 单链继承
+    roles.assign("alice", "acme", "editor")
+
+    policies = MemoryPolicyStore()
+    # 与角色是"与"关系：这条 deny 连 admin 都按住
+    policies.add(RbacPolicy("no-delete", effect="deny", capability="doc:delete"))
+    # 白名单语义：doc:write 只在自己是 owner 时成立
+    policies.add(RbacPolicy("own-docs", capability="doc:write", owner_only=True))
+
+    rbac = RbacEngine(roles, policies)
+    principal = Principal(subject_id="alice", tenant_id="acme", scopes=frozenset({"chat"}))
+
+    # 继承生效：editor 自动带上 viewer 的 doc:read
+    print(rbac.check(principal, Action("doc", "read")).effect)          # Effect.ALLOW
+    # 自己的文档可以写
+    print(rbac.check(principal, Action("doc", "write", {"owner": "alice"})).allowed)  # True
+    # 别人的文档被策略挡住，理由码能区分是"没能力"还是"策略不许"
+    other = rbac.check(principal, Action("doc", "write", {"owner": "bob"}))
+    print(other.reason_code)                                            # policy_denied
+
+    # 拒绝即抛：HTTP 层据此出 403（策略源挂了出 503，两者不混）
+    rbac.require(principal, Action("doc", "delete"))
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # 1) 角色表 + 当前主体实际拿到的 capability（继承链已展开）
+    curl -s localhost:8000/rbac/state -H "authorization: Bearer $TOKEN"
+    # => {"tenant":"demo","subject":"alice","subject_roles":["viewer"],
+    #     "subject_capabilities":["doc:read","knowledge:read"],
+    #     "roles":[{"name":"viewer","capabilities":["doc:read","knowledge:read"],"inherits":null},
+    #              {"name":"editor","capabilities":["doc:write"],"inherits":"viewer"}, ...],
+    #     "assignments":[{"tenant":"demo","subject":"alice","roles":["viewer"]}, ...],
+    #     "policies":[{"name":"no-delete-in-demo","effect":"deny","capability":"doc:delete"}, ...]}
+
+    # 2) 有权限：allow，策略层 abstain（没有策略涉及 doc:read）
+    curl -s -X POST localhost:8000/rbac/check -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"resource":"doc","verb":"read"}'
+    # => {"capability":"doc:read","effect":"allow","policy_effect":"abstain","reason_code":"ok",...}
+
+    # 3) 没权限：deny，理由里只有 capability（资源 id 不会出现在 403 里）
+    curl -s -X POST localhost:8000/rbac/check -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"resource":"doc","verb":"write"}'
+    # => {"capability":"doc:write","effect":"deny","reason_code":"insufficient_capability",
+    #     "reason":"doc:write","roles":["viewer"],"matched":[]}
+
+    # 4) 自我提权被拒（没有 user:* 就改不了分配）
+    curl -s -X POST localhost:8000/rbac/assign -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"subject":"alice","roles":["admin"]}'
+    # => 403 {"error":{"code":"insufficient_capability","message":"无权修改角色分配：..."}}
+
+inputs:
+  - name: resource
+    type: string
+    required: false
+    description: 资源类型（capability 的前半段）
+    example: doc
+  - name: verb
+    type: string
+    required: false
+    description: 动作（capability 的后半段）
+    example: read
+  - name: owner
+    type: string
+    required: false
+    description: 资源归属者；配合 owner_only 策略演示「只能改自己的」
+    example: alice
+  - name: env
+    type: string
+    required: false
+    description: 环境条件；配合 context_equals 策略
+    example: prod
+
+outputs:
+  - name: capability
+    type: string
+    description: 归一后的 `resource:verb`
+  - name: effect
+    type: string
+    description: 最终结论 allow / deny / abstain
+  - name: policy_effect
+    type: string
+    description: 策略层的结论；与 effect 分开，用来区分「角色没过」和「策略没过」
+  - name: reason_code
+    type: string
+    description: ok / insufficient_capability / policy_denied / policy_unavailable
+  - name: reason
+    type: string
+    description: 拒绝理由；insufficient_capability 时只有 capability，不含资源 id
+  - name: subject_capabilities
+    type: array<string>
+    description: 展开继承链后的实际能力并集
+  - name: matched
+    type: array<string>
+    description: 命中的策略名（排查时直接定位到是哪条策略）
+
+errors:
+  - code: insufficient_capability
+    message: 缺少 capability
+    trigger: 用 viewer 角色去写文档
+  - code: policy_denied
+    message: 策略明确拒绝，或白名单未命中
+    trigger: 用 admin 去删文档（no-delete-in-demo 挡住）
+  - code: policy_unavailable
+    message: 角色源 / 策略源不可用（fail-closed）
+    trigger: 自定义 RoleStore 抛异常时
+
+tester:
+  type: form
+  preset: kernel.rbac
+
+related:
+  - kernel.metrics
+  - kernel.audit
+  - auth.whoami

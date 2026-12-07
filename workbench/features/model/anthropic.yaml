@@ -1,0 +1,95 @@
+feature: model.anthropic
+title: Anthropic Messages 协议适配器
+module: model
+status: beta
+
+description:
+  what: 内置一份零依赖的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。
+  why: 它不能靠 `base_url` 复用 OpenAI 适配器，因为四处结构不同且每处都有坑：`system` 是顶层字段（塞进 messages 直接 400）；SSE 是 `message_start` / `content_block_delta` 这类命名事件；工具声明叫 `input_schema`、参数叫 `input`；**同一轮的多个 `tool_result` 必须合并进同一条 user 消息**。最后一条最阴——它不报错，只是模型开始胡答。
+  notDoing: 不绑定任何厂商（端点 / 模型 / 凭证 / 计量归属全由宿主传）；不做重试（归上层 engine）；不假装支持多模态（图片块被丢弃，`supports_vision` 保持 False）；不实现 prompt caching / batch / 文件上传这些 Messages 之外的能力。
+
+usage:
+  sdk: |
+    import asyncio
+    import os
+
+    from apexpilot.agentkit import Agent
+    from apexpilot.agentkit.message import Message
+    from apexpilot.providers import AnthropicProvider
+
+    provider = AnthropicProvider(
+        api_key=os.environ["ANTHROPIC_API_KEY"],
+        model="claude-3-5-sonnet-latest",
+        max_tokens=1024,        # 这个协议必填，不传直接 400
+        vendor="anthropic",     # → model_id: anthropic:claude-3-5-sonnet-latest
+    )
+
+    agent = Agent(name="q", instructions="用一句话回答用户。", model=provider)
+    result = asyncio.run(agent.run([Message.user("你好")]))
+    print(result.message.text, result.usage.total_tokens)
+
+    # 走网关（配额/计费）：model=gateway.provider_for(principal, "smart")
+  http: |
+    curl -s localhost:8000/model/anthropic/probe \
+      -H 'content-type: application/json' \
+      -d '{"model":"claude-3-5-sonnet-latest","vendor":"acme","max_tokens":1024}'
+    # => {"model_id":"acme:claude-3-5-sonnet-latest","max_tokens":1024,
+    #     "capabilities":{"supports_tools":true,"supports_streaming":true,...},
+    #     "configured":false,"note":"装配自检：未发真实请求"}
+
+inputs:
+  - name: model
+    type: string
+    required: false
+    description: 发给端点的 model 字段
+    example: claude-3-5-sonnet-latest
+  - name: base_url
+    type: string
+    required: false
+    description: 端点根地址；适配器会拼成 {base_url}/v1/messages
+    example: https://api.anthropic.com
+  - name: vendor
+    type: string
+    required: false
+    description: 只影响 model_id 前缀与计量归属
+    example: anthropic
+  - name: max_tokens
+    type: integer
+    required: false
+    description: 这个协议必填；构造期定默认值，单次可覆盖
+    example: "1024"
+
+outputs:
+  - name: model_id
+    type: string
+    description: 形如 <vendor>:<model>
+  - name: max_tokens
+    type: integer
+    description: 实际会发给端点的上限
+  - name: capabilities.supports_tools
+    type: boolean
+    description: 协议支持工具调用
+  - name: configured
+    type: boolean
+    description: 环境里有没有 ANTHROPIC_API_KEY；只影响探针这一行的报告，**不代表能不能真调** —— 真调用由 `model.runtime-config` 下发的配置决定
+  - name: note
+    type: string
+    description: 明确写出这是装配自检、未发真实请求
+
+errors:
+  - code: HTTP_400
+    message: model 为空
+    trigger: 把 model 改成空格后运行
+  - code: HTTP_400
+    message: max_tokens 非正整数
+    trigger: 传 max_tokens=0 后运行
+
+tester:
+  type: form
+  preset: model.anthropic
+
+related:
+  - model.runtime-config
+  - model.openai-compat
+  - model.invoke
+  - agentkit.agent-run

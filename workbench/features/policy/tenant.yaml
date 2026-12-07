@@ -1,0 +1,66 @@
+feature: policy.tenant
+title: 租户分域键
+module: kernel
+status: stable
+
+description:
+  what: 取当前请求的分域键——isolated 拓扑返回 app_id，shared 拓扑返回主体的 tenant_id。
+  why: 这是 Q-12 两种租户拓扑的收敛点。业务代码不该写 `if isolation == "shared"`：那个分支会出现在几十个地方，而漏写一处就是串数据（用户 A 看到用户 B 的记忆）。收敛成 ctx.tenant_key(principal) 之后，「漏写」不可能发生——你没得选。另一个刻意的行为：shared 下主体没有租户时直接抛 AppStateError，不返回空串。空串会变成一张所有租户共享的表，那是这种设计能造成的最坏结果。
+  notDoing: 不做租户切换中间件（从请求里解析租户是宿主的事——token 里有什么、header 里有什么，SDK 不知道）；不做自动 SQL 注入（Q-12 明确不承诺，裸 SQL 千变万化，静态注入做不好就是假安全）；不在 app 级上下文上挂 tenant 属性（租户是请求级的，挂个恒定值只会在 shared 下给出错误答案）。
+
+usage:
+  sdk: |
+    from apexpilot.kernel import AppContext, Settings
+
+    # isolated（默认）：一租户一实例
+    ctx = AppContext(app_id="app-1", settings=Settings(app_name="x"))
+    print(ctx.tenant_key())          # 'app-1'
+
+    # shared：一实例多租户
+    shared = AppContext(
+        app_id="app-2",
+        settings=Settings(app_name="y", isolation="shared", tenant_isolation="app_managed"),
+    )
+    print(shared.tenant_key(principal))   # 'acme'
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","tenant":"acme","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s localhost:8000/policy/tenant -H "authorization: Bearer $TOKEN"
+    # demo 默认 isolated => {"isolation":"isolated","tenant_key":"apexpilot-demo"}
+    # 用 APEX_DEMO_ISOLATION=shared 重启后 => {"isolation":"shared","tenant_key":"acme"}
+
+inputs:
+  - name: token
+    type: string
+    required: false
+    description: 留空用试验台登录态
+    example: （留空，用登录态）
+
+outputs:
+  - name: isolation
+    type: string
+    description: 当前 app 的租户拓扑：isolated / shared
+  - name: tenant_key
+    type: string
+    description: 分域键。shared 下主体无租户时为 null（错误在 error 字段）
+  - name: subject
+    type: string
+    description: 当前主体 id
+  - name: error
+    type: string
+    description: shared 下主体无租户时的报错。**不会退回空串**
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: policy.tenant
+
+related:
+  - policy.check
+  - memory.recall

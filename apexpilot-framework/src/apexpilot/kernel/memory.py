@@ -100,6 +100,18 @@ class MemoryScope:
             raise MemoryInvalidError(f"scope.id 不能为空（type={self.type!r}）")
 
 
+def _as_utc(value: datetime) -> datetime:
+    """统一成 aware UTC。naive 一律按 UTC 解释。
+
+    库里存的是 aware UTC，但宿主从配置/环境变量读出来的 ``expires_at`` 往往是
+    naive。直接相减会抛 ``TypeError: can't subtract offset-naive and offset-aware``，
+    而那条脏数据会让整次读取崩掉——这比「按 UTC 理解」危险得多。
+    """
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 @dataclass(frozen=True, slots=True)
 class MemoryEntry:
     """一条记忆。
@@ -117,6 +129,11 @@ class MemoryEntry:
     version: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    #: 过期时刻。``None`` = 永不过期（默认，与旧行为一致）。
+    #: 到期后：``get`` 返回 ``None``、``items``/``recall`` 不返回它，
+    #: 但**不会自动删除**——删除要显式调 ``MemoryService.purge_expired``，
+    #: 因为「看不见」和「真的没了」是两件事，后者不该由一次读触发。
+    expires_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not self.kind or not self.kind.strip():
@@ -128,6 +145,11 @@ class MemoryEntry:
         if self.text is not None and not isinstance(self.text, str):
             raise MemoryInvalidError(
                 f"text 必须是字符串或 None（key={self.key!r}）：{type(self.text).__name__}"
+            )
+        if self.expires_at is not None and not isinstance(self.expires_at, datetime):
+            raise MemoryInvalidError(
+                f"expires_at 必须是 datetime 或 None（key={self.key!r}）："
+                f"{type(self.expires_at).__name__}"
             )
         try:
             json.dumps(self.value, ensure_ascii=False)
@@ -143,6 +165,18 @@ class MemoryEntry:
         捞出来，不是精度问题，是串数据。
         """
         return f"{namespace}:{self.scope.type}:{self.scope.id}:{self.kind}:{self.key}"
+
+    def is_expired(self, now: datetime | None = None) -> bool:
+        """是否已过期。``expires_at`` 为 ``None`` 时恒为 ``False``。
+
+        容错 naive/aware 混用：库里的 ``created_at`` 一律是 aware UTC，而宿主从
+        配置文件里读出来的 ``expires_at`` 很可能是 naive。把 naive 当 UTC 比较，
+        比直接抛 ``TypeError`` 友好——后者会让一条脏数据把整次读取搞崩。
+        """
+        if self.expires_at is None:
+            return False
+        current = _as_utc(now or datetime.now(timezone.utc))
+        return current >= _as_utc(self.expires_at)
 
 
 @dataclass(frozen=True, slots=True)

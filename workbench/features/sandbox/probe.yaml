@@ -1,0 +1,79 @@
+feature: sandbox.probe
+title: 跨进程实测
+module: sandbox
+status: stable
+
+description:
+  what: 让子进程沙箱真的把 demo.echo 搬到另一个进程里执行，返回结果与耗时。
+  why: 能力矩阵是**声明**，这一步是**证明**。两者必须能对上——矩阵说「CPU 与文件大小限制生效」，但只有真跑一次才知道这组限制没把自己一刀砍死（比如内存上限配得太紧，import 阶段就崩）。声明与实测分开看，才能区分「没配」和「配错了」。
+  notDoing: 不做压力测试（并发与长稳是另一件事）；不在面板上演示破坏性样例（拒绝闭包、超时杀孙进程这些在 SDK 测试里验，放面板上会被当成模板抄走）；不比较不同实现的耗时（那不是能力，是基准测试）。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.agentkit.sandbox import SandboxError, SubprocessSandbox
+    from apexpilot.agentkit.tool import tool
+
+
+    @tool(id="module:demo.echo", description="原样回显输入文本")
+    def echo(text: str) -> dict:
+        """回显。"""
+        return {"echo": text}
+
+
+    result = asyncio.run(SubprocessSandbox().execute(echo, {"text": "hi"}))
+    print(result.ok, result.value)  # True {'echo': 'hi'}
+
+    # 闭包搬不过去：显式拒绝，绝不静默退回进程内执行
+    def make_closure():
+        def inner() -> dict:
+            return {}
+
+        return tool(id="module:demo.inner", description="闭包工具")(inner)
+
+
+    try:
+        asyncio.run(SubprocessSandbox().execute(make_closure(), {}))
+    except SandboxError as exc:
+        print("被拒绝：", exc)  # 沙箱拒绝执行：工具 module:demo.inner 无法跨进程执行……
+  http: |
+    # 先起 demo：cd sdk && PYTHONPATH=examples python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/sandbox/probe -H "authorization: Bearer $TOKEN"
+    # => {"sandbox":"subprocess","ok":true,
+    #      "value":{"echo":"从另一个进程回来"},"error":null,"duration_ms":98.9}
+
+inputs: []
+
+outputs:
+  - name: sandbox
+    type: string
+    description: 实际使用的实现名（demo 里固定是 subprocess）
+  - name: ok
+    type: boolean
+    description: 工具在子进程里是否执行成功
+  - name: value
+    type: object
+    description: 工具返回值。跨进程回传后是 JSON 化过的
+  - name: duration_ms
+    type: float
+    description: 整个过程耗时（含进程启动与 import，所以不会是个位数毫秒）
+  - name: error
+    type: string
+    description: 失败原因；沙箱拒绝执行（如工具不可跨进程）也走这里
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: sandbox.probe
+
+related:
+  - sandbox.capabilities

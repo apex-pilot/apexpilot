@@ -1,0 +1,61 @@
+name: Release
+
+# 打 tag 即发布：v0.1.0 → GitHub Release + wheel/sdist 附件
+# 版本号必须与 pyproject 一致，不一致直接失败——否则会发出「tag 是 0.2.0、
+# 装出来还是 0.1.0」的产物，而这种错在装包之前完全看不出来。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  # 若将来启用 PyPI Trusted Publishing，这一段是前提；不用可以删
+  id-token: write
+
+jobs:
+  release:
+    name: 构建并发布
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: 版本一致性（tag 与 pyproject）
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VER=$(python3 -c "import tomllib;print(tomllib.load(open('apexpilot-framework/pyproject.toml','rb'))['project']['version'])")
+          echo "tag=$TAG  pyproject=$VER"
+          if [ "$TAG" != "$VER" ]; then
+            echo "❌ tag 与 pyproject 版本不一致，拒绝发布"
+            exit 1
+          fi
+
+      # 发布前必须过全部门禁：能打 tag 不等于能发版
+      - name: 四步门禁
+        run: ./scripts/ci.sh
+
+      - name: 构建 wheel + sdist
+        run: cd apexpilot-framework && uv build
+
+      - name: 发布到 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            apexpilot-framework/dist/*.whl
+            apexpilot-framework/dist/*.tar.gz
+          generate_release_notes: true
+          draft: false
+
+      # 可选：发布到 PyPI。启用前先在 PyPI 配置 Trusted Publisher
+      # （owner/repo/workflow 填本仓库与本文件名），并把下面的 if 去掉。
+      - name: 发布到 PyPI
+        if: false
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: apexpilot-framework/dist

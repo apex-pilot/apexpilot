@@ -1,0 +1,77 @@
+feature: policy.check
+title: 策略判定
+module: kernel
+status: stable
+
+description:
+  what: 用三条内置规则（拒匿名 → 需 scope → 租户归属）判定一次操作，返回放行与否、命中的规则，以及拒绝理由。
+  why: 「有引擎没规则」等于没有权限——PolicyEngine 早就在，但装配的人得自己从零写，写错的地方没人能发现。这一组规则的共同点是拒得有理由：缺哪个 scope、资源属于谁、主体属于谁，都写在返回里。最关键的一条是租户归属：调用方没在 context 里声明资源归属时，规则是拒绝而不是放行——「忘了填」和「确认它属于我」在数据上无法区分，fail-closed 是唯一安全的方向。面板上把 resource_tenant 从 acme 改成 globex 或干脆留空，三种结果都能看到。
+  notDoing: 不做规则 DSL（表达式求值 + 错误定位 + 无 IDE 补全，换来的只是「不用重启改策略」，而那个需求的真解是配置中心）；不做 RBAC/ABAC 框架（要角色继承、策略树、审计报表的应该接 Casbin/OPA）；不改 PolicyEngine 的 fail-closed 语义（无规则=拒绝是对的，只补一个 AllowAll 让「确认不限」可以表达）。
+
+usage:
+  sdk: |
+    from apexpilot.kernel import Action, PolicyEngine, Principal
+    from apexpilot.kernel.policy_rules import DenyAnonymous, RequireScope, TenantMatch
+
+    engine = PolicyEngine("shop")
+    for rule in (DenyAnonymous(), RequireScope("order:read"), TenantMatch()):
+        engine.add_rule(rule)
+
+    alice = Principal("alice", tenant_id="acme", scopes=frozenset({"order:read"}))
+    print(engine.evaluate(alice, Action("order", "read", {"resource_tenant": "acme"})).allowed)
+    # True
+    print(engine.evaluate(alice, Action("order", "read", {"resource_tenant": "globex"})).allowed)
+    # False
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","tenant":"acme","scopes":["admin"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/policy/check -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"resource":"order","verb":"read","resource_tenant":"acme"}'
+    # => {"allowed":true,"policy":"deny_anonymous、require_scope、tenant_match",...}
+
+inputs:
+  - name: resource
+    type: string
+    required: true
+    description: 被请求的资源，如 order / admin
+    example: order
+  - name: verb
+    type: string
+    required: true
+    description: 动作，如 read / write
+    example: read
+  - name: resource_tenant
+    type: string
+    required: false
+    description: 资源归属租户。留空就演示「缺归属字段被拒」——规则不猜，缺就拒
+    example: acme
+
+outputs:
+  - name: allowed
+    type: boolean
+    description: 是否放行
+  - name: policy
+    type: string
+    description: 命中的规则名（多条用顿号连接）
+  - name: reason
+    type: string
+    description: 拒绝理由。含缺的 scope、资源租户与主体租户
+  - name: principal
+    type: object
+    description: 当前身份：subject / tenant / scopes / anonymous
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: policy.check
+
+related:
+  - policy.tenant
+  - auth.whoami

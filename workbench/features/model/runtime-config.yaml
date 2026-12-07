@@ -1,0 +1,133 @@
+feature: model.runtime-config
+title: 运行时模型配置（接你自己的模型）
+module: model
+status: stable
+
+description:
+  what: 在面板上把 `kind` / `base_url` / `model` / `api_key` 下发给 demo_server，之后 `/agent/run` 就走**你的**模型，而不是 demo 的脚本 provider。三个端点——`POST /model/config` 下发、`GET` 读状态、`DELETE` 清除。配置只存进程内存，重启即回到脚本。响应里的 `provider` 是唯一权威：`scripted` 表示没接上，`real:<vendor>:<model>` 才是真接上了。
+  why: 原来这里有一个断层——`/model/*/probe` 只做装配自检（不发真实请求），`/agent/run` 一直跑脚本 provider。用户在面板填了自己的模型，跑到方案里却还在看回显，而且看不出来。补上这段之后，「链路能跑通」和「我的模型能跑通」才是两件可分辨的事：配之前验前者，配之后验后者。
+  notDoing: 不落盘（把明文 key 写进文件不可接受，这只是本地演示工具）；不回显完整 key（GET 只给后四位，避免截图和日志二次泄露）；不做多租户（配置是进程级，一个 demo 进程服务一个人）；不做「真模型失败时兜底成脚本」（静默回退会让人以为配好了，其实一次都没通）；不代理生产凭证管理（生产该由服务端持有凭证，浏览器根本看不到 key）。
+
+usage:
+  sdk: |
+    # runnable
+    import os
+
+    from apexpilot.providers import OpenAICompatibleProvider
+
+    # 面板做的事，本质上就是这一行：把凭证交给 provider，然后让 Agent 用它。
+    # demo_server 只是把这一步搬到 HTTP 上，好让浏览器能改。
+    provider = OpenAICompatibleProvider(
+        # 这个片段不依赖真实凭证：给一个明显假的，只验证装配
+        api_key=os.environ.get("DEEPSEEK_API_KEY") or "sk-runnable-demo",
+        model="deepseek-chat",
+        base_url="https://api.deepseek.com",
+        vendor="deepseek",
+    )
+    print(provider.model_id)  # deepseek:deepseek-chat
+  http: |
+    # 0) 先拿一个能聊天的凭证（demo 用 dev-token）
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # 1) 当前状态：没配过就一直是 scripted
+    curl -s localhost:8000/model/config -H "authorization: Bearer $TOKEN"
+    # => {"configured":false,"provider":"scripted","note":"未配置：/agent/run 走 demo 脚本 provider..."}
+
+    # 2) 下发配置。响应只回后四位，完整 key 不出服务端
+    curl -s -X POST localhost:8000/model/config \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"kind":"openai-compat","vendor":"deepseek","model":"deepseek-chat",
+           "base_url":"https://api.deepseek.com","api_key":"sk-xxxxxxxxxxxxxxxx"}'
+    # => {"configured":true,"provider":"real:deepseek:deepseek-chat","key_hint":"***xxxx",...}
+
+    # 3) 现在 /agent/run 走的是你的模型。它失败会如实报 502，不会静默退回脚本
+    curl -s -X POST localhost:8000/agent/run \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"text":"你好"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["provider"])'
+    # => real:deepseek:deepseek-chat
+
+    # 4) 清除，回到脚本 provider（重启 demo_server 也会回到这里）
+    curl -s -X DELETE localhost:8000/model/config -H "authorization: Bearer $TOKEN"
+
+inputs:
+  - name: kind
+    type: string
+    required: false
+    description: 协议族，只接受 openai-compat 或 anthropic；决定用哪个真实适配器
+    example: openai-compat
+  - name: vendor
+    type: string
+    required: false
+    description: 只影响 model_id 前缀与计量归属，适配器不预设供应商
+    example: deepseek
+  - name: model
+    type: string
+    required: true
+    description: 发给端点的 model 字段，不能为空
+    example: deepseek-chat
+  - name: base_url
+    type: string
+    required: true
+    description: 端点根地址，必须带 http:// 或 https:// 前缀
+    example: https://api.deepseek.com
+  - name: api_key
+    type: string
+    required: true
+    description: 凭证。只发给本地 demo_server，响应里只回后四位
+    example: sk-xxxxxxxxxxxxxxxx
+  - name: timeout
+    type: number
+    required: false
+    description: 单次调用超时，0.5–300 秒；默认 30（180 秒会让面板以为卡死）
+    example: "30"
+  - name: max_tokens
+    type: integer
+    required: false
+    description: 仅 anthropic 协议使用；该协议不传就是 400
+    example: "4096"
+
+outputs:
+  - name: configured
+    type: boolean
+    description: 是否有生效中的配置；**不要**拿它推断「模型通了」，看 provider
+  - name: provider
+    type: string
+    description: 唯一权威。`scripted` = 还在跑脚本；`real:<vendor>:<model>` = 真的接上了
+  - name: model_id
+    type: string
+    description: 下发成功时返回，形如 <vendor>:<model>
+  - name: capabilities.supports_tools
+    type: boolean
+    description: 协议能力声明；真模型是否真的会调工具要跑一次 /agent/run 才知道
+  - name: key_hint
+    type: string
+    description: 后四位。完整 key 永远不出服务端
+  - name: note
+    type: string
+    description: 说明配置只存进程内存、重启即失效
+
+errors:
+  - code: HTTP_400
+    message: api_key 为空
+    trigger: 传 api_key="" 后运行 —— 不填就没法真调，要清除配置请用 DELETE
+  - code: HTTP_400
+    message: base_url 缺少 http:// 或 https:// 前缀
+    trigger: 把 base_url 改成 api.deepseek.com 后运行
+  - code: HTTP_400
+    message: kind 不在 openai-compat / anthropic 里
+    trigger: 传 kind="gemini" 后运行
+  - code: MODEL_UPSTREAM
+    message: 真模型调用失败（401 / 超时 / 模型不存在），HTTP 502
+    trigger: 配一个错的 key 再跑 /agent/run —— 它会如实报错，不会退回脚本假装成功
+
+tester:
+  type: form
+  preset: model.runtime-config
+
+related:
+  - model.openai-compat
+  - model.anthropic
+  - agentkit.agent-run
+  - model.invoke

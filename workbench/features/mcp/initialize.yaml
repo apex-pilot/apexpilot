@@ -1,0 +1,116 @@
+feature: mcp.initialize
+title: MCP 握手
+module: mcp
+status: stable
+
+description:
+  what: 协商 MCP 协议版本，交换 capabilities 与 serverInfo —— 任何 MCP 客户端连上来的第一条消息。
+  why: 版本协商是 MCP 与「自定义 HTTP RPC」唯一的行为差别。服务端认 2025-06-18 / 2025-03-26 / 2024-11-05 三版，认出客户端要的就原样回，不认识就回自己最新的（规范这么要求）。这两条分支不各跑一遍，等接入方换个老客户端才发现，代价是现场排查协议不匹配。
+  notDoing: 不做 session（规范里是 MAY：工具调用无状态、版本协商后也不需要记住，加了只会给客户端多一条「404 就重新 initialize」的失败路径）；不发 notifications/tools/list_changed（清单装配后不变，声明 true 却从不下发，客户端会一直等一个不会来的事件）；不做 resources / prompts / sampling —— 本框架只有工具。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.agentkit.tool import register_tools, tool
+    from apexpilot.gateway.mcp import MCPServer
+    from apexpilot.kernel import SUPPORTED_ABI, AppContext, McpExposure, ModuleManifest, Settings
+
+
+    @tool(id="module:demo.echo", description="原样回显输入文本")
+    def echo(text: str) -> dict:
+        """回显。
+
+        Args:
+            text: 要回显的文本
+        """
+        return {"echo": text}
+
+
+    ctx = AppContext(app_id="demo", settings=Settings(app_name="demo").validate())
+    register_tools(ctx.tool_registry, (echo,))
+    # 白名单：mcp 不写就是**不暴露**，不是默认全开（Q-11）
+    ctx.modules.register(
+        ModuleManifest(
+            id="demo",
+            version="0.1.0",
+            abi=f"{SUPPORTED_ABI[0]}.{SUPPORTED_ABI[1]}",
+            provides=("demo.echo",),
+            mcp=McpExposure(tools=("echo",)),
+        )
+    )
+    server = MCPServer(specs=(echo,), modules=ctx.modules, registry=ctx.tool_registry)
+
+
+    async def main() -> None:
+        reply = await server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {}},
+            }
+        )
+        print(reply["result"]["protocolVersion"])  # 2025-06-18
+        print(reply["result"]["capabilities"])  # {'tools': {'listChanged': False}}
+
+
+    asyncio.run(main())
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/mcp \
+      -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -H 'accept: application/json, text/event-stream' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
+    # => {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18",
+    #      "capabilities":{"tools":{"listChanged":false}},
+    #      "serverInfo":{"name":"apexpilot-demo","version":"0.1.0"},
+    #      "instructions":"demo 工具：echo 回显文本，now 返回服务器时间"}}
+
+inputs:
+  - name: client_name
+    type: string
+    required: false
+    description: 上报给服务端的客户端标识，会出现在 initialize 响应的对照里。留空用 apexpilot-workbench
+    example: apexpilot-workbench
+
+outputs:
+  - name: protocolVersion
+    type: string
+    description: 协商后的版本。等于请求值，或（请求值不认识时）服务端最新版
+  - name: capabilities.tools.listChanged
+    type: boolean
+    description: 恒为 false —— 清单装配后不变，服务端不会发变更通知
+  - name: serverInfo
+    type: object
+    description: 服务端名称与版本
+  - name: instructions
+    type: string
+    description: 给模型的使用提示；装配时没传就是 null（不是空串）
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+  - code: HTTP_406
+    message: Accept 缺 text/event-stream
+    trigger: 用 curl 手调时漏掉 accept 头里的 text/event-stream
+  - code: HTTP_403
+    message: Origin 不被允许
+    trigger: 从非 localhost 页面的浏览器发起（防 DNS rebinding）
+  - code: JSONRPC_-32601
+    message: 未知方法
+    trigger: 把 method 写成 initializeX
+
+tester:
+  type: form
+  preset: mcp.initialize
+
+related:
+  - mcp.tools.list
+  - mcp.tools.call

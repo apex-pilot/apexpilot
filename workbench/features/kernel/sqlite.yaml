@@ -1,0 +1,67 @@
+feature: kernel.sqlite
+title: SQLite 持久化适配器（会话 / 任务）
+module: kernel
+status: stable
+
+description:
+  what: 用 SQLite 落地会话、消息与任务的存储实现，按 seq 游标分页拉历史、按 scope 隔离；实现的是 kernel/storage.py 定义的协议，不反过来定义协议。
+  why: 会话与任务在进程内放着，重启就没了，出问题时连「当时跑到哪一步」都查不到。给一个零依赖、开箱可用的落盘实现，宿主可以先跑起来，等需要多副本再换成自己的存储后端——换的是适配器，不是业务代码。
+  notDoing: 不做数据库迁移框架与 schema 版本管理；不做多副本同步与连接池；不把 SQLite 当成唯一存储（同协议还有内存 / SQL / Redis 实现）。
+
+usage:
+  sdk: |
+    from apexpilot.adapters.sqlite import SqliteChatStore, SqliteTaskStore
+
+    chats = SqliteChatStore(":memory:")
+    tasks = SqliteTaskStore(":memory:")
+    print(type(chats).__name__, type(tasks).__name__)
+  http: |
+    # 没有独立 HTTP 端点：存储由宿主在 create_app 时注入，业务只认协议。
+    # 验证方式见 tester.commands；行为由 sdk/tests/test_sqlite_store.py 钉住。
+
+inputs:
+  - name: path
+    type: string
+    required: true
+    description: '数据库文件路径；:memory: 用于测试'
+    example: ':memory:'
+  - name: conversation_id
+    type: string
+    required: false
+    description: 按会话取消息时的 id
+    example: conv-1
+  - name: seq
+    type: integer
+    required: false
+    description: 分页游标，从该序号之后取
+    example: 0
+
+outputs:
+  - name: conversation
+    type: object
+    description: 会话记录（含归属与创建时间）
+  - name: messages
+    type: array<object>
+    description: 按 seq 升序的消息，含完整消息体可回灌模型
+  - name: task
+    type: object
+    description: 任务记录（input / output / error / duration_ms）
+
+errors:
+  - code: ConversationNotFoundError
+    message: 指定会话不存在
+    trigger: 跑 tests/test_sqlite_store.py 的未存在会话用例
+  - code: ChatInvalidError
+    message: 消息体或角色非法
+    trigger: 跑同一测试文件里的非法消息用例；写入前拦掉，不落半条脏数据
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.adapters.sqlite import SqliteChatStore, SqliteTaskStore, ConversationNotFoundError; print(SqliteChatStore.__name__, SqliteTaskStore.__name__, ConversationNotFoundError.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_sqlite_store.py -q --basetemp=/tmp/apexpilot-sqlite'
+
+related:
+  - modules.chat
+  - session.pool

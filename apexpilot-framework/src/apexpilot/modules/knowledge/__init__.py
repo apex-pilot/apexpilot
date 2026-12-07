@@ -23,6 +23,14 @@ from .errors import (
     ParserUnavailableError,
     UnsupportedFormatError,
 )
+from .hybrid import (
+    BM25Index,
+    CallableRewriter,
+    HybridRetriever,
+    IdentityRewriter,
+    QueryRewriter,
+    rrf_fuse,
+)
 from .manifest import MANIFEST
 from .models import Chunk, ChunkDraft, Document, IngestResult, SearchHit
 from .parsers import (
@@ -49,8 +57,14 @@ from .service import KnowledgeBase, KnowledgeStats
 from .stores import ChunkStore, DocSummary, MemoryChunkStore, SqlChunkStore
 
 __all__ = (
+    "BM25Index",
+    "CallableRewriter",
     "EXTRAS_HINT",
+    "HybridRetriever",
+    "IdentityRewriter",
     "MANIFEST",
+    "QueryRewriter",
+    "rrf_fuse",
     "Chunk",
     "ChunkDraft",
     "ChunkStore",

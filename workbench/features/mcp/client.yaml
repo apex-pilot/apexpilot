@@ -1,0 +1,125 @@
+feature: mcp.client
+title: MCP 客户端（连别人的 MCP server）
+module: mcp
+status: beta
+
+description:
+  what: 内置 MCP **客户端**：连上一个 MCP server，把它的工具包成 `ToolSpec` 交给 Agent 用。三种传输共用一份协议核心——stdio（起子进程）、Streamable HTTP（一个端点，响应可能是 JSON 也可能是 SSE）、旧版 HTTP+SSE（POST 只投递，结果从另一条长连接回来）。握手、请求按 id 关联、`tools/list` 自动翻页（nextCursor）、工具快照与 `refresh()`、`tools/call` 结果提取、超时与断链都在这一层。Q-27 上收的扩展面（`resources/list`、`resources/read`、`prompts/list`、`prompts/get`、`sampling/createMessage`）挂在同一个 `MCPClient` 上，单列在 `mcp.extensions` 能力里。
+  why: 三种传输的**协议核心是同一份**，差别只在消息怎么进出。真正的坑全在传输上：Streamable HTTP 必须按 `content-type` 分派（server 可以一次回 JSON、也可以回 SSE 流）；旧版 SSE 的 POST 回的是空体，结果从长连接走；HTTP 会话靠 `Mcp-Session-Id` 头，而它只出现在 `initialize` 的响应里。这些各写一遍必然各错一遍，写对一次就够了。
+  notDoing: 不做 `roots`（告诉对方本机目录边界，属宿主文件系统策略，SDK 没有立场）；不做 `elicitation`（本批只支持 sampling 这一种 server → client 请求）；不做 OAuth 授权流程（鉴权头由宿主通过 `headers=` 给，换 token 由宿主负责）；三种传输都不重试（重试归上层，客户端自己重试会把一次失败在账本上变成多次）。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.agentkit import Agent, AgentLimits
+    from apexpilot.agentkit.mcp import (
+        LegacySseTransport,
+        MCPClient,
+        StdioTransport,
+        StreamableHttpTransport,
+        mcp_tools,
+    )
+    from apexpilot.agentkit.message import Message
+
+
+    async def main() -> None:
+        # 1) stdio：客户端起子进程（最常见的形态）
+        transport = StdioTransport(["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"])
+        client = MCPClient(transport, name="fs", timeout=30.0)
+
+        async with client:
+            print(client.server_info["name"], client.protocol_version)
+            for tool in await client.list_tools():
+                print(tool["name"], "-", tool.get("description", ""))
+
+            # 工具 id 是 mcp:<server>.<tool>，模型看到的就是这个
+            tools = await mcp_tools(client, only=["read_file", "list_directory"])
+            print([spec.id for spec in tools])
+
+            agent = Agent(
+                name="fs-agent",
+                instructions="用文件工具回答问题。",
+                model=your_provider,          # 任意 ModelProvider
+                tools=tools,
+                limits=AgentLimits(max_steps=6),
+            )
+            print((await agent.run([Message.user("看下 /tmp 有什么")])).message.text)
+
+        # 2) Streamable HTTP（单个端点，推荐）
+        async with MCPClient(
+            StreamableHttpTransport("https://mcp.example.com/mcp",
+                                    headers={"authorization": "Bearer xxx"}),
+            name="remote",
+        ) as remote:
+            print(await remote.call_tool("search", {"q": "retention"}))
+
+        # 3) 旧版 HTTP+SSE（老 server 只认这个）
+        async with MCPClient(LegacySseTransport("https://old.example.com/sse"), name="legacy") as old:
+            print(len(await old.list_tools()))
+
+
+    asyncio.run(main())
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/mcp/client/probe \
+      -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"text":"你好 MCP"}'
+    # => {"transport":"stdio","server":"inline-echo","protocol_version":"2024-11-05",
+    #     "tools":["echo"],"input":"你好 MCP","output":"echo: 你好 MCP",
+    #     "note":"真跑：内联 stdio server 已完成 initialize + tools/list + tools/call"}
+
+inputs:
+  - name: text
+    type: string
+    required: false
+    description: 传给内联 echo 工具的文本；留空按 hello
+    example: 你好 MCP
+
+outputs:
+  - name: transport
+    type: string
+    description: 本次用的传输；探针固定 stdio（起子进程，不需要网络）
+  - name: server
+    type: string
+    description: 对端 `serverInfo.name`，来自 `initialize` 的握手结果
+  - name: protocol_version
+    type: string
+    description: 协商出的协议版本（双方取各自支持的最高版）
+  - name: tools
+    type: array
+    description: 远端工具名，来自 `tools/list`
+  - name: output
+    type: string
+    description: '返回文本，来自 `tools/call`；探针里是内联 server 真产出的 `echo: <text>`'
+  - name: note
+    type: string
+    description: 明确说明这是真跑（不是装配自检）
+
+errors:
+  - code: MCP_CONNECTION
+    message: 起不来子进程 / 连不上端点 / 流中断
+    trigger: 把 StdioTransport 的命令改成 not-exist-cmd
+  - code: MCP_TIMEOUT
+    message: 握手或调用超时
+    trigger: timeout 设成 0.1 后连一个慢 server
+  - code: MCP_PROTOCOL
+    message: JSON-RPC 层面的错误（方法不存在、握手缺 tools 能力）
+    trigger: 对一个没声明 tools 能力的 server 调 list_tools
+  - code: MCP_TOOL
+    message: 调用成立但工具业务失败（result.isError=true）
+    trigger: 调一个必然报错的远端工具
+
+tester:
+  type: form
+  preset: mcp.client
+
+related:
+  - mcp.initialize
+  - mcp.tools.list
+  - mcp.tools.call
+  - agentkit.agent-run

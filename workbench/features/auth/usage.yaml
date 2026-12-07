@@ -1,0 +1,70 @@
+feature: auth.usage
+title: 用量汇总
+module: auth
+status: stable
+
+description:
+  what: 读 /usage，展示按路由聚合的调用次数、失败数、token 消耗与总耗时。
+  why: 计量与认证是两条正交的链路（认证回答"你是谁"，计量回答"你用了多少"），但只有在同一个进程里跑起来才能看到它们真的各自独立工作——面板每点一次，calls 就加一，说明计量挂在了请求链路上而不是摆设。
+  notDoing: 不做计费（计量只累计原始数字，定价策略属于业务层）；不做持久化（demo 的 meter 在内存里，重启归零）；不按时间窗口切片（需要时序库，超出 demo 范围）。
+
+usage:
+  sdk: |
+    from apexpilot.kernel import Meter
+
+    meter = Meter(max_events=10_000)
+    meter.record_usage("http", "GET /auth/whoami", duration=3.1, ok=True)
+    meter.record_usage("http", "POST /echo", duration=8.7, ok=False)
+
+    totals = meter.totals()
+    print(totals.calls, totals.failures, totals.total_tokens)
+
+    for entry in meter.entries():
+        print(entry.name, entry.total.calls)
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # 先制造几次调用，数字才有得看
+    curl -s localhost:8000/auth/whoami -H "authorization: Bearer $TOKEN" > /dev/null
+
+    curl -s localhost:8000/usage -H "authorization: Bearer $TOKEN"
+    # => {"totals":{"calls":2,...},"by_route":[{"name":"GET /auth/whoami","calls":1},...],"dropped":0}
+
+inputs:
+  - name: token
+    type: string
+    required: false
+    description: 留空用试验台登录态；/usage 需要有效凭证
+    example: （留空，用登录态）
+
+outputs:
+  - name: totals.calls
+    type: integer
+    description: 累计请求数
+  - name: totals.failures
+    type: integer
+    description: 其中失败（4xx/5xx）的数量
+  - name: totals.tokens
+    type: integer
+    description: 累计 token 消耗（demo 里没有模型调用，通常为 0）
+  - name: by_route
+    type: array<UsageBucket>
+    description: 按「方法 + 路由」聚合的明细
+  - name: dropped
+    type: integer
+    description: 因容量上限被丢弃的样本数；非 0 说明 meter 太小，统计已不完整
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证或 token 失效
+    trigger: 清掉登录态后点击运行
+
+tester:
+  type: form
+  preset: auth.usage
+
+related:
+  - auth.dev-token
+  - auth.whoami

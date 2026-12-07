@@ -1,0 +1,98 @@
+feature: model.quota
+title: 配额状态
+module: model
+status: stable
+
+description:
+  what: 查看当前主体各档配额的已用量、上限、剩余与窗口长度；窗口口径与累计口径并列显示。
+  why: 配额最怕「配了但不生效」。这个面板读的是网关准入时用的同一个账本，所以「这里显示已满」与「下一次调用被拒」必然是同一件事——不会出现面板说还有额度、调用却 429。
+  notDoing: 不做提额（额度由 QuotaPolicy 决定，属宿主配置）；不显示其他主体的用量（那需要管理员权限，demo 里没有）；不做历史曲线（需要时序库）。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
+    from apexpilot.gateway.model import (
+        MemoryQuotaLedger,
+        ModelGateway,
+        ModelRoute,
+        QuotaLimit,
+        StaticQuotaPolicy,
+        grant_with,
+    )
+    from apexpilot.kernel.policy import Principal
+
+
+    class EchoProvider(BaseModelProvider):
+        @property
+        def model_id(self) -> str:
+            return "demo/echo"
+
+        async def _astream(self, messages, *, tools, **options):
+            yield ModelChunk(
+                delta_text="ok", usage=Usage(input_tokens=12, output_tokens=8), finish_reason="stop"
+            )
+
+
+    # 两档同时生效：每日窗口 + 终身累计
+    gateway = ModelGateway(
+        [ModelRoute("smart", EchoProvider())],
+        quota_policy=StaticQuotaPolicy(
+            grant_with(
+                QuotaLimit("daily", 10_000, window_seconds=86_400),
+                QuotaLimit("lifetime", 100_000),          # window_seconds=None 即累计
+            )
+        ),
+        ledger=MemoryQuotaLedger(),
+    )
+    principal = Principal(subject_id="alice", scopes=frozenset({"model:invoke"}))
+
+    for snapshot in gateway.quota_state(principal):
+        print(snapshot.name, snapshot.used, "/", snapshot.limit,
+              "剩余", snapshot.remaining, "窗口", snapshot.window_seconds)
+    # daily 0 / 10000 剩余 10000 窗口 86400
+    # lifetime 0 / 100000 剩余 100000 窗口 None
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s localhost:8000/model/quota -H "authorization: Bearer $TOKEN"
+    # => {"subject":"alice","routes":["smart","premium"],
+    #     "limits":[{"name":"daily","used":40,"limit":10000,"remaining":9960,
+    #                "window_seconds":86400,"exhausted":false},
+    #               {"name":"lifetime","used":40,"limit":100000,"remaining":99960,
+    #                "window_seconds":null,"exhausted":false}]}
+
+inputs:
+  - name: token
+    type: string
+    required: false
+    description: 留空用试验台登录态；配额按 token 里的 sub 分账
+    example: （留空，用登录态）
+
+outputs:
+  - name: subject
+    type: string
+    description: 配额归属的主体
+  - name: routes
+    type: array<string>
+    description: 当前可用的路由名
+  - name: limits
+    type: array<QuotaLimitState>
+    description: 各档限额；window_seconds 为 null 表示累计口径
+  - name: limits[].exhausted
+    type: boolean
+    description: 已用是否达到上限；为 true 时下一次调用会被拒
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: model.quota
+
+related:
+  - model.invoke
+  - model.stream

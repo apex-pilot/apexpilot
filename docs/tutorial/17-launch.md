@@ -224,6 +224,6 @@ store 指向同一个文件**，也别把 `close()` 忘了。
 
 **全书完。**
 
-回到 [目录](README.md)｜出问题时先看 [quickstart](../quickstart.md) 和 [能力清单](../能力清单.md)
+回到 [目录](README.md)｜出问题时先看 [API 参考](../api/index.md) 与 [能力总览](../README.md)
 
 > 🧪 **可以点着看**：`cd workbench && npm run dev` → 「使用方案」→ **⑪ 叠加层：鉴权 / 限流 / 计量 / 策略**（上线前要验的那几层，都能点一遍）

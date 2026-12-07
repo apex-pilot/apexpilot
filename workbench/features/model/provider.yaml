@@ -1,0 +1,144 @@
+feature: model.provider
+title: Agent 走模型网关
+module: model
+status: stable
+
+description:
+  what: 把「某主体 × 某路由」绑成一个 ModelProvider 形状的视图，交给 Agent(model=...)。此后 agent 的每一轮模型调用都走网关的准入（路由 → scope → 配额）与结算（账本 + 计量），调用方拿到的 usage 与账本记的是同一份。
+  why: Agent 持有的 model 只有 astream(messages) 一个位置参数，而网关的准入需要「谁在调」和「调哪条路由」两个上下文。没有这层就只能让 agent 直接打裸 provider——scope、配额、记账全失效，而调用方完全看不出区别：返回的文本一模一样，只有账本不会涨。
+  notDoing: 不缓存这个视图（它持有 principal，按主体缓存等于让缓存键变成「谁在用」，而主体数没有上界）；不翻译准入异常（QuotaExceededError 不是 ModelError，翻译成模型错误会让 ReAct 当成可自愈反复重试，那正是配额被刷穿的方式）；不含任何供应商 wire 格式——那是 ModelProvider 实现方的事。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.agentkit import Agent
+    from apexpilot.agentkit.message import Message
+    from apexpilot.agentkit.model import BaseModelProvider, ModelCapabilities, ModelChunk, Usage
+    from apexpilot.gateway.model import (
+        MemoryQuotaLedger,
+        ModelGateway,
+        ModelRoute,
+        QuotaLimit,
+        StaticQuotaPolicy,
+        grant_with,
+    )
+    from apexpilot.kernel.policy import Principal
+
+
+    class EchoProvider(BaseModelProvider):
+        @property
+        def model_id(self) -> str:
+            return "vendor/gpt-x"
+
+        @property
+        def capabilities(self) -> ModelCapabilities:
+            return ModelCapabilities(supports_streaming=True)
+
+        async def _astream(self, messages, *, tools, **options):
+            yield ModelChunk(
+                delta_text=f"收到：{messages[-1].text}",
+                usage=Usage(input_tokens=10, output_tokens=5),
+                finish_reason="stop",
+            )
+
+
+    ledger = MemoryQuotaLedger()
+    gateway = ModelGateway(
+        [ModelRoute("smart", EchoProvider())],
+        quota_policy=StaticQuotaPolicy(
+            grant_with(QuotaLimit("daily", 10_000, window_seconds=86_400))
+        ),
+        ledger=ledger,
+    )
+    principal = Principal(subject_id="alice", scopes=frozenset({"model:invoke"}))
+
+
+    async def main() -> None:
+        # 一行：principal 与路由名被绑进一个 ModelProvider
+        agent = Agent(
+            name="q",
+            instructions="用一句话回答用户。",
+            model=gateway.provider_for(principal, "smart"),
+        )
+        result = await agent.run([Message.user("你好")])
+
+        print(agent.model.model_id)              # smart —— 路由名，不是 vendor/gpt-x
+        print(result.usage.total_tokens)         # 15
+        print([s.used for s in gateway.quota_state(principal)])   # [15]
+
+
+    asyncio.run(main())
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s localhost:8000/model/governed \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"model":"smart","message":"你好"}'
+    # => {"model":"smart","vendor_model":"demo/smart",
+    #     "capabilities":{"supports_tools":false,"supports_streaming":true,...},
+    #     "text":"[demo/smart] 收到：你好","usage":{"total_tokens":15,...},
+    #     "ledger":[{"name":"daily","before":0,"after":15,"delta":15}, ...]}
+
+    # 换成 premium 会 403：那条路由要求 model:premium，而 agent 不会把它吞成一次工具失败
+    curl -s -o /dev/null -w '%{http_code}\n' localhost:8000/model/governed \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"model":"premium","message":"你好"}'
+    # => 403
+
+inputs:
+  - name: model
+    type: string
+    required: false
+    description: 路由名（不是供应商 model_id）；改成 premium 可看到 403
+    example: smart
+  - name: message
+    type: string
+    required: false
+    description: 交给 agent 的一句话；不要用空串——那会先被 400 拒掉
+    example: 你好
+
+outputs:
+  - name: model
+    type: string
+    description: 对外报的路由名；与底层 vendor_model 故意分离
+  - name: vendor_model
+    type: string
+    description: 底层 provider 的 model_id，只用于对照「两者确实是两个东西」
+  - name: capabilities
+    type: object
+    description: 被路由 provider 的能力，原样透传；网关自己从不声明能力
+  - name: text
+    type: string
+    description: agent 的最终答复
+  - name: usage.total_tokens
+    type: integer
+    description: agent 聚合后的用量；与账本本次增量一致
+  - name: ledger
+    type: array<QuotaDelta>
+    description: 各档额度调用前后的差值；delta 为 0 说明这次没记账
+  - name: ledger[].delta
+    type: integer
+    description: 本次调用记到这一档的量；正常应等于 usage.total_tokens
+
+errors:
+  - code: HTTP_403
+    message: 缺少该路由要求的 scope
+    trigger: 把 model 改成 premium（它要求 model:premium）后运行
+  - code: HTTP_404
+    message: 路由名不存在
+    trigger: 把 model 改成 nope 后运行——装配期就失败，不会空跑一轮
+  - code: HTTP_400
+    message: message 为空
+    trigger: 把 message 改成空格后运行
+
+tester:
+  type: form
+  preset: model.provider
+
+related:
+  - model.invoke
+  - model.quota
+  - agentkit.agent-run

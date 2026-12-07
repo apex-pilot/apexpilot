@@ -1,0 +1,130 @@
+feature: agentkit.replay
+title: 执行重放（模型响应 tape）
+module: agentkit
+status: stable
+
+description:
+  what: 把一次模型调用的完整响应录成 tape（单文件 JSON，按请求内容哈希索引），之后用**同一份请求**放回来，逐 chunk 一致。`record` 打真实模型并落盘，`replay` 的 provider 是 `None`——回放这条路径上没有任何供应商可打，所以 CI 里不需要 API key。
+  why: 模型输出本身不可复现（温度、版本、供应商漂移），所以「重放执行」必须先有**确定性**，再有「对比」。没有 tape 时，依赖模型的测试只有两个结局：要么联网（慢、要 key、偶尔闪红），要么把断言放宽到「有没有返回文本」——那等于什么都没验。tape 把「同输入同结果」变成可执行的约束，后面「工具调用序列对比」才有意义（否则每次工具序列都可能不同，只能比结构比不了内容）。
+  notDoing: 不按调用序号回放（少调一次、多调一次就全错；内容哈希天然满足「同输入同结果」，改提示词后旧 tape 会自动 miss 而不是误命中）；不在 replay 模式静默降级去打真实模型（那样「确定性测试」会变成偶尔联网、偶尔结果不同却仍然绿的测试，比没有 tape 更糟）；不录工具结果（工具副作用属于「工具序列对比」那一层，混进来就分不清是模型变了还是工具变了）；不在中途 `break` 时写 tape（半截响应回放出去，症状是「模型总是只说半句」）；不做自动脱敏——tape 里是完整 messages 与模型输出，可能含用户数据，该由录的人负责，自动脱敏漏一处就是数据泄露。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.agentkit import (
+        BaseModelProvider,
+        FileTapeStore,
+        Message,
+        ModelChunk,
+        TapeMissError,
+        TapeMode,
+        TapeProvider,
+    )
+
+
+    class Echo(BaseModelProvider):
+        """任何 BaseModelProvider 都能被 tape 包住；这里用回显代替真供应商。"""
+
+        model_id = "demo/smart"
+
+        async def _astream(self, messages, *, tools, **options):
+            yield ModelChunk(delta_text=f"收到：{messages[-1].text}")
+
+
+    store = FileTapeStore("tapes/regression.json")
+
+    # ① 录：打一次真实 provider，完整消费后才写入
+    recorder = TapeProvider(Echo(), store, mode=TapeMode.RECORD, model_id="demo/smart")
+    reply = asyncio.run(recorder.ainvoke([Message.user("把发布顺序讲一遍")]))
+    print(recorder.stats())      # {'mode': 'record', ..., 'recorded': 1, 'partial': 0}
+
+    # ② 放：wrapped=None —— 这条路径上没有供应商可打，CI 里不需要 API key
+    player = TapeProvider(None, store, mode=TapeMode.REPLAY, model_id="demo/smart")
+    same = asyncio.run(player.ainvoke([Message.user("把发布顺序讲一遍")]))
+    assert same.message.text == reply.message.text
+    print(player.stats())        # {'mode': 'replay', 'hits': 1, 'misses': 0, ...}
+
+    # ③ 改一个字就 miss：直接报错，不会静默改打真实模型
+    try:
+        asyncio.run(player.ainvoke([Message.user("把发布顺序讲两遍")]))
+    except TapeMissError as exc:
+        print(exc)               # tape 未命中 key=... 修法：用 TapeMode.RECORD 重跑一次
+
+    # 开发期想「有则放、无则录」就换 AUTO：缓存命中时不碰网络
+    auto = TapeProvider(Echo(), store, mode=TapeMode.AUTO, model_id="demo/smart")
+    asyncio.run(auto.ainvoke([Message.user("一条没录过的请求")]))   # 录
+    asyncio.run(auto.ainvoke([Message.user("一条没录过的请求")]))   # 放
+    print(auto.stats()["hits"], auto.stats()["recorded"])            # 1 1
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # compare = 一次跑完三步：录 → 放 → 未命中，是面板默认动作
+    curl -s -X POST localhost:8000/agent/replay -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"message":"把发布顺序讲一遍","action":"compare"}'
+    # => {"action":"compare","model_id":"demo/tape",
+    #     "store":{"path":"/tmp/apexpilot-tape-xxx/demo-tape.json","schema_version":1,"tapes":1,...},
+    #     "steps":[{"action":"record","key":"3f2a…","chunks":3,"stats":{"recorded":1,...}},
+    #              {"action":"play","matches_tape":true,"stats":{"hits":1,"recorded":0,...}},
+    #              {"action":"miss","rejected":true,"code":"TAPE_MISS","error":"tape 未命中 key=…"}]}
+
+    # 只回放（不录）：tape 里没有这条就 400 + TAPE_MISS，绝不改成打真实模型
+    curl -s -X POST localhost:8000/agent/replay -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"message":"从没录过的请求","action":"play"}'
+    # => 400 {"error":{"code":"TAPE_MISS","message":"tape 未命中 key=… 修法：用 TapeMode.RECORD 重跑一次…"}}
+    # tape 完全为空时执行 play，会先被拦下来（不去构造一个没有供应商的 provider）：
+    # => 400 {"error":{"code":"bad_request","message":"tape 还是空的：先点一次 record…"}}
+
+    # 看落盘结果：是否按 key 排序、每条几个 chunk
+    curl -s localhost:8000/agent/replay/tapes -H "authorization: Bearer $TOKEN"
+    # => {"count":2,"sorted_by_key":true,"schema_version":1,
+    #     "tapes":[{"key":"…","model_id":"demo/tape","chunks":3,"text":"[demo/tape] 收到：…"}]}
+
+    # 注意：demo 的 tape 写临时目录（录制内容含明文，不该进仓库）。提交当回归基准时
+    # 自己指定 FileTapeStore 路径，并且**先脱敏再提交**。
+
+inputs:
+  - name: message
+    type: string
+    required: true
+    description: 要发给模型的一句话。它就是 tape 主键的一部分——改一个字，回放就会 miss
+    example: 把发布顺序讲一遍
+  - name: action
+    type: enum(record|play|miss|compare|tapes)
+    required: false
+    description: record 只录 / play 只放 / miss 换一条没录过的请求检验报错 / compare 三步连跑（默认）/ tapes 只看已落盘的 tape
+    example: compare
+
+outputs:
+  - name: steps
+    type: array<object>
+    description: 按动作排列的执行记录。record 带 key 与 chunks；play 带 matches_tape（与 tape 文件逐字节一致）；miss 带 rejected 与 error
+  - name: store
+    type: object
+    description: tape 文件的位置、schema 版本、条数与字节数——"真落盘了"的证据
+  - name: model_id
+    type: string
+    description: 参与哈希的模型标识。写成别的值会导致永远 miss，所以它必须显式出现在结果里
+
+errors:
+  - code: HTTP_400
+    message: message 为空 / action 不在五值内 / tape 为空时执行 play
+    trigger: 把 message 清空后点运行，或先不录直接点 play
+  - code: TAPE_MISS
+    message: replay 模式没命中 tape：直接报错（400），不会静默改打真实模型
+    trigger: action 选 miss（它故意用一条没录过的请求回放），或 action=play 时换一句没录过的话
+  - code: HTTP_403
+    message: 没有 chat scope
+    trigger: 换成不带 chat scope 的 token 后点运行
+
+tester:
+  type: form
+  preset: agentkit.replay
+
+related:
+  - agentkit.compress
+  - agentkit.recall

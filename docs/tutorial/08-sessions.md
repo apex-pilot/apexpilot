@@ -97,7 +97,7 @@ except SessionPoolError:
   这是部署时最常见的一笔误账（第 17 章会再提一次）。
 
 完整规则（空闲回收、坏会话不放回池、`closer`）见
-[quickstart 第 13 节](../quickstart.md#13-会话)。
+[API 参考 · 会话](../api/session.md)。
 
 ## 8.3 检查点：执行到哪了
 

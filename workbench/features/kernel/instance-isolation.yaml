@@ -1,0 +1,46 @@
+feature: kernel.instance-isolation
+title: 多实例隔离
+module: kernel
+status: stable
+
+description:
+  what: 同进程内两个 app 的事件总线、工具注册表、策略、任务队列、模型缓存、模块清单各自独立，互不可见。
+  why: 插件生态要求「一个宿主进程里装多个应用」时，任何共享可变状态都会让 A 的改动泄漏到 B，且极难复现。
+  notDoing: 不隔离进程级资源（端口、根 logger、事件循环）——那是宿主的；也不做跨进程隔离。
+
+usage:
+  sdk: |
+    # 顶层包只导出 __version__（import 零副作用 + 分层入口），内核入口在 apexpilot.kernel
+    from apexpilot.kernel import create_app, Settings
+
+    a = create_app(Settings(app_name="a", env="test"))
+    b = create_app(Settings(app_name="b", env="test"))
+    a.ctx.tool_registry.register("module:x.echo", lambda: "A")
+
+    assert not b.ctx.tool_registry.has("module:x.echo")   # 互不可见
+  http: |
+    # 无 HTTP 接口。
+
+inputs:
+  - name: app_count
+    type: integer
+    required: false
+    description: 同时创建的实例数
+    example: 2
+
+outputs:
+  - name: isolated
+    type: boolean
+    description: 六项容器是否全部互不可见
+
+errors:
+  - code: APP_STATE_ERROR
+    message: 已 shutdown 的 app 再次 startup
+    trigger: 先 shutdown() 再 startup()
+
+tester:
+  type: form
+  preset: kernel.instance-isolation
+
+related:
+  - kernel.app-factory

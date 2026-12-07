@@ -1,0 +1,53 @@
+# 试验台链路自检：验证「面板 → src/api → 后端」整条链是通的。
+#
+# 为什么它属于 workbench 模块而不是 tasks 模块：它验证的对象是试验台本身，
+# 不是任务功能。归到 tasks 会让人误以为「任务功能已经迁到新框架」。
+feature: workbench.tasks-probe
+title: 任务列表链路自检
+module: workbench
+status: stable
+
+description:
+  what: 通过既有 tasksApi.list 拉取当前用户的任务列表，并在面板上展示真实响应与耗时。
+  why: 试验台的价值在于「点一下就看到真东西」。这条用无副作用的只读接口，验证面板到后端的链路通畅，也是后续每个功能面板的样板。
+  notDoing: 不做任务创建/启停（那些有副作用，需要单独的确认流程），不缓存响应，不对返回数据做任何加工。
+
+usage:
+  sdk: |
+    # 新框架的 HTTP 层尚未提供，本项验证的是试验台既有链路。
+    # 等 gateway 就绪后，这里会替换为 SDK 调用：
+    #   from apexpilot.kernel import create_app
+    #   app = create_app(Settings(app_name="demo"))
+    #   async with app.client() as client:
+    #       tasks = await client.get("/tasks", params={"limit": 10})
+    from workbench.src.api.tasks import tasksApi  # 示意：前端 SDK 层
+  http: |
+    curl -s "$BASE_URL/api/tasks?limit=10" \
+      -H "Authorization: Bearer $TOKEN"
+
+inputs:
+  - name: limit
+    type: integer
+    required: false
+    description: 返回条数上限，默认 10
+    example: 10
+
+outputs:
+  - name: items
+    type: array<TaskItem>
+    description: 任务列表；后端分页模式下位于 items 字段
+  - name: total
+    type: integer
+    description: 总数（仅分页模式返回）
+
+errors:
+  - code: HTTP_401
+    message: 未登录或 token 失效
+    trigger: 清除本地 token 后点击运行
+
+tester:
+  type: form
+  preset: tasks.list
+
+related:
+  - agentkit.agent-run

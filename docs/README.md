@@ -1,38 +1,36 @@
-<!-- 本文件由 workbench/scripts/gen-docs.mjs 从 workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
+<!-- 本文件由 sdk/workbench/scripts/gen-docs.mjs 从 sdk/workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
 
 # ApexPilot Framework SDK 文档
 
-共 66 项能力，其中 56 项可用或灰度。这份文档**由 manifest 生成**，
+共 78 项能力，其中 78 项可用或灰度。这份文档**由 manifest 生成**，
 不再维护第二份手写清单 —— 想确认某个能力现在什么状态，这里就是准确答案。
 
 ## 先看这里
 
-- [快速开始](quickstart.md) —— 从零到一个能跑的 agent，约 5 分钟
+- [系统教程](tutorial/README.md) —— 从零做一个多智能体平台，17 章顺序做完
 - [API 参考总索引](api/index.md) —— 按模块列出全部能力
 
 ## 能力总览
 
 | 模块 | 能力数 | 其中可用 |
 |---|---|---|
-| [agentkit](api/agentkit.md) | 6 | 6 |
+| [agentkit](api/agentkit.md) | 10 | 10 |
 | [auth](api/auth.md) | 3 | 3 |
 | [cli](api/cli.md) | 2 | 2 |
 | [connector](api/connector.md) | 2 | 2 |
 | [context](api/context.md) | 1 | 1 |
 | [event](api/event.md) | 4 | 4 |
-| [gateway](api/gateway.md) | 4 | 4 |
-| [kernel](api/kernel.md) | 7 | 7 |
-| [knowledge](api/knowledge.md) | 3 | 3 |
-| [mcp](api/mcp.md) | 4 | 3 |
-| [memory](api/memory.md) | 4 | 4 |
-| [model](api/model.md) | 8 | 6 |
-| [modules](api/modules.md) | 1 | 1 |
-| [non-goals](api/non-goals.md) | 3 | 0 |
+| [gateway](api/gateway.md) | 8 | 8 |
+| [kernel](api/kernel.md) | 11 | 11 |
+| [knowledge](api/knowledge.md) | 6 | 6 |
+| [mcp](api/mcp.md) | 6 | 4 |
+| [memory](api/memory.md) | 5 | 5 |
+| [model](api/model.md) | 10 | 8 |
+| [modules](api/modules.md) | 2 | 2 |
 | [plugins](api/plugins.md) | 2 | 2 |
-| [sandbox](api/sandbox.md) | 2 | 2 |
+| [sandbox](api/sandbox.md) | 3 | 3 |
 | [session](api/session.md) | 2 | 2 |
-| [vertical](api/vertical.md) | 5 | 0 |
-| [workbench](api/workbench.md) | 3 | 1 |
+| [workbench](api/workbench.md) | 1 | 1 |
 
 ## 状态口径
 
@@ -42,7 +40,6 @@
 | 灰度（`beta`） | 已实现，接口仍可能调整 | 可以，但留意变更 |
 | 开发中（`wip`） | 部分可用，缺关键能力 | 不建议 |
 | 规划中（`planned`） | 尚未实现 | 不行 |
-| 不支持（`unsupported`） | **明确不做**，由宿主实现或与 SDK 边界不符；理由写在各自的 notDoing 里 | 不要指望 |
 
 状态不是自称：`workbench` 的契约测试会检查「标了可用的功能是否真有可运行面板」，
 只知道写 happy path 的条目过不了那道门。
@@ -55,8 +52,7 @@ npm run docs:gen     # 按 features/**/*.yaml 重新生成
 npm test             # 含漂移检测：生成物与磁盘不一致会失败
 ```
 
-`quickstart.md` 是手写的（讲的是上手路径，无法从 manifest 推导），生成器不会覆盖它。
-`tutorial/` 下的 17 章同样手写。
+`tutorial/` 下的 17 章是手写的（讲的是上手路径，无法从 manifest 推导），生成器不会覆盖它。
 
 ### 手写文档由测试守门
 

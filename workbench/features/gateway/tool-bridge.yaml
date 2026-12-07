@@ -1,0 +1,72 @@
+feature: gateway.tool-bridge
+title: HTTP 接口转工具（ToolBridge）
+module: gateway
+status: stable
+
+description:
+  what: 把一个已有 HTTP 接口描述成 ToolSpec 交给 Agent：主机白名单、凭证注入、超时重试、响应裁剪四件事在这一层统一处理，最终产物与 @tool / MCP 工具形状一致。
+  why: 手写「发个请求的函数」每次都会漏这四件里的至少一件：白名单漏了会被模型诱导去打内网任意地址，凭证塞进 URL 或 body 会进日志，响应不裁剪会把整个HTML 塞进上下文。统一成 ToolSpec 之后，Agent 不关心工具来自哪里，但协议错误仍然分得清。
+  notDoing: 不做通用 HTTP 客户端与连接池管理；不做响应体的 JSON Schema 自动推断；不替宿主决定哪些内网域名可访问（白名单是宿主配置）。
+
+usage:
+  sdk: |
+    from apexpilot.gateway.tool_bridge import HttpToolSpec, StaticCredentials, ToolBridge
+
+    spec = HttpToolSpec(
+        tool_id="deploy.latest_release", method="GET",
+        url="https://deploy.internal/api/services/{service}/releases/latest",
+        parameters={"service": {"type": "string"}},
+        required=("service",),
+    )
+    bridge = ToolBridge(credentials=StaticCredentials(headers={"authorization": "Bearer ..."}))
+    print(spec.tool_id, type(bridge).__name__)
+  http: |
+    # 没有独立 HTTP 端点：它是装配期把接口登记成工具，运行时由 Agent 调用。
+    # 验证方式见 tester.commands；行为由 sdk/tests/test_tool_bridge.py 钉住。
+
+inputs:
+  - name: tool_id
+    type: string
+    required: true
+    description: 带命名空间的标识（如 deploy.latest_release），用点分隔；不含冒号
+    example: deploy.latest_release
+  - name: url
+    type: string
+    required: true
+    description: 目标 URL，可含 {占位符}；主机必须在白名单内
+    example: https://deploy.internal/api/services/{service}/releases/latest
+  - name: response_path
+    type: string
+    required: false
+    description: 只取响应里的这部分，避免把整页塞进上下文
+    example: release.version
+
+outputs:
+  - name: tool_spec
+    type: object
+    description: 交给 Agent 的 ToolSpec（含 inputSchema）
+  - name: call_record
+    type: object
+    description: 本次调用的耗时、状态码与裁剪后结果
+
+errors:
+  - code: BridgePolicyError
+    message: 目标主机不在白名单，或方法不被允许
+    trigger: 跑 tests/test_tool_bridge.py 的白名单用例
+  - code: BridgeTimeoutError
+    message: 超时且重试耗尽
+    trigger: 跑同一测试文件里的超时用例
+  - code: BridgeCredentialError
+    message: 缺凭证或凭证注入位置不合法
+    trigger: 不传 credentials 直接调用受保护接口
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.gateway.tool_bridge import ToolBridge, HttpToolSpec, StaticCredentials, BridgePolicyError; s=HttpToolSpec(\"deploy.latest_release\",\"GET\",\"https://example.invalid/x\"); print(s.tool_id, ToolBridge.__name__, StaticCredentials.__name__, BridgePolicyError.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_tool_bridge.py -q --basetemp=/tmp/apexpilot-tool-bridge'
+
+related:
+  - agentkit.tool-schema
+  - mcp.client

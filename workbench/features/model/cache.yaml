@@ -1,0 +1,105 @@
+feature: model.cache
+title: 模型响应缓存
+module: model
+status: stable
+
+description:
+  what: 用 CachingProvider 给任意 ModelProvider 包一层缓存。默认关闭；带工具、高温、多模态的请求永不缓存；流式按原块边界回放，命中时逐块到达的节奏与真实调用一致。
+  why: 同一份请求反复打真实模型是最常见的浪费（试验台连点、CI 重跑、文档示例）。但缓存错了比不缓存更糟——带工具的请求缓存后工具调用序列会消失，高温请求缓存后多样性没了。所以跳过条件写死在策略里，且每次跳过都记具体原因（disabled / tools / temperature / multimodal:*），命中率低时能查出来。写入失败只累加 dropped，不拖垮业务。
+  notDoing: 默认不缓存（enabled=False 是硬规则，上收能力默认关）；不缓存带工具的请求（除非显式 cache_tool_calls=True）；不缓存温度超过 temperature_max 的请求；不跨进程序列化（进程内 MemoryCacheStore）；不改变 ModelProvider 协议。
+
+usage:
+  sdk: |
+    # runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+    from apexpilot.agentkit import BaseModelProvider, ModelChunk
+    from apexpilot.agentkit.cache import CachePolicy, CachingProvider
+
+
+    class StubProvider(BaseModelProvider):
+        @property
+        def model_id(self) -> str:
+            return "demo/echo"
+
+        async def _astream(self, messages, *, tools=(), **options):
+            yield ModelChunk(delta_text="固定答复", finish_reason="stop")
+
+
+    policy = CachePolicy(enabled=True, ttl=300.0)
+    cached = CachingProvider(StubProvider(), policy=policy)
+    print(policy.enabled, policy.ttl)  # True 300.0
+
+    # cached 仍是 ModelProvider，可直接交给 Agent(model=cached)
+    # stats = cached.stats.as_dict()
+    # print(stats["hits"], stats["skip_reasons"])  # 每次跳过都记原因
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/model/cache -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"enabled":true}'
+    # => {"enabled":true,"same_text":true,"hits":1,"misses":1,"skip_reasons":{}}
+
+    # 关掉缓存：两次都未命中，skip_reasons 记 disabled
+    curl -s -X POST localhost:8000/model/cache -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"enabled":false}'
+    # => {"enabled":false,"hits":0,"misses":2,"skip_reasons":{"disabled":2}}
+
+inputs:
+  - name: enabled
+    type: boolean
+    required: false
+    description: 是否启用缓存，默认 false（上收能力默认关）
+    example: true
+  - name: ttl
+    type: number
+    required: false
+    description: 缓存有效期（秒），默认 300，必须为正
+    example: 300
+  - name: temperature_max
+    type: number
+    required: false
+    description: 温度高于此值不缓存，默认 0.2
+    example: 0.2
+  - name: cache_tool_calls
+    type: boolean
+    required: false
+    description: 是否缓存带工具的请求，默认 false（工具调用序列会丢失）
+    example: false
+  - name: max_entries
+    type: integer
+    required: false
+    description: 内存缓存条目上限，默认 512，至少 1
+    example: 512
+
+outputs:
+  - name: hits
+    type: integer
+    description: 命中次数
+  - name: misses
+    type: integer
+    description: 未命中次数
+  - name: skip_reasons
+    type: object
+    description: 各跳过原因的计数（disabled / tools / temperature / multimodal:* / store_error）
+
+errors:
+  - code: ValueError
+    message: ttl 必须为正（秒）
+    trigger: 构造 CachePolicy(ttl=0)
+  - code: ValueError
+    message: billing 只能是 none / full
+    trigger: 构造 CachePolicy(billing="partial")
+  - code: ValueError
+    message: max_entries 必须 >= 1
+    trigger: 构造 CachePolicy(max_entries=0)
+
+tester:
+  type: form
+  preset: model.cache
+
+related:
+  - model.invoke
+  - model.stream
+  - model.sse

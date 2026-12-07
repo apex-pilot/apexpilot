@@ -1,0 +1,67 @@
+feature: gateway.openapi
+title: OpenAPI 生成与漂移检测
+module: gateway
+status: stable
+
+description:
+  what: 从路由注册表与真实 ASGI 路由生成 OpenAPI 文档，逐项比对声明与实现，报告新增 / 缺失 / 冲突的操作，并把每次变更记成 ChangeEntry。
+  why: 手写文档一定会和路由脱节，而脱节的文档比没有更糟——集成方按它排期，联调最后一天才发现路径不存在。生成不碰运行时热路径，只读注册表；漂移检测给出的是「哪条声明对不上哪条路由」，不是一句「版本不一致」。
+  notDoing: 不做 Swagger UI 托管与在线调试台；不做客户端代码生成；不替宿主决定哪些路由要对外暴露（由 manifest 白名单控制）。
+
+usage:
+  sdk: |
+    from apexpilot.gateway.openapi import OpenAPIRegistry, OperationSpec
+
+    reg = OpenAPIRegistry()
+    spec = OperationSpec(method="GET", path="/health", summary="健康检查")
+    print(type(reg).__name__, spec.method, spec.path, spec.summary)
+  http: |
+    # 没有独立 HTTP 端点：文档由宿主在启动时挂到 /openapi.json 等路径。
+    # 验证方式见 tester.commands；行为由 sdk/tests/test_openapi.py 钉住。
+
+inputs:
+  - name: method
+    type: string
+    required: true
+    description: HTTP 方法
+    example: GET
+  - name: path
+    type: string
+    required: true
+    description: 路由路径
+    example: /health
+  - name: secured
+    type: boolean
+    required: false
+    description: 该操作是否需要凭证，默认 true
+    example: true
+
+outputs:
+  - name: document
+    type: object
+    description: 由注册表生成的 OpenAPI 文档
+  - name: changes
+    type: array<ChangeEntry>
+    description: 声明与真实路由的差异清单
+  - name: deprecated
+    type: array<string>
+    description: 标记废弃但仍存在的操作
+
+errors:
+  - code: OpenAPIConflictError
+    message: 同一 method + path 被重复声明且内容不同
+    trigger: 跑 tests/test_openapi.py 的冲突用例
+  - code: OpenAPINotFoundError
+    message: 声明里查不到指定 operation
+    trigger: 跑同一测试文件里的未声明路由用例
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.gateway.openapi import OpenAPIRegistry, OperationSpec, OpenAPIConflictError; r=OpenAPIRegistry(); s=OperationSpec(\"GET\",\"/health\",\"健康检查\"); print(type(r).__name__, s.method, s.path, OpenAPIConflictError.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_openapi.py -q --basetemp=/tmp/apexpilot-openapi'
+
+related:
+  - gateway.middleware-chain
+  - gateway.unified-response

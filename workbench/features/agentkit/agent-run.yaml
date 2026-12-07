@@ -1,0 +1,166 @@
+feature: agentkit.agent-run
+title: 单 Agent 运行
+module: agentkit
+status: stable
+
+description:
+  what: 给定角色设定、模型与工具集，跑一轮 ReAct 循环：问模型 → 执行工具 → 回填结果 → 再问，直到模型给出不含工具调用的答复，或撞上 `max_steps` 预算。轨迹里每一步都可观察（`model_start` / `tool_call` / `tool_result` / `text_delta` / `step_end` / `final`）。
+  why: 「模型与工具怎么交替」这段编排是所有 agent 的共同骨架，业务只该声明 agent 是什么，不该每处手写一遍循环。更关键的是把**预算**做成显式参数：没有 `max_steps`，模型一旦反复调同一个工具就会无限烧钱，而且表现是「请求卡住」——最坏的一类故障，既没报错也没结果。让超预算抛错（而不是静默返回半截轨迹），调用方才能区分「跑完了」和「被我掐断了」。
+  notDoing: 不做图调度与并发分支（那是执行器/编排的活）；不做挂起恢复与状态持久化（检查点属于会话与审批的边界，不是单次 run）；不做重试策略（模型失败重试是适配器的事）；不内置任何具体供应商（`ModelProvider` 由宿主实现）—— 内置的只有**协议适配器** `providers.OpenAICompatibleProvider`，它只认 `POST /chat/completions` 这套协议，端点、模型、凭证、计量归属全由宿主给；接非兼容协议的厂商仍需宿主自己实现 `ModelProvider`。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.agentkit import Agent, AgentLimits, Message
+    from apexpilot.agentkit.message import Role, ToolCall
+    from apexpilot.agentkit.model import BaseModelProvider, ModelCapabilities, ModelChunk, Usage
+    from apexpilot.agentkit.tool import tool
+
+
+    @tool(id="demo.clock")
+    def clock() -> str:
+        """返回当前 UTC 时间。"""
+        return "2026-01-01T08:00:00+00:00"
+
+
+    class OneToolProvider(BaseModelProvider):
+        """第一轮发起工具调用，第二轮据结果作答。"""
+
+        @property
+        def model_id(self) -> str:
+            return "demo/one-tool"
+
+        @property
+        def capabilities(self) -> ModelCapabilities:
+            # 基类默认「不支持工具」，不覆写这行会在传 tools 时被能力校验拒掉
+            return ModelCapabilities(supports_tools=True)
+
+        async def _astream(self, messages, *, tools=(), **options):
+            # 用「历史里有没有 role=tool」判断第几轮：计数器会在并发时串台
+            tool_message = next((m for m in reversed(messages) if m.role is Role.TOOL), None)
+            if tool_message is None:
+                yield ModelChunk(
+                    delta_tool_calls=(
+                        ToolCall(id="c1", name="demo.clock", arguments={}),
+                    ),
+                    finish_reason="tool_calls",
+                )
+                return
+            yield ModelChunk(delta_text=f"现在是 {tool_message.text}")
+            yield ModelChunk(usage=Usage(input_tokens=10, output_tokens=8), finish_reason="stop")
+
+
+    agent = Agent(
+        name="clock-agent",
+        instructions="先用 demo.clock 查时间，再回答。",
+        model=OneToolProvider(),
+        tools=(clock,),
+        limits=AgentLimits(max_steps=4),
+    )
+
+    result = asyncio.run(agent.run([Message.user("现在几点？")]))
+    print(result.steps)               # 2：一轮调工具，一轮作答
+    print(result.message.text)        # 现在是 2026-01-01T08:00:00+00:00
+    print(len(result.tool_results))   # 1
+    print(result.usage.total_tokens)  # 各轮累加
+
+    # 预算掐断是异常，不是「返回半截」：调用方必须能区分这两种结果。
+    # 预算属于构造期属性，临时改要用 replace，别去改共享实例
+    from dataclasses import replace
+
+    from apexpilot.agentkit import AgentBudgetExceededError
+
+    tight = replace(agent, limits=AgentLimits(max_steps=1))
+    try:
+        asyncio.run(tight.run([Message.user("现在几点？")]))
+    except AgentBudgetExceededError as exc:
+        print("超预算：", exc)
+
+    # ---- 真机验收记录 ----
+    # 上面的 OneToolProvider 是假的：它只能证明「我们设计的协议形态自洽」，证明不了
+    # 「真模型的形态我们认得」。真模型的关键差异是 tool_calls **分片到达**——同一 index
+    # 的 arguments 逐字符 push，必须在适配层按 index 累积后一次性产出完整 ToolCall。
+    #
+    # sdk/examples/providers/deepseek.py 是最小可用的真实适配器（标准库 urllib，
+    # 零额外依赖，线程 + asyncio.Queue 桥接流式）；sdk/examples/verify_agent_run.py
+    # 用它跑完整 ReAct（模型必须调两个工具、拿到结果、再给结论）：
+    #   export DEEPSEEK_API_KEY=sk-...
+    #   python -m examples.verify_agent_run
+    # 2026-12-05 实测 deepseek-flash：steps=2、工具轨迹 clock → lookup:deploy、
+    # 1.3~2.0s，连跑 4 次行为一致，答案里的时间戳与工具返回值吻合（不是编的）。
+    # 这两个文件**不属于 SDK**（见 notDoing：不内置供应商），只作为宿主参考。
+  http: |
+    # 先起 demo：cd sdk && python -m examples.demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # ① 一次完整循环：模型发起工具调用 → Agent 执行 → 结果回灌 → 最终答复
+    curl -s -X POST localhost:8000/agent/run -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"text":"现在几点？"}'
+    # => {"steps":2,
+    #     "tools":[{"call_id":"call-demo-1","ok":true,"value":"2026-12-05T12:32:45+00:00"}],
+    #     "events":[{"type":"model_start","step":1},{"type":"tool_call","step":1},
+    #               {"type":"tool_result","step":1},{"type":"step_end","step":1},
+    #               {"type":"model_start","step":2},…,{"type":"final","step":2}],
+    #     "text":"[demo/agent] 工具返回：2026-…","usage":{"total":…}}
+
+    # ② 预算故意调小：必须报 AGENT_BUDGET_EXCEEDED，而不是返回半截轨迹
+    curl -s -X POST localhost:8000/agent/run -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"text":"现在几点？","max_steps":1}'
+    # => 400 {"error":{"code":"AGENT_BUDGET_EXCEEDED","message":"agent 'demo-agent' 在 1 轮内未收敛…"}}
+
+    # ③ 空输入：是「你传错了」，也是 400
+    curl -s -X POST localhost:8000/agent/run -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"text":"   "}'
+    # => 400 {"error":{"code":"bad_request","message":"text 不能为空…"}}
+
+inputs:
+  - name: text
+    type: string
+    required: true
+    description: 发给 agent 的一句话。demo 的模型会据此发起一次 demo.clock 调用
+    example: 现在几点？
+  - name: max_steps
+    type: integer
+    required: false
+    description: 最多几轮，不填用服务端默认（4）。脚本 provider 每轮都要先发一次工具调用再作答，所以至少要 2 轮才收敛；想专门看「超预算」这条路径，把它改成 1
+    example: "2"
+
+outputs:
+  - name: text
+    type: string
+    description: 最终 assistant 答复（模型拿到工具结果后生成）
+  - name: steps
+    type: integer
+    description: 实际用了几轮。走完一次工具调用至少 2 轮
+  - name: tools
+    type: array<object>
+    description: 每次工具调用的结果。ok=false 是**正常业务结果**，不是异常——工具失败由模型决定要不要换路
+  - name: events
+    type: array<object>
+    description: 完整轨迹。按 step 分组，每轮以 model_start 开头、step_end 收尾，最后一轮以 final 结束
+  - name: usage
+    type: object
+    description: 各轮 token 累加（input / output / total）
+
+errors:
+  - code: AGENT_BUDGET_EXCEEDED
+    message: 超出 max_steps 仍未收敛
+    trigger: max_steps 填 1 后点运行
+  - code: AGENT_INPUT_INVALID
+    message: 输入非法（空消息 / 自带 system 消息）
+    trigger: 需要直接调 SDK；demo 端点会先挡住空 text 并返回 bad_request
+  - code: HTTP_403
+    message: 没有 chat scope
+    trigger: 换成不带 chat scope 的 token 后点运行
+
+tester:
+  type: form
+  preset: agentkit.agent-run
+
+related:
+  - agentkit.tool-schema
+  - agentkit.compress
+  - modules.chat

@@ -1,0 +1,64 @@
+feature: kernel.observability
+title: 可观测底座（日志 / trace / 指标钩子）
+module: kernel
+status: stable
+
+description:
+  what: 零第三方依赖的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。
+  why: 一个进程里跑多个 app 实例时，日志混在一起等于没日志——分不清哪条属于谁。把 app_id / trace_id 做成过滤器的固有字段，比在每个业务函数里手拼前缀可靠。指标钩子未设置时热路径只判一次 None，不建字典、不取时钟，观测不能反过来拖慢业务。
+  notDoing: 不做 Prometheus / OTLP exporter 实现（由宿主接自己的 exporter）；不做日志落库与检索；不改标准库 logging 的全局配置。
+
+usage:
+  sdk: |
+    import logging
+    from apexpilot.kernel.logging import AppLogFilter, AppLogFormatter, get_logger
+    from apexpilot.kernel.trace import Tracer, TraceContext
+    from apexpilot.kernel.metrics import METRIC_NAMES, MetricsRegistry
+
+    tracer = Tracer("demo")
+    print(type(tracer).__name__, TraceContext.__name__, len(METRIC_NAMES), AppLogFilter.__name__)
+  http: |
+    # 没有独立 HTTP 端点：日志与 trace 由宿主接 exporter，指标由 set_metrics_hook 交给宿主。
+    # 试验台里 /metrics/state 与 /audit/state 是两个视图；行为由 sdk/tests/test_trace.py 等钉住。
+
+inputs:
+  - name: app_id
+    type: string
+    required: true
+    description: 实例标识，注入每条日志与 span
+    example: demo
+  - name: observer
+    type: callable
+    required: false
+    description: set_metrics_hook 的观察者；不设时热路径只判一次 None
+    example: my_prometheus_hook
+
+outputs:
+  - name: logger
+    type: logging.Logger
+    description: 带 app_id / trace_id 过滤器的 logger
+  - name: span
+    type: object
+    description: 一次操作的 trace 段，含 trace_id 与耗时
+  - name: samples
+    type: array<MetricSample>
+    description: 交给 observer 的指标样本
+
+errors:
+  - code: NO_HOOK
+    message: 未设 metrics hook，样本不落任何地方但热路径不额外开销
+    trigger: 不调 set_metrics_hook 直接跑业务，观察 MetricsRegistry 不建字典、不取时钟
+  - code: TRACE_MISSING
+    message: 日志缺 trace_id 时无法串联同一次请求
+    trigger: 跑 tests/test_trace.py 的无上下文用例；生产里应由中间件链最外层注入
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.kernel.logging import AppLogFilter, AppLogFormatter, get_logger; from apexpilot.kernel.trace import Tracer, TraceContext; from apexpilot.kernel.metrics import METRIC_NAMES, MetricsRegistry; print(AppLogFilter.__name__, Tracer.__name__, TraceContext.__name__, len(METRIC_NAMES), MetricsRegistry.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_trace.py tests/test_metrics.py -q --basetemp=/tmp/apexpilot-observability'
+
+related:
+  - kernel.metrics
+  - kernel.audit

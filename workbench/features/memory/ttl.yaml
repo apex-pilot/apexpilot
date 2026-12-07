@@ -1,0 +1,73 @@
+feature: memory.ttl
+title: 记忆 TTL 与跨 scope 检索
+module: memory
+status: stable
+
+description:
+  what: 写入时可给存活时长；到期后 get 返回 None、items 与 recall 都不再返回它，但记录仍在库里，要显式调 purge_expired 才真删。recall 支持一次给多个 scope，合并后统一截断。
+  why: 记忆不设 TTL 会无限膨胀；不能跨 scope 检索就只能按主体孤立查。两者都是长期运行的必备而非增强。「不可见」与「已删除」分开，是因为一次读取顺带删数据会让人排查时对不上账。
+  notDoing: 不在读取时自动清理（删除是写操作，该由宿主定时任务显式调）；不做全局枚举清理（MemoryStore 协议不提供全量列举，必须告诉它清哪些 scope）；不做记忆衰减/打分淘汰（那是产品策略）。
+
+usage:
+  sdk: |
+    from apexpilot.adapters.memory import InMemoryStore
+    from apexpilot.kernel import MemoryScope
+    from apexpilot.modules.memory import MemoryService
+
+    svc = MemoryService(InMemoryStore())
+    alice = MemoryScope("user", "alice")
+    thread = MemoryScope("thread", "t-1")
+
+    await svc.put(alice, "tmp", "draft", {"v": 1}, ttl=3600)   # 1 小时后过期
+    await svc.put(alice, "pref", "tone", {"v": "简洁"}, text="回答要简洁")
+
+    # 跨 scope 召回：各 scope 分别召回，合并后统一按分数截断
+    hits = await svc.recall("简洁", [alice, thread], top_k=5)
+
+    svc.purge_expired([alice, thread])   # 物理删除过期条目，返回条数
+
+  http: |
+    TTL 是 PUT 的可选字段（POST /memory/put 加 ttl 秒数）；purge_expired 没有对应端点，应由宿主的定时任务在内部调用——把它做成 HTTP 端点等于把删除权交给外部。
+
+inputs:
+  - name: ttl
+    type: number
+    required: false
+    description: 存活时长（秒或 timedelta）。必须为正数；0/负数会让条目一写入就过期
+    example: '3600'
+  - name: scope
+    type: object|array<object>
+    required: true
+    description: 单个 MemoryScope 或一组。给一组时合并召回
+  - name: top_k
+    type: integer
+    required: false
+    description: 返回条数上限（跨 scope 时是**全局**上限，不是每个 scope 各取）
+
+outputs:
+  - name: expires_at
+    type: string
+    description: 过期时刻（UTC ISO 8601）；null 表示永不过期
+  - name: purged
+    type: integer
+    description: purge_expired 删除的条数
+
+errors:
+  - code: MEMORY_ERROR
+    message: ttl 必须为正数 / 不能是布尔值
+    trigger: put(ttl=0) 或 put(ttl=True)
+  - code: MEMORY_ERROR
+    message: scope 不能为空序列
+    trigger: recall(q, [])
+  - code: MEMORY_INVALID_ERROR
+    message: expires_at 必须是 datetime 或 None
+    trigger: 构造 MemoryEntry 时传字符串
+
+tester:
+  type: form
+  preset: memory.ttl
+
+related:
+  - memory.put
+  - memory.recall
+  - memory.items

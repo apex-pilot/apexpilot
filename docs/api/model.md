@@ -1,21 +1,109 @@
-<!-- 本文件由 workbench/scripts/gen-docs.mjs 从 workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
+<!-- 本文件由 sdk/workbench/scripts/gen-docs.mjs 从 sdk/workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
 
 # model
 
-共 8 项：可用 6 / 灰度 2。
+共 10 项：可用 8 / 灰度 2。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
+| [模型响应缓存](#modelcache) | 可用 | 用 CachingProvider 给任意 ModelProvider 包一层缓存。默认关闭；带工具、高温、多模态的请求永不缓存；流式按原块边界回放，命中时逐块到达的节奏与真实调用一致。 |
 | [模型调用（非流式）](#modelinvoke) | 可用 | 经 ModelGateway 发起一次非流式模型调用，返回文本、结束原因与 token 用量。 |
 | [Agent 走模型网关](#modelprovider) | 可用 | 把「某主体 × 某路由」绑成一个 ModelProvider 形状的视图，交给 Agent(model=...)。此后 agent 的每一轮模型调用都走网关的准入（路由 → scope → 配额）与结算（账本 + 计量），调用方拿到的 usage 与账本记的是同一份。 |
 | [配额状态](#modelquota) | 可用 | 查看当前主体各档配额的已用量、上限、剩余与窗口长度；窗口口径与累计口径并列显示。 |
 | [韧性（重试 / 降级 / 熔断）](#modelresilience) | 可用 | 网关级的三件韧性：按可重试错误退避重试、沿显式链降级、按 provider 模型独立熔断。三件事共用一条调用链，默认全关。 |
+| [运行时模型配置（接你自己的模型）](#modelruntime-config) | 可用 | 在面板上把 `kind` / `base_url` / `model` / `api_key` 下发给 demo_server，之后 `/agent/run` 就走**你的**模型，而不是 demo 的脚本 provider。三个端点——`POST /model/config` 下发、`GET` 读状态、`DELETE` 清除。配置只存进程内存，重启即回到脚本。响应里的 `provider` 是唯一权威：`scripted` 表示没接上，`real:<vendor>:<model>` 才是真接上了。 |
 | [模型调用（真 SSE）](#modelsse) | 可用 | 经 ModelGateway 发起流式调用，并把 Provider 的每一片**即刻**推给客户端（`text/event-stream`）。帧类型三种：`chunk` / `done` / `error`，每帧到达时刻就是时间轴上的时刻。 |
 | [模型调用（流式）](#modelstream) | 可用 | 经 ModelGateway 发起流式调用，逐片拿到增量文本；网关在流结束、调用方中断、provider 抛错三种退出路径上都结算用量。 |
 | [Anthropic Messages 协议适配器](#modelanthropic) | 灰度 | 内置一份零依赖的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。 |
 | [OpenAI 兼容协议适配器](#modelopenai-compat) | 灰度 | 内置一份零依赖的 `ModelProvider` 实现，认的是 **OpenAI 兼容协议**（`POST {base_url}/chat/completions`、SSE 分帧、tool_calls 按 index 分片累积、`stream_options.include_usage`）。DeepSeek / 通义 / 月之暗面 / vLLM / Ollama / one-api 对外都是这套，一份实现覆盖一片。 |
 
 ---
+
+<a id="modelcache"></a>
+
+### 模型响应缓存
+
+- 标识：`model.cache`
+- 状态：**可用**
+
+**是什么。** 用 CachingProvider 给任意 ModelProvider 包一层缓存。默认关闭；带工具、高温、多模态的请求永不缓存；流式按原块边界回放，命中时逐块到达的节奏与真实调用一致。
+
+**解决什么。** 同一份请求反复打真实模型是最常见的浪费（试验台连点、CI 重跑、文档示例）。但缓存错了比不缓存更糟——带工具的请求缓存后工具调用序列会消失，高温请求缓存后多样性没了。所以跳过条件写死在策略里，且每次跳过都记具体原因（disabled / tools / temperature / multimodal:*），命中率低时能查出来。写入失败只累加 dropped，不拖垮业务。
+
+**不做什么。** 默认不缓存（enabled=False 是硬规则，上收能力默认关）；不缓存带工具的请求（除非显式 cache_tool_calls=True）；不缓存温度超过 temperature_max 的请求；不跨进程序列化（进程内 MemoryCacheStore）；不改变 ModelProvider 协议。
+
+#### SDK 用法
+
+```python
+# runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+from apexpilot.agentkit import BaseModelProvider, ModelChunk
+from apexpilot.agentkit.cache import CachePolicy, CachingProvider
+
+
+class StubProvider(BaseModelProvider):
+    @property
+    def model_id(self) -> str:
+        return "demo/echo"
+
+    async def _astream(self, messages, *, tools=(), **options):
+        yield ModelChunk(delta_text="固定答复", finish_reason="stop")
+
+
+policy = CachePolicy(enabled=True, ttl=300.0)
+cached = CachingProvider(StubProvider(), policy=policy)
+print(policy.enabled, policy.ttl)  # True 300.0
+
+# cached 仍是 ModelProvider，可直接交给 Agent(model=cached)
+# stats = cached.stats.as_dict()
+# print(stats["hits"], stats["skip_reasons"])  # 每次跳过都记原因
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST localhost:8000/model/cache -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"enabled":true}'
+# => {"enabled":true,"same_text":true,"hits":1,"misses":1,"skip_reasons":{}}
+
+# 关掉缓存：两次都未命中，skip_reasons 记 disabled
+curl -s -X POST localhost:8000/model/cache -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"enabled":false}'
+# => {"enabled":false,"hits":0,"misses":2,"skip_reasons":{"disabled":2}}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `enabled` | `boolean` | 否 | 是否启用缓存，默认 false（上收能力默认关）<br>例：`true` |
+| `ttl` | `number` | 否 | 缓存有效期（秒），默认 300，必须为正<br>例：`300` |
+| `temperature_max` | `number` | 否 | 温度高于此值不缓存，默认 0.2<br>例：`0.2` |
+| `cache_tool_calls` | `boolean` | 否 | 是否缓存带工具的请求，默认 false（工具调用序列会丢失）<br>例：`false` |
+| `max_entries` | `integer` | 否 | 内存缓存条目上限，默认 512，至少 1<br>例：`512` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `hits` | `integer` | 否 | 命中次数 |
+| `misses` | `integer` | 否 | 未命中次数 |
+| `skip_reasons` | `object` | 否 | 各跳过原因的计数（disabled / tools / temperature / multimodal:* / store_error） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `ValueError` | ttl 必须为正（秒） | 构造 CachePolicy(ttl=0) |
+| `ValueError` | billing 只能是 none / full | 构造 CachePolicy(billing="partial") |
+| `ValueError` | max_entries 必须 >= 1 | 构造 CachePolicy(max_entries=0) |
+
+相关：`model.invoke`、`model.stream`、`model.sse`
 
 <a id="modelinvoke"></a>
 
@@ -467,6 +555,103 @@ curl -s -X POST localhost:8000/model/resilience/try -H "authorization: Bearer $T
 
 相关：`model.invoke`、`model.quota`、`model.stream`
 
+<a id="modelruntime-config"></a>
+
+### 运行时模型配置（接你自己的模型）
+
+- 标识：`model.runtime-config`
+- 状态：**可用**
+
+**是什么。** 在面板上把 `kind` / `base_url` / `model` / `api_key` 下发给 demo_server，之后 `/agent/run` 就走**你的**模型，而不是 demo 的脚本 provider。三个端点——`POST /model/config` 下发、`GET` 读状态、`DELETE` 清除。配置只存进程内存，重启即回到脚本。响应里的 `provider` 是唯一权威：`scripted` 表示没接上，`real:<vendor>:<model>` 才是真接上了。
+
+**解决什么。** 原来这里有一个断层——`/model/*/probe` 只做装配自检（不发真实请求），`/agent/run` 一直跑脚本 provider。用户在面板填了自己的模型，跑到方案里却还在看回显，而且看不出来。补上这段之后，「链路能跑通」和「我的模型能跑通」才是两件可分辨的事：配之前验前者，配之后验后者。
+
+**不做什么。** 不落盘（把明文 key 写进文件不可接受，这只是本地演示工具）；不回显完整 key（GET 只给后四位，避免截图和日志二次泄露）；不做多租户（配置是进程级，一个 demo 进程服务一个人）；不做「真模型失败时兜底成脚本」（静默回退会让人以为配好了，其实一次都没通）；不代理生产凭证管理（生产该由服务端持有凭证，浏览器根本看不到 key）。
+
+#### SDK 用法
+
+```python
+# runnable
+import os
+
+from apexpilot.providers import OpenAICompatibleProvider
+
+# 面板做的事，本质上就是这一行：把凭证交给 provider，然后让 Agent 用它。
+# demo_server 只是把这一步搬到 HTTP 上，好让浏览器能改。
+provider = OpenAICompatibleProvider(
+    # 这个片段不依赖真实凭证：给一个明显假的，只验证装配
+    api_key=os.environ.get("DEEPSEEK_API_KEY") or "sk-runnable-demo",
+    model="deepseek-chat",
+    base_url="https://api.deepseek.com",
+    vendor="deepseek",
+)
+print(provider.model_id)  # deepseek:deepseek-chat
+```
+
+#### HTTP 用法
+
+```bash
+# 0) 先拿一个能聊天的凭证（demo 用 dev-token）
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+# 1) 当前状态：没配过就一直是 scripted
+curl -s localhost:8000/model/config -H "authorization: Bearer $TOKEN"
+# => {"configured":false,"provider":"scripted","note":"未配置：/agent/run 走 demo 脚本 provider..."}
+
+# 2) 下发配置。响应只回后四位，完整 key 不出服务端
+curl -s -X POST localhost:8000/model/config \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"kind":"openai-compat","vendor":"deepseek","model":"deepseek-chat",
+       "base_url":"https://api.deepseek.com","api_key":"sk-xxxxxxxxxxxxxxxx"}'
+# => {"configured":true,"provider":"real:deepseek:deepseek-chat","key_hint":"***xxxx",...}
+
+# 3) 现在 /agent/run 走的是你的模型。它失败会如实报 502，不会静默退回脚本
+curl -s -X POST localhost:8000/agent/run \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"text":"你好"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["provider"])'
+# => real:deepseek:deepseek-chat
+
+# 4) 清除，回到脚本 provider（重启 demo_server 也会回到这里）
+curl -s -X DELETE localhost:8000/model/config -H "authorization: Bearer $TOKEN"
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `kind` | `string` | 否 | 协议族，只接受 openai-compat 或 anthropic；决定用哪个真实适配器<br>例：`"openai-compat"` |
+| `vendor` | `string` | 否 | 只影响 model_id 前缀与计量归属，适配器不预设供应商<br>例：`"deepseek"` |
+| `model` | `string` | 是 | 发给端点的 model 字段，不能为空<br>例：`"deepseek-chat"` |
+| `base_url` | `string` | 是 | 端点根地址，必须带 http:// 或 https:// 前缀<br>例：`"https://api.deepseek.com"` |
+| `api_key` | `string` | 是 | 凭证。只发给本地 demo_server，响应里只回后四位<br>例：`"sk-xxxxxxxxxxxxxxxx"` |
+| `timeout` | `number` | 否 | 单次调用超时，0.5–300 秒；默认 30（180 秒会让面板以为卡死）<br>例：`"30"` |
+| `max_tokens` | `integer` | 否 | 仅 anthropic 协议使用；该协议不传就是 400<br>例：`"4096"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `configured` | `boolean` | 否 | 是否有生效中的配置；**不要**拿它推断「模型通了」，看 provider |
+| `provider` | `string` | 否 | 唯一权威。`scripted` = 还在跑脚本；`real:<vendor>:<model>` = 真的接上了 |
+| `model_id` | `string` | 否 | 下发成功时返回，形如 <vendor>:<model> |
+| `capabilities.supports_tools` | `boolean` | 否 | 协议能力声明；真模型是否真的会调工具要跑一次 /agent/run 才知道 |
+| `key_hint` | `string` | 否 | 后四位。完整 key 永远不出服务端 |
+| `note` | `string` | 否 | 说明配置只存进程内存、重启即失效 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `HTTP_400` | api_key 为空 | 传 api_key="" 后运行 —— 不填就没法真调，要清除配置请用 DELETE |
+| `HTTP_400` | base_url 缺少 http:// 或 https:// 前缀 | 把 base_url 改成 api.deepseek.com 后运行 |
+| `HTTP_400` | kind 不在 openai-compat / anthropic 里 | 传 kind="gemini" 后运行 |
+| `MODEL_UPSTREAM` | 真模型调用失败（401 / 超时 / 模型不存在），HTTP 502 | 配一个错的 key 再跑 /agent/run —— 它会如实报错，不会退回脚本假装成功 |
+
+相关：`model.openai-compat`、`model.anthropic`、`agentkit.agent-run`、`model.invoke`
+
 <a id="modelsse"></a>
 
 ### 模型调用（真 SSE）
@@ -730,7 +915,7 @@ curl -s localhost:8000/model/anthropic/probe \
 | `model_id` | `string` | 否 | 形如 <vendor>:<model> |
 | `max_tokens` | `integer` | 否 | 实际会发给端点的上限 |
 | `capabilities.supports_tools` | `boolean` | 否 | 协议支持工具调用 |
-| `configured` | `boolean` | 否 | 环境里有没有 ANTHROPIC_API_KEY；只影响能否真调用 |
+| `configured` | `boolean` | 否 | 环境里有没有 ANTHROPIC_API_KEY；只影响探针这一行的报告，**不代表能不能真调** —— 真调用由 `model.runtime-config` 下发的配置决定 |
 | `note` | `string` | 否 | 明确写出这是装配自检、未发真实请求 |
 
 #### 错误
@@ -741,7 +926,7 @@ curl -s localhost:8000/model/anthropic/probe \
 | `HTTP_400` | model 为空 | 把 model 改成空格后运行 |
 | `HTTP_400` | max_tokens 非正整数 | 传 max_tokens=0 后运行 |
 
-相关：`model.openai-compat`、`model.invoke`、`agentkit.agent-run`
+相关：`model.runtime-config`、`model.openai-compat`、`model.invoke`、`agentkit.agent-run`
 
 <a id="modelopenai-compat"></a>
 
@@ -808,7 +993,7 @@ curl -s localhost:8000/model/openai-compat/probe \
 | `model_id` | `string` | 否 | 形如 <vendor>:<model>；默认 vendor 是 openai-compat（适配器不知道对面是谁就如实报） |
 | `capabilities.supports_tools` | `boolean` | 否 | 协议支持工具调用；真能否用取决于具体端点 |
 | `capabilities.supports_vision` | `boolean` | 否 | 恒为 false —— 适配器会丢弃图片块，不假装支持多模态 |
-| `configured` | `boolean` | 否 | 环境里有没有 OPENAI_API_KEY；只影响「能不能真调用」，不影响装配 |
+| `configured` | `boolean` | 否 | 环境里有没有 OPENAI_API_KEY；只影响探针这一行的报告，**不代表能不能真调** —— 真调用由 `model.runtime-config` 下发的配置决定 |
 | `note` | `string` | 否 | 明确写出这是装配自检、未发真实请求 |
 
 #### 错误
@@ -819,4 +1004,4 @@ curl -s localhost:8000/model/openai-compat/probe \
 | `HTTP_400` | model 为空 | 把 model 改成空格后运行 |
 | `HTTP_400` | base_url 非法 | 传一个不含 scheme 的地址（如 api.deepseek.com） |
 
-相关：`model.invoke`、`agentkit.agent-run`、`model.provider`
+相关：`model.runtime-config`、`model.invoke`、`agentkit.agent-run`、`model.provider`

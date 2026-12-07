@@ -1,0 +1,104 @@
+feature: memory.put
+title: 写入记忆
+module: memory
+status: stable
+
+description:
+  what: 往某个主体下写一条记忆。同 scope+kind+key 再次写入是覆盖，version 递增，created_at 保留。
+  why: 记忆的本质是「同一件事有了新说法」——用户改了口，旧说法就该被顶掉。所以写入语义必须是覆盖而不是追加：追加会让系统同时记着「用户住杭州」和「用户住上海」，之后每次召回都靠分数猜哪个是对的，而分数永远不可靠。面板把 version 显式打出来，就是为了让「覆盖」这件事看得见。
+  notDoing: 不做自动抽取（要 LLM，且失败是静默的——记错了没人报错，直到几天后 Agent 自信地说出过时结论）；不做记忆合并（「住杭州」和「搬到上海」合并成哪条是业务判断）；不做 TTL **自动**淘汰（过期条目由 memory.ttl 的 purge_expired 显式清理，不在读取时顺带删——那会让人排查时对不上帐）。
+
+usage:
+  sdk: |
+    import asyncio
+    from apexpilot.adapters.memory import InMemoryStore
+    from apexpilot.kernel import MemoryScope
+    from apexpilot.modules.memory import MemoryService
+
+    svc = MemoryService(InMemoryStore())
+    alice = MemoryScope("user", "alice")
+
+    entry = asyncio.run(svc.put(
+        alice, "preference", "lang", {"v": "python"}, text="用户偏好用 Python",
+    ))
+    print(entry.version)  # 1
+
+    entry = asyncio.run(svc.put(
+        alice, "preference", "lang", {"v": "rust"}, text="用户改用 Rust",
+    ))
+    print(entry.version)  # 2（覆盖，不是新增一条）
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/memory/put -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"scope_type":"user","scope_id":"alice","kind":"preference",
+           "key":"lang","value":{"v":"python"},"text":"用户偏好用 Python"}'
+    # => {"scope_type":"user","scope_id":"alice","kind":"preference",
+    #     "key":"lang","version":1,"updated_at":"..."}
+
+inputs:
+  - name: scope_type
+    type: enum(app|tenant|user|thread)
+    required: true
+    description: 分域类型。同一件事按什么主体隔离——企业应用用 app/user，多租户平台加 tenant
+    example: user
+  - name: scope_id
+    type: string
+    required: true
+    description: 具体实体 id（app_id / tenant_id / user_id / thread_id）
+    example: alice
+  - name: kind
+    type: string
+    required: true
+    description: 分类，如 fact / preference / summary。召回时可按它过滤
+    example: preference
+  - name: key
+    type: string
+    required: true
+    description: 该 scope+kind 内唯一的键。重复即覆盖
+    example: lang
+  - name: value_json
+    type: text
+    required: true
+    description: 记忆内容的 JSON 文本。不可解析会直接 400，不会先写一半
+    example: '{"v": "python"}'
+  - name: text
+    type: string
+    required: false
+    description: 供语义召回的句子。不给则这条只能精确取回，搜不到
+    example: 用户偏好用 Python
+  - name: expected_version
+    type: integer
+    required: false
+    description: 乐观锁。只在这条记忆当前版本等于它时才写，不符返回 400 memory_stale
+
+outputs:
+  - name: version
+    type: integer
+    description: 写入后的版本号。首次为 1，每次覆盖 +1
+  - name: updated_at
+    type: string
+    description: 更新时间（UTC ISO 8601）
+
+errors:
+  - code: HTTP_400
+    message: scope_type / scope_id / kind / key / value 缺失或非法
+    trigger: 把 scope_type 改成 galaxy 后运行
+  - code: HTTP_400
+    message: value_json 不是合法 JSON
+    trigger: 把 value_json 改成 {不是 json} 后运行
+  - code: HTTP_400
+    message: 版本冲突（memory_stale）
+    trigger: 填一个过期的 expected_version
+
+tester:
+  type: form
+  preset: memory.put
+
+related:
+  - memory.items
+  - memory.recall
+  - memory.ttl

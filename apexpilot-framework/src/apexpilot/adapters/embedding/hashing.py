@@ -40,6 +40,11 @@ class HashingEmbedding:
 
     __slots__ = ("_dim", "_ngram")
 
+    #: 明确标注：本实现**没有同义词语义**。「模型网关」与「model gateway」在它眼里
+    #: 毫不相干。上层据此在 ``stats()`` 里如实告知「当前是词面检索」，
+    #: 而不是让人误以为检索已经语义化。
+    is_semantic = False
+
     def __init__(self, *, dim: int = 256, ngram: int = 2) -> None:
         if dim <= 0:
             raise ValueError(f"dim 必须为正数，当前为 {dim!r}")

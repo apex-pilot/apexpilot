@@ -1,8 +1,8 @@
-<!-- 本文件由 workbench/scripts/gen-docs.mjs 从 workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
+<!-- 本文件由 sdk/workbench/scripts/gen-docs.mjs 从 sdk/workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
 
 # memory
 
-共 4 项：可用 4。
+共 5 项：可用 5。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
@@ -10,6 +10,7 @@
 | [记忆列表](#memoryitems) | 可用 | 列出某个主体下的记忆，最近的在前。可按 kind 与 key 前缀过滤。 |
 | [写入记忆](#memoryput) | 可用 | 往某个主体下写一条记忆。同 scope+kind+key 再次写入是覆盖，version 递增，created_at 保留。 |
 | [记忆召回](#memoryrecall) | 可用 | 按语义召回某个主体已记住的内容。响应里的 semantic 字段标明是走了向量，还是降级成了子串匹配。 |
+| [记忆 TTL 与跨 scope 检索](#memoryttl) | 可用 | 写入时可给存活时长；到期后 get 返回 None、items 与 recall 都不再返回它，但记录仍在库里，要显式调 purge_expired 才真删。recall 支持一次给多个 scope，合并后统一截断。 |
 
 ---
 
@@ -183,7 +184,7 @@ curl -s "localhost:8000/memory/items?scope_type=user&scope_id=alice&kind=prefere
 
 **解决什么。** 记忆的本质是「同一件事有了新说法」——用户改了口，旧说法就该被顶掉。所以写入语义必须是覆盖而不是追加：追加会让系统同时记着「用户住杭州」和「用户住上海」，之后每次召回都靠分数猜哪个是对的，而分数永远不可靠。面板把 version 显式打出来，就是为了让「覆盖」这件事看得见。
 
-**不做什么。** 不做自动抽取（要 LLM，且失败是静默的——记错了没人报错，直到几天后 Agent 自信地说出过时结论）；不做记忆合并（「住杭州」和「搬到上海」合并成哪条是业务判断）；不做 TTL 自动淘汰（那是产品策略不是框架能力）。
+**不做什么。** 不做自动抽取（要 LLM，且失败是静默的——记错了没人报错，直到几天后 Agent 自信地说出过时结论）；不做记忆合并（「住杭州」和「搬到上海」合并成哪条是业务判断）；不做 TTL **自动**淘汰（过期条目由 memory.ttl 的 purge_expired 显式清理，不在读取时顺带删——那会让人排查时对不上帐）。
 
 #### SDK 用法
 
@@ -250,7 +251,7 @@ curl -s -X POST localhost:8000/memory/put -H "authorization: Bearer $TOKEN" \
 | `HTTP_400` | value_json 不是合法 JSON | 把 value_json 改成 {不是 json} 后运行 |
 | `HTTP_400` | 版本冲突（memory_stale） | 填一个过期的 expected_version |
 
-相关：`memory.items`、`memory.recall`
+相关：`memory.items`、`memory.recall`、`memory.ttl`
 
 <a id="memoryrecall"></a>
 
@@ -332,3 +333,68 @@ curl -s -X POST localhost:8000/memory/recall -H "authorization: Bearer $TOKEN" \
 | `HTTP_400` | scope_type 或 scope_id 缺失 | 清空 scope_id 后运行 |
 
 相关：`memory.put`、`memory.items`、`knowledge.search`
+
+<a id="memoryttl"></a>
+
+### 记忆 TTL 与跨 scope 检索
+
+- 标识：`memory.ttl`
+- 状态：**可用**
+
+**是什么。** 写入时可给存活时长；到期后 get 返回 None、items 与 recall 都不再返回它，但记录仍在库里，要显式调 purge_expired 才真删。recall 支持一次给多个 scope，合并后统一截断。
+
+**解决什么。** 记忆不设 TTL 会无限膨胀；不能跨 scope 检索就只能按主体孤立查。两者都是长期运行的必备而非增强。「不可见」与「已删除」分开，是因为一次读取顺带删数据会让人排查时对不上账。
+
+**不做什么。** 不在读取时自动清理（删除是写操作，该由宿主定时任务显式调）；不做全局枚举清理（MemoryStore 协议不提供全量列举，必须告诉它清哪些 scope）；不做记忆衰减/打分淘汰（那是产品策略）。
+
+#### SDK 用法
+
+```python
+from apexpilot.adapters.memory import InMemoryStore
+from apexpilot.kernel import MemoryScope
+from apexpilot.modules.memory import MemoryService
+
+svc = MemoryService(InMemoryStore())
+alice = MemoryScope("user", "alice")
+thread = MemoryScope("thread", "t-1")
+
+await svc.put(alice, "tmp", "draft", {"v": 1}, ttl=3600)   # 1 小时后过期
+await svc.put(alice, "pref", "tone", {"v": "简洁"}, text="回答要简洁")
+
+# 跨 scope 召回：各 scope 分别召回，合并后统一按分数截断
+hits = await svc.recall("简洁", [alice, thread], top_k=5)
+
+svc.purge_expired([alice, thread])   # 物理删除过期条目，返回条数
+```
+
+#### HTTP 用法
+
+```bash
+TTL 是 PUT 的可选字段（POST /memory/put 加 ttl 秒数）；purge_expired 没有对应端点，应由宿主的定时任务在内部调用——把它做成 HTTP 端点等于把删除权交给外部。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `ttl` | `number` | 否 | 存活时长（秒或 timedelta）。必须为正数；0/负数会让条目一写入就过期<br>例：`"3600"` |
+| `scope` | `object\|array<object>` | 是 | 单个 MemoryScope 或一组。给一组时合并召回 |
+| `top_k` | `integer` | 否 | 返回条数上限（跨 scope 时是**全局**上限，不是每个 scope 各取） |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `expires_at` | `string` | 否 | 过期时刻（UTC ISO 8601）；null 表示永不过期 |
+| `purged` | `integer` | 否 | purge_expired 删除的条数 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `MEMORY_ERROR` | ttl 必须为正数 / 不能是布尔值 | put(ttl=0) 或 put(ttl=True) |
+| `MEMORY_ERROR` | scope 不能为空序列 | recall(q, []) |
+| `MEMORY_INVALID_ERROR` | expires_at 必须是 datetime 或 None | 构造 MemoryEntry 时传字符串 |
+
+相关：`memory.put`、`memory.recall`、`memory.items`

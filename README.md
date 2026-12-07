@@ -1,122 +1,121 @@
-# sdk/ 目录说明
+# ApexPilot Framework
 
-本目录放 **Python SDK**，与 `packages/`（Node MCP 包）分开，各自单一职责。
+**零第三方依赖的 Python Agent 框架。** 一个进程里可以创建多个互不干扰的 agent 应用，不装 fastapi 也能跑。
 
-```
-sdk/
-├── apexpilot-framework/     # ① 发布包本体 —— 只有这里的东西会被打出去
-│   ├── pyproject.toml       #    核心 dependencies = []（零第三方依赖）
-│   ├── README.md
-│   └── src/apexpilot/
-│       ├── kernel/          #    内核，必装，零第三方依赖
-│       ├── agentkit/        #    自研 Agent 运行时
-│       ├── gateway/         #    接入层
-│       ├── adapters/        #    可替换实现
-│       └── modules/         #    能力模块
-├── docs/                    # ④ SDK 文档：quickstart + tutorial 01-17 + 生成物
-│   ├── README.md            #    能力总览（生成）
-│   ├── 能力清单.md          #    能力矩阵（生成，coverage.mjs）
-│   ├── api/                 #    每模块一页（生成，gen-docs.mjs）
-│   ├── tutorial/            #    17 章系统主线（手写）
-│   └── quickstart.md        #    上手路径（手写）
-├── tests/                   # ② 全部测试（22 文件 / 5232 行）
-├── scripts/                 # ② 门禁：ci.sh + smoke_install.py
-├── archive/                 # ③ 可移除区，整体删除无影响
-├── pyproject.toml           # ② 工具配置锚点（ruff / pytest），不是包
-├── uv.lock
-└── README.md
+```python
+from apexpilot.kernel import Settings, create_app
+
+a = create_app(Settings(app_name="a", env="test"))
+b = create_app(Settings(app_name="b", env="test"))
+print(a.ctx.app_id, b.ctx.app_id)   # a-3f2c1d9b7a01 b-8e4d5c6a1b02
 ```
 
-## 目录职责与删除后果
+核心包的 `dependencies = []`。不是"依赖很少"，是**一个都没有**。
 
-删东西之前先看这张表。**`tests/` 和 `scripts/` 不是历史遗留，是门禁的执行体。**
+---
 
-| 目录 | 作用 | 删了会怎样 |
-|---|---|---|
-| `apexpilot-framework/` | 唯一的发布物：`uv build` 的输入，pip 安装的对象 | 整个项目没了。`src/` 里是全部产品代码 |
-| `tests/` | `ci.sh` 第 2 步。22 个文件 5232 行回归保护，覆盖 kernel 的隔离/ABI/事件语义、agentkit 的 checkpoint fencing、engine 的并发与审批三道校验 | `ci.sh` 第 2 步直接失败退出（pytest 空收集返回码 5）。**更危险的是**：如果有人为了"先通过"把 `testpaths` 改空，那 wheel 构建和第 4 步冒烟**仍然会全绿** —— 门禁看起来过了，实际所有行为验证都消失了。这种"静默变弱"比直接报错难发现得多 |
-| `scripts/` | `ci.sh` 是四步门禁的唯一入口；`smoke_install.py` 是 G-SDK-3 的唯一执行体（洁净环境装 wheel → 建应用 → 一次对话 → 一次工具调用） | 门禁入口消失。wheel 还能构建出来，但**"装出来的包到底能不能用"没有任何人验证** —— 打包漏子包、漏 `py.typed`、依赖漏声明这类问题会一路带到用户手里 |
-| `docs/` | SDK 使用者的全部文档。`api/`、`README.md`、`能力清单.md` 由 `workbench/scripts/` 从 manifest 生成，改 manifest 后重跑 `npm run docs:gen`；`quickstart.md` 与 `tutorial/` 手写，由 `tests/test_docs_snippets.py` 守门 | 生成物仍在别处有一份残留副本，会被 `docs.contract.test.ts` 判为漂移；文档入口从根 README 直接断链 |
-| `archive/` | 一次性验证、选型对比、旧实现留档。当前只有 `spike-t15/` | **无影响**。不进门禁、不进 wheel、无人 import，删完仍是完整可交付状态 |
-| `pyproject.toml` | ruff / pytest 配置锚点（没有 `[project]` 段，不是包） | 工具会从文件所在目录一路向上找配置，落到仓库根 —— 根的 `addopts` 带 `--cov=server.* --cov-fail-under=70`，会误伤；ruff 也会用错规则集 |
+## 为什么用它
 
-判断某份内容该放哪，只问一句：**删掉它，门禁还能不能挡住回归？**
-能挡 → 归 `archive/`；挡不住 → 它属于 `tests/` 或 `scripts/`。
+**装完就能跑，不用先搭基础设施。** 没有 Redis、没有 Postgres、没有消息队列也能启动一个完整应用。需要多副本共享时再按需装 `apexpilot-framework[redis]` / `[postgres]` / `[mysql]`——不装就一直零依赖。
 
-## 怎么跑
+**一个进程跑多个应用，彼此不串。** 事件、工具、策略、队列、会话池、模型缓存都跟着 app 实例走。没有模块级单例、没有 `_registry = {}`、import 不带副作用。宿主进程里能安全地并排放多个租户。
+
+**嵌入优先。** 未安装 fastapi 时 `App.router is None`，业务照常跑；要 HTTP 时 `pip install apexpilot-framework[http]` 再加。
+
+**能力不是自称的。** 78 项能力每一项都有 manifest 声明输入输出与错误路径，配套一个**能真跑的面板**。契约测试会拦住"只写了 happy path"的条目——标了可用就必须能点开跑通。
+
+---
+
+## 安装
 
 ```bash
-cd sdk
-uv venv --python 3.11 .venv
-uv pip install -e './apexpilot-framework[dev,test]'
-
-./scripts/ci.sh                    # 四步全跑：ruff → pytest → wheel → 洁净安装+冒烟
-SKIP_INSTALL=1 ./scripts/ci.sh     # 只跑 lint + 测试
+pip install apexpilot-framework
 ```
 
-`ci.sh` 四步的顺序有理由：lint 最快放在最前，测试其次，wheel 与洁净安装放最后 ——
-**后两步必须离开源码树**，只有这样才能暴露"源码能跑、装完就废"的问题。
-
-跨 `sdk` 与 `workbench` 的全量门禁在仓库根：
+装上就有 `apex` 命令（纯标准库实现，无额外依赖）：
 
 ```bash
-./scripts/gate.sh              # sdk 四步 + workbench（docs:check/G-COVER → vitest → build）
-./scripts/gate.sh sdk          # 只跑 sdk
-./scripts/gate.sh workbench    # 只跑 workbench
+apex version                  # 版本与宿主 ABI
+apex doctor                   # 环境自检；有失败项退出码 1
+apex init .                   # 生成一个立刻能跑的最小项目（不联网、不要 Key）
+apex plugin new user_profile  # 插件脚手架（manifest + 装配入口 + 契约测试）
+apex contract ./user_profile  # 插件契约检查，全绿才算合规
 ```
 
-**别指望 pre-commit**：`core.hooksPath` 指向本机全局目录（别的项目装的 lefthook），
-lefthook 未装时那个钩子只打印提示并 `exit 0` —— 不跑门禁也能提交。所以“提交前跑什么”
-得靠自己：`gate.sh` 是仓库自带的入口，不依赖任何人的全局配置。
+`apex doctor` 查的都是"装错了才发现"的事：Python 版本、是从源码目录还是 site-packages 加载、ABI 声明是否自洽、kernel 里有没有混进第三方 import。
 
-复跑历史 spike（不在门禁内）：
+---
 
-```bash
-.venv/bin/python -m pytest archive/spike-t15 -q -p no:cacheprovider
-```
+## 能力全景
 
-## 当前实现进度
+78 项能力，按 17 个模块组织。完整清单与状态见 [能力总览](docs/README.md)（由 manifest 生成，不手工维护第二份）。
 
-已实现（全部带测试）：
+| 模块 | 内容 |
+|---|---|
+| `kernel` | 应用工厂、事件总线、追踪、策略、RBAC、审计、指标、存储、调度、插件、ABI |
+| `agentkit` | Agent 循环、工具调用、引擎与图、检查点、审批中断、上下文压缩、记忆召回、重放、沙箱、MCP |
+| `gateway` | HTTP 接入、认证、限流、租户、A2A、MCP、OpenAPI、JSON-RPC、工具桥 |
+| `adapters` | 嵌入、向量库、记忆存储、会话池、HTTP、SQLite、Redis、关系库 |
+| `modules` | 知识库、记忆、对话、连接器、定时、应用装配 |
+| `providers` | OpenAI 兼容、Anthropic |
+| `cli` / `contract` | 命令行、插件契约检查 |
 
-- `kernel`：`app`、`context`、`settings`、`logging`、`errors`、`module`、`event`、`trace`、`policy`、`graph`、`storage`、`abi`、`scheduler`、`metering`
-- `agentkit`：`message`（多模态消息与带版本序列化）、`tool`（Schema 生成 + 参数校验 + 调用封装）、`model`（适配抽象，流式与非流式一套实现）、`agent`（单 agent 定义 + ReAct 循环 + 预算 + 历史窗口）、`engine`（图执行器 + 事件埋点）、`checkpoint`（检查点持久化 + 审批中断 + fencing token）、`stream`（后台执行体 + 断线续推 + 节点级检查点原子提交）、`approval`（多签策略 + 超时结算 + 驳回回退）
+几个值得单独说的：
 
-未开始：`agentkit/{prompt,state,graph,memory}` 独立包（`engine` 内已有轻量图执行）、`gateway/{ws,permission,tenant,ratelimit,openapi}`、`modules/{plugin,workflow,creative,generation}`。
+- **沙箱**支持进程内、子进程、Docker、microVM 四种后端，签名一致，`capabilities()` 如实报告"这一个到底防住了什么"。出口网关 `EgressPolicy` 默认拒绝，白名单放行。
+- **记忆**有 TTL、跨 scope 召回；**知识库**有 BM25 + 向量两路召回与 RRF 融合，embedding 可换真语义实现。
+- **MCP** 支持 stdio 与 Streamable HTTP，含 OAuth 2.1（PKCE）。
 
-已落地的 `gateway` 子包：`a2a`、`auth`、`event`、`mcp`、`model`、`tool_bridge`、`jsonrpc`（`auth` 内含限流基础件，独立 `ratelimit` 接入层未做）。
-已落地的 `adapters`：`embedding`、`http`、`memory`、`vector`、`session`、`sqlite`。
+---
 
-`modules`：`schedule`（定时任务管理：任务定义持久化 + 执行记录 + 重启恢复）；`app`（多 agent 编排：`app.agent` 图节点 + `app.supervisor` 动态调度 + `app.planner`/`app.aggregate` 任务分解与汇总 + `app.group` 角色协作，四种编排共用 engine 的检查点/流式/审批）。
+## 它不做什么
 
-`gateway`：`tool_bridge`（HTTP 接口 → 工具：白名单策略 + 凭证注入 + 超时/重试 + 六类失败语义 + 观测回调；W-1~W-6 网关最小合格集，限流留待后续）。
+框架的边界和能力同样重要。以下明确**不做**，请由宿主实现（多数已写进对应 manifest 的 `notDoing`）：
 
-## 约束（违反即返工）
+| 不做 | 为什么 |
+|---|---|
+| 账号体系、组织模型 | 与具体产品强绑定，框架无从通用 |
+| 计费与配额结算 | 需要真实商业规则 |
+| 长任务执行队列 | 绑定部署形态（Celery / K8s Job），做进框架必然与宿主冲突 |
+| 资产版本管理、文件上传链路 | 属于产品形态 |
+| 学习型检索融合、记忆自动抽取的准确率保证 | 需要标注数据或模型，且失败是静默的 |
 
-| # | 约束 | 原因 |
-|---|---|---|
-| 1 | **`kernel` 零第三方依赖** | 嵌入式形态要求"无 DB / 无 Redis / 无 fastapi 也能跑"；fastapi 只在 `app` 内函数体惰性 import |
-| 2 | **不用模块级/class 级可变状态** | 一进程多 app 隔离的唯一前提。`_app = None`、`_registry = {}` 一律禁止 |
-| 3 | **import 零副作用** | 不读 env、不建连接、不建 logger、不写全局——否则污染宿主进程 |
-| 4 | **不给密钥类配置设随机或空串默认值** | 空串参与派生等于密钥公开；随机值导致重启即失效 |
-| 5 | **不在 `create_app` 里 import 业务模块** | 否则"关掉可选模块仍能启动"无法成立 |
-| 6 | **注释只写功能与实现**，不写阶段编号/任务编号/章节号 | 编号会随文档演进失效，且对读者无意义 |
-| 7 | **宿主 ABI 只能由 `kernel/abi.py` 的常量决定**，`Settings.abi_version` 只能声明与之一致的值 | 配置若能单方面改，宿主就会"声称支持 2.x 但实际没实现"，插件会误以为可用新接口 |
-| 8 | **工具 id 必须带命名空间**（`builtin.*` / `module:<id>.*` / `plugin:<id>.*` / `mcp:<server>.*`），覆盖只能显式 `override` | 无命名空间时内置/模块/插件/MCP 全挤一个平坦名字空间，装插件必然撞名；静默覆写使"谁生效"不可推断 |
+需要这些时，用协议接进来：`TokenVerifier`、`RelationalStore`、`EmbeddingProvider`、`QueryRewriter` 等都是协议，实现由你提供。
 
-## 与根项目的关系
+---
 
-根项目 `pyproject.toml` 的 `[tool.setuptools.packages.find]` 仅 `include = ["core*"]`，不会误打包本目录。
-`apexpilot` 这个顶层模块名归本包独占——**根项目不得新增顶层 `apexpilot/` 目录**，否则 `import apexpilot` 会随机命中。
+## 在线试用
+
+[sdk.itstudy.vip](https://sdk.itstudy.vip) —— 每个能力都能点开真跑一次，看到真实返回，不是录屏也不是 mock。
+
+有副作用的端点（插件安装、子进程探测、模型配置写入）在演示站上被禁用，那里会明确告诉你原因。
+
+---
 
 ## 文档
 
-- 上手：`sdk/docs/quickstart.md`
-- 插件作者自查：`apex contract <插件目录>`（十二项契约检查，全绿才算合规）
-- API 参考：`sdk/docs/api/`，**由 `workbench/features/**/*.yaml` 生成**，不再手写第二份：
+- **[系统教程](docs/tutorial/README.md)** —— 从零做一个多智能体平台，17 章顺序做完
+- **[能力总览](docs/README.md)** —— 78 项能力的状态与签名（生成物）
+- **[API 参考](docs/api/index.md)** —— 按模块索引
 
-  ```bash
-  cd workbench
-  npm run docs:gen     # 重新生成
-  npm test             # 含漂移检测，生成物与磁盘不一致会失败
-  ```
+---
+
+## 质量门禁
+
+```bash
+./scripts/ci.sh    # ruff → pytest → 构建 wheel → 全新 venv 只装 wheel 跑冒烟
+```
+
+后两步刻意离开源码树执行：`pytest` 走 `pythonpath=src`，源码能跑不代表装出来的包能跑。打包漏子包、漏 `py.typed`、依赖漏声明这类问题只有在这一步才暴露。
+
+workbench 侧另有 `npm run docs:check`：校验文档与 manifest 是否漂移、能力矩阵与实现是否双向对齐。
+
+---
+
+## 开发
+
+见 [CONTRIBUTING.md](CONTRIBUTING.md) —— 目录职责、删除后果、开发约束与提交流程。
+
+## License
+
+[MIT](LICENSE)

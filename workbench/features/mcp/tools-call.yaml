@@ -1,0 +1,118 @@
+feature: mcp.tools.call
+title: MCP 调用工具
+module: mcp
+status: stable
+
+description:
+  what: 按名字调用一个已暴露的工具，返回 content 文本数组与 isError 标志。
+  why: 这里要能同时看清两类失败，所以面板刻意把它们显示成不同的错误码。JSON-RPC error（-32602，工具名不存在/参数结构非法）表示「这次调用本身不成立」，要改参数；result.isError=true 表示「调用成立、业务失败」，重发一次也不会好。混在一起的后果是客户端无法区分该重试还是该改参数——把 API 限流包成 JSON-RPC error，客户端会当成协议 bug。
+  notDoing: 不做进度通知（工具是短任务，没有进度可报）；不做 resumability（一次 tools/call 断了客户端重发即可，不需要按流补齐）；本项只做服务端（客户端单独成项：`mcp.client`）。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.agentkit.tool import register_tools, tool
+    from apexpilot.gateway.mcp import MCPServer
+    from apexpilot.kernel import SUPPORTED_ABI, AppContext, McpExposure, ModuleManifest, Settings
+
+
+    @tool(id="module:demo.echo", description="原样回显输入文本")
+    def echo(text: str) -> dict:
+        """回显。
+
+        Args:
+            text: 要回显的文本
+        """
+        return {"echo": text}
+
+
+    ctx = AppContext(app_id="demo", settings=Settings(app_name="demo").validate())
+    register_tools(ctx.tool_registry, (echo,))
+    ctx.modules.register(
+        ModuleManifest(
+            id="demo",
+            version="0.1.0",
+            abi=f"{SUPPORTED_ABI[0]}.{SUPPORTED_ABI[1]}",
+            mcp=McpExposure(tools=("echo",)),
+        )
+    )
+    server = MCPServer(specs=(echo,), modules=ctx.modules, registry=ctx.tool_registry)
+
+
+    async def main() -> None:
+        ok = await server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "module_demo__echo", "arguments": {"text": "hi"}},
+            }
+        )
+        print(ok["result"]["isError"], ok["result"]["content"][0]["text"])  # False {"echo": "hi"}
+
+        # 工具不存在：这是 JSON-RPC error，不是 isError
+        bad = await server.handle(
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "nope"}}
+        )
+        print(bad["error"]["code"])  # -32602
+
+
+    asyncio.run(main())
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/mcp \
+      -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -H 'accept: application/json, text/event-stream' \
+      -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"module_demo__echo","arguments":{"text":"hello"}}}'
+    # => {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text",
+    #      "text":"{\"echo\": \"hello\"}"}],"isError":false}}
+
+inputs:
+  - name: name
+    type: string
+    required: true
+    description: 工具名。用清单里的扁平名；这里也接受原始 id（手工调试不必先查映射）
+    example: module_demo__echo
+  - name: arguments
+    type: text
+    required: false
+    description: 参数 JSON 对象文本。留空按无参调用（工具需要参数时会由工具自己报错）
+    example: '{"text": "hello"}'
+
+outputs:
+  - name: content[].type
+    type: string
+    description: 目前恒为 text
+  - name: content[].text
+    type: string
+    description: 工具返回值的文本化形式；失败时是错误信息
+  - name: isError
+    type: boolean
+    description: true 表示调用成立但工具失败（不是 HTTP 错误，重试通常无意义）
+
+errors:
+  - code: JSONRPC_-32602
+    message: 未知工具 / 参数结构非法
+    trigger: name 填 not-exist-tool
+  - code: tool_error
+    message: 工具执行失败（result.isError=true）
+    trigger: 调用 module_demo__echo 但 arguments 里给错类型（text 传对象）
+  - code: invalid_arguments
+    message: arguments 不是合法 JSON 对象
+    trigger: 'arguments 填 {text: hello}（键没加引号，会被 YAML/JSON 拒）'
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: mcp.tools.call
+
+related:
+  - mcp.initialize
+  - mcp.tools.list

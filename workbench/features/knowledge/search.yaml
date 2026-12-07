@@ -1,0 +1,104 @@
+feature: knowledge.search
+title: 知识库检索
+module: knowledge
+status: stable
+
+description:
+  what: 先用向量粗召回一批候选，再按选定策略重排，返回带溯源信息的前几条。
+  why: 检索质量由两件事决定——召回得够全、排序对得准。面板上把重排策略从 keyword 换成 none，同一查询的分数会从「向量+字面融合分」变回「纯向量分」，能直接看出重排在做什么，而不是只换了个名字。
+  notDoing: 不做多路召回融合（BM25+向量并查，需要索引与打分归一化）；不做查询改写（那要模型，且会掩盖检索本身的问题）；不返回未命中时的兜底内容（宁可空，不可给不相关的）。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.adapters.embedding import HashingEmbedding
+    from apexpilot.adapters.vector import MemoryVectorStore
+    from apexpilot.modules.knowledge import Document, KnowledgeBase, MemoryChunkStore
+
+    kb = KnowledgeBase(
+        embeddings=HashingEmbedding(dim=256),
+        vectors=MemoryVectorStore(),
+        chunks=MemoryChunkStore(),
+    )
+
+    async def main() -> None:
+        await kb.ingest(
+            Document(
+                doc_id="guide",
+                title="模型网关指南",
+                text="## 配额\n配额按 token 计数，窗口与累计两档同时生效。\n\n## 路由\n路由表把名字映射到 provider。",
+            )
+        )
+        hits = await kb.search("配额怎么算", top_k=2)
+        for hit in hits:
+            print(round(hit.score, 3), hit.chunk.chunk_id, hit.chunk.meta.get("heading"))
+
+
+    asyncio.run(main())
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/knowledge/search \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"query":"配额怎么算","top_k":3,"reranker":"keyword"}'
+    # => {"query":"...","reranker":"keyword","hits":[{"chunk_id":"apex-model-gateway#1",
+    #     "score":0.70,"vector_score":0.51,"rerank_score":1.0,"heading":"配额",...}]}
+
+inputs:
+  - name: query
+    type: string
+    required: true
+    description: 查询文本。空字符串会被拒绝（空查询多半是调用方拼参数的 bug）
+    example: GPT-4o
+  - name: top_k
+    type: integer
+    required: false
+    description: 返回条数。粗召回集合会自动放大到 top_k×4，留出重排筛选的余地
+    example: 3
+  - name: reranker
+    type: enum(keyword|none)
+    required: false
+    description: 重排策略。keyword 融合向量分与字面重叠（默认）；none 只用向量分
+    example: keyword
+
+outputs:
+  - name: hits[].chunk_id
+    type: string
+    description: 形如 doc#0，可直接回查原文那一段
+  - name: hits[].title
+    type: string
+    description: 文档标题
+  - name: hits[].heading
+    type: string
+    description: 所在小节标题；段落没有 Markdown 标题时为 null
+  - name: hits[].text
+    type: string
+    description: 块的完整原文
+  - name: hits[].score
+    type: float
+    description: 最终排序分（大者优先）
+  - name: hits[].vector_score
+    type: float
+    description: 向量相似度，重排前
+  - name: hits[].rerank_score
+    type: float
+    description: 重排分；reranker=none 时为 null
+
+errors:
+  - code: empty_query
+    message: 查询为空
+    trigger: query 只填空格后运行
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: knowledge.search
+
+related:
+  - knowledge.ingest
+  - knowledge.stats

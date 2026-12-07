@@ -48,6 +48,42 @@ def build_anthropic_provider():
 所以「换供应商」通常只是改 `base_url` 和 `model`；只有当对方协议都不一样时才换适配器。
 两者都是零依赖实现，不重试、不猜多模态。
 
+### 在测试台上把自己的模型接进来
+
+上面是代码里的接法。如果你在用 `workbench`（功能试验台），不用改代码：
+「使用方案」页顶部有一条模型配置栏，填 `base_url` / `model` / `api_key` 下发一次，
+之后该页所有方案的 `/agent/run` 都走你的模型；不填则走 demo 的脚本 provider（回显）。
+
+```bash
+# 等价于代码里的那次构造：先装配、再存进 demo_server 的进程内存
+curl -s -X POST localhost:8000/model/config \
+  -H 'content-type: application/json' \
+  -d '{"kind":"openai-compat","vendor":"deepseek","model":"deepseek-chat",
+       "base_url":"https://api.deepseek.com","api_key":"sk-..."}'
+# => {"configured":true,"provider":"real:deepseek:deepseek-chat","key_hint":"***xxxx",...}
+```
+
+响应里只回 `key_hint`（后四位）。这不是偷懒：完整 key 一旦回显，截图、日志、
+复制粘贴都会多出一份副本。配置也只存进程内存，**重启 demo_server 就回到脚本 provider**。
+
+本地模型同理，把 `base_url` 指向它就行（Ollama 默认 `http://localhost:11434/v1`，
+本地服务不校验 key，但适配器要求非空，随手给一个）：
+
+```python
+from apexpilot.providers import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    api_key="ollama",
+    model="qwen2.5",
+    base_url="http://localhost:11434/v1",
+    vendor="ollama",
+)
+```
+
+> 安全边界：浏览器里那份 key 只存本机 localStorage、只发给 localhost 的 demo_server。
+> 这不是生产做法 —— 生产该由服务端持有凭证，浏览器永远看不到 key。
+> 把 demo_server 暴露到公网，等于把这个配置端点交给所有人。
+
 ## 4.2 为什么不直接用 provider 给 Agent
 
 `Agent(model=provider)` 能跑，但会**静默丢掉三件事**：

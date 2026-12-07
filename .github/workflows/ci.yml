@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python（ruff → pytest → wheel → 洁净安装冒烟）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # ci.sh 优先用 uv 拉 ruff；装上它后本地与 CI 走同一条路径
+      - uses: astral-sh/setup-uv@v5
+
+      # 这条必须独立于 ci.sh：「零第三方依赖」是本项目的核心承诺，
+      # 一旦有人往 dependencies 里加东西，装包变重、嵌入式形态不再成立，
+      # 而 pytest 全是绿的——只有显式断言能挡住它。
+      - name: 核心依赖必须为空
+        run: |
+          python3 - <<'PY'
+          import sys, tomllib
+          with open("apexpilot-framework/pyproject.toml", "rb") as handle:
+              data = tomllib.load(handle)
+          deps = data["project"].get("dependencies", [])
+          if deps:
+              sys.exit(f"❌ 核心 dependencies 必须为空，当前为：{deps}")
+          print("✓ dependencies = []")
+          PY
+
+      # 四步门禁：lint → 测试 → 打 wheel → 洁净环境安装并冒烟
+      - name: 四步门禁
+        run: ./scripts/ci.sh
+
+      - name: 上传 wheel（便于排查与手工安装）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: apexpilot-framework/dist/*.whl
+          if-no-files-found: ignore
+
+  workbench:
+    name: workbench（文档一致 → vitest → 构建）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: workbench
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: workbench/package-lock.json
+
+      - run: npm ci
+
+      # docs:check = 文档漂移检测 + G-COVER（能力矩阵 ↔ manifest 双向）
+      # 它比测试更重要：manifest 改了却忘了重生成文档，靠人眼是看不出来的
+      - name: 文档与能力矩阵一致
+        run: npm run docs:check
+
+      - name: 契约测试
+        run: npm test
+
+      - name: 类型检查 + 构建
+        run: npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workbench-dist
+          path: workbench/dist

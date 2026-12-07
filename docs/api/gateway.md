@@ -1,14 +1,18 @@
-<!-- 本文件由 workbench/scripts/gen-docs.mjs 从 workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
+<!-- 本文件由 sdk/workbench/scripts/gen-docs.mjs 从 sdk/workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
 
 # gateway
 
-共 4 项：可用 4。
+共 8 项：可用 8。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [A2A 智能体间协议（服务端）](#gatewaya2a) | 可用 | 让别的智能体来调你——`AgentCard` 声明能力（skills / 输入输出模态 / 是否支持流式），`message/send` 建任务，`tasks/get` 查状态，`tasks/cancel` 取消。任务走六态状态机（submitted / working / input-required / completed / failed / canceled），`input-required` 用来向调用方要补充信息。三个方法都是标准 JSON-RPC 2.0，复用与 MCP 同一份信封实现。 |
 | [幂等（同键只执行一次）](#gatewayidempotency) | 可用 | 带 `Idempotency-Key` 头的写请求（POST/PUT/PATCH）在进程内只执行一次：首个请求执行并缓存结果，后续同键请求直接重放，响应头标 `x-idempotent-replay: true`。并发同键的后来者等首个结果；等不到回 409 而不是再执行一遍。 |
 | [中间件链（10 层固定序）](#gatewaymiddleware-chain) | 可用 | 十条槽位按 ADR-008 固定顺序装配：Trace / SubdomainPreview（留槽）/ CORS / Idempotency / Identity / TenantContext / QuotaMeter / RateLimit / Audit / UnifiedResponse。没装的槽位直接跳过，装了的层顺序不可能被传入顺序改掉。 |
+| [OpenAPI 生成与漂移检测](#gatewayopenapi) | 可用 | 从路由注册表与真实 ASGI 路由生成 OpenAPI 文档，逐项比对声明与实现，报告新增 / 缺失 / 冲突的操作，并把每次变更记成 ChangeEntry。 |
+| [限流接入层（分路由令牌桶）](#gatewayratelimit) | 可用 | 可替换桶存储的令牌桶限流器，按路由配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。 |
+| [多租户接入层（解析 / 目录 / 隔离前缀）](#gatewaytenant) | 可用 | 从凭证、请求头或域名解析租户，查租户目录校验状态与套餐，再给出 isolated/shared 两种拓扑下的隔离分域键。挂在中间件链的 TenantContext 槽位。 |
+| [HTTP 接口转工具（ToolBridge）](#gatewaytool-bridge) | 可用 | 把一个已有 HTTP 接口描述成 ToolSpec 交给 Agent：主机白名单、凭证注入、超时重试、响应裁剪四件事在这一层统一处理，最终产物与 @tool / MCP 工具形状一致。 |
 | [统一响应封装](#gatewayunified-response) | 可用 | 纯 ASGI 中间件把业务返回与异常包成 `{"code","message","data","trace_id"}`；`text/event-stream` 与多分片响应原样透传，不改写一个字节。只包 `paths` 显式点名的路径。 |
 
 ---
@@ -316,6 +320,236 @@ curl -s localhost:8000/mw/chain -H "authorization: Bearer $TOKEN"
 | `HTTP_401` | 未携带凭证（Identity 层拦下，且该响应本身也被统一响应包装） | 清掉登录态后运行 |
 
 相关：`gateway.unified-response`、`gateway.idempotency`
+
+<a id="gatewayopenapi"></a>
+
+### OpenAPI 生成与漂移检测
+
+- 标识：`gateway.openapi`
+- 状态：**可用**
+
+**是什么。** 从路由注册表与真实 ASGI 路由生成 OpenAPI 文档，逐项比对声明与实现，报告新增 / 缺失 / 冲突的操作，并把每次变更记成 ChangeEntry。
+
+**解决什么。** 手写文档一定会和路由脱节，而脱节的文档比没有更糟——集成方按它排期，联调最后一天才发现路径不存在。生成不碰运行时热路径，只读注册表；漂移检测给出的是「哪条声明对不上哪条路由」，不是一句「版本不一致」。
+
+**不做什么。** 不做 Swagger UI 托管与在线调试台；不做客户端代码生成；不替宿主决定哪些路由要对外暴露（由 manifest 白名单控制）。
+
+#### SDK 用法
+
+```python
+from apexpilot.gateway.openapi import OpenAPIRegistry, OperationSpec
+
+reg = OpenAPIRegistry()
+spec = OperationSpec(method="GET", path="/health", summary="健康检查")
+print(type(reg).__name__, spec.method, spec.path, spec.summary)
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：文档由宿主在启动时挂到 /openapi.json 等路径。
+# 验证方式见 tester.commands；行为由 sdk/tests/test_openapi.py 钉住。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `method` | `string` | 是 | HTTP 方法<br>例：`"GET"` |
+| `path` | `string` | 是 | 路由路径<br>例：`"/health"` |
+| `secured` | `boolean` | 否 | 该操作是否需要凭证，默认 true<br>例：`true` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `document` | `object` | 否 | 由注册表生成的 OpenAPI 文档 |
+| `changes` | `array<ChangeEntry>` | 否 | 声明与真实路由的差异清单 |
+| `deprecated` | `array<string>` | 否 | 标记废弃但仍存在的操作 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `OpenAPIConflictError` | 同一 method + path 被重复声明且内容不同 | 跑 tests/test_openapi.py 的冲突用例 |
+| `OpenAPINotFoundError` | 声明里查不到指定 operation | 跑同一测试文件里的未声明路由用例 |
+
+相关：`gateway.middleware-chain`、`gateway.unified-response`
+
+<a id="gatewayratelimit"></a>
+
+### 限流接入层（分路由令牌桶）
+
+- 标识：`gateway.ratelimit`
+- 状态：**可用**
+
+**是什么。** 可替换桶存储的令牌桶限流器，按路由配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。
+
+**解决什么。** 限流最容易被「做出来了但没生效」骗过去：键取 token 而不是 sub，刷新一次凭证就换一个桶；规则按路由配了，请求却走了另一条没配的路径。把键口径与分路由规则写进实现，比在业务函数里各写一份 if 更可靠。这一层没有独立 HTTP 端点，行为由单测钉住。
+
+**不做什么。** 不做分布式限流算法（多副本共享额度由宿主接 Redis 等 BucketStore 实现）；不做限流后台配置界面；不在 SDK 里决定默认阈值。
+
+#### SDK 用法
+
+```python
+from apexpilot.gateway.ratelimit import MemoryBucketStore, RateLimiter, RateRule
+
+# 装配：RateLimiter 接一个 BucketStore（可替换成 Redis 实现），
+# RateRule 按路由声明额度与 cost。限流键取主体 sub，不取 token。
+print(RateLimiter.__name__, RateRule.__name__, MemoryBucketStore.__name__)
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：这一层由宿主挂在中间件链的 RateLimit 槽位。
+# 验证方式见 tester.commands；真实行为由 sdk/tests/test_ratelimit_layer.py 钉住。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `principal_key` | `string` | 是 | 限流键，必须取主体 sub；取 token 会在刷新凭证后换桶<br>例：`"alice"` |
+| `route` | `string` | 是 | 命中的路由规则名<br>例：`"chat"` |
+| `cost` | `number` | 否 | 本次消耗，默认 1.0<br>例：`1` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `allowed` | `boolean` | 否 | 是否放行 |
+| `remaining` | `number` | 否 | 桶内剩余额度 |
+| `retry_after` | `number \| null` | 否 | 被拒时建议等待的秒数 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `RATE_LIMITED` | 桶已空，返回拒绝而不是抛异常 | 跑 tests/test_ratelimit_layer.py 里的超额用例；生产里只是 allowed=false + retry_after |
+| `KEY_MISMATCH` | 键取了 token 而不是 sub，刷新凭证后额度被绕过 | 把 subject 换成 token 字符串再跑同一组用例，观察两次是否被算成两个主体 |
+
+相关：`gateway.middleware-chain`、`auth.dev-token`
+
+<a id="gatewaytenant"></a>
+
+### 多租户接入层（解析 / 目录 / 隔离前缀）
+
+- 标识：`gateway.tenant`
+- 状态：**可用**
+
+**是什么。** 从凭证、请求头或域名解析租户，查租户目录校验状态与套餐，再给出 isolated/shared 两种拓扑下的隔离分域键。挂在中间件链的 TenantContext 槽位。
+
+**解决什么。** 租户越权几乎都出在「解析完了但没校验」：头里写了个不存在的租户、已停用的租户、或域名与凭证里的租户不一致，任一放行就是跨客户数据。这里把「解析」和「目录校验」做成两步，缺归属字段时拒绝而不是猜一个默认值。
+
+**不做什么。** 不做租户管理后台与计费套餐定义；不做跨租户数据迁移；不替宿主决定用 isolated 还是 shared 拓扑（它只影响分域键取 app_id 还是 tenant_id）。
+
+#### SDK 用法
+
+```python
+from apexpilot.gateway.tenant import MemoryTenantStore, Tenant, TenantResolver, TenantTopology
+
+store = MemoryTenantStore([Tenant(tenant_id="acme", name="Acme")])
+resolver = TenantResolver()
+print(resolver.__class__.__name__, store.__class__.__name__, TenantTopology.ISOLATED.value)
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：由宿主挂在中间件链的 TenantContext 槽位。
+# 验证方式见 tester.commands；行为由 sdk/tests/test_tenant_layer.py 钉住。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `header` | `string` | 否 | 取租户 id 的请求头名，默认 x-tenant-id<br>例：`"x-tenant-id"` |
+| `allow_header` | `boolean` | 否 | 是否允许从头解析；关掉后只认凭证里的租户<br>例：`true` |
+| `trust_host` | `boolean` | 否 | 是否允许从子域名解析租户<br>例：`false` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `tenant` | `object` | 否 | 解析并经目录校验后的租户，含状态与套餐 |
+| `topology` | `enum(isolated\|shared)` | 否 | 隔离拓扑，决定分域键取 app_id 还是 tenant_id |
+| `tenant_key` | `string` | 否 | 用于键前缀 / 存储分域的键 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `TenantRequiredError` | 请求里没有任何租户线索 | 跑 tests/test_tenant_layer.py 的缺租户用例 |
+| `TenantMismatchError` | 凭证里的租户与头 / 域名解析出来的不一致 | 跑同一测试文件里的 mismatch 用例；生产里应拒绝而不是以头为准 |
+| `TenantSuspendedError` | 租户在目录里是停用状态 | 构造 status 非 active 的 Tenant 再解析 |
+
+相关：`policy.tenant`、`gateway.middleware-chain`
+
+<a id="gatewaytool-bridge"></a>
+
+### HTTP 接口转工具（ToolBridge）
+
+- 标识：`gateway.tool-bridge`
+- 状态：**可用**
+
+**是什么。** 把一个已有 HTTP 接口描述成 ToolSpec 交给 Agent：主机白名单、凭证注入、超时重试、响应裁剪四件事在这一层统一处理，最终产物与 @tool / MCP 工具形状一致。
+
+**解决什么。** 手写「发个请求的函数」每次都会漏这四件里的至少一件：白名单漏了会被模型诱导去打内网任意地址，凭证塞进 URL 或 body 会进日志，响应不裁剪会把整个HTML 塞进上下文。统一成 ToolSpec 之后，Agent 不关心工具来自哪里，但协议错误仍然分得清。
+
+**不做什么。** 不做通用 HTTP 客户端与连接池管理；不做响应体的 JSON Schema 自动推断；不替宿主决定哪些内网域名可访问（白名单是宿主配置）。
+
+#### SDK 用法
+
+```python
+from apexpilot.gateway.tool_bridge import HttpToolSpec, StaticCredentials, ToolBridge
+
+spec = HttpToolSpec(
+    tool_id="deploy.latest_release", method="GET",
+    url="https://deploy.internal/api/services/{service}/releases/latest",
+    parameters={"service": {"type": "string"}},
+    required=("service",),
+)
+bridge = ToolBridge(credentials=StaticCredentials(headers={"authorization": "Bearer ..."}))
+print(spec.tool_id, type(bridge).__name__)
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：它是装配期把接口登记成工具，运行时由 Agent 调用。
+# 验证方式见 tester.commands；行为由 sdk/tests/test_tool_bridge.py 钉住。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `tool_id` | `string` | 是 | 带命名空间的标识（如 deploy.latest_release），用点分隔；不含冒号<br>例：`"deploy.latest_release"` |
+| `url` | `string` | 是 | 目标 URL，可含 {占位符}；主机必须在白名单内<br>例：`"https://deploy.internal/api/services/{service}/releases/latest"` |
+| `response_path` | `string` | 否 | 只取响应里的这部分，避免把整页塞进上下文<br>例：`"release.version"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `tool_spec` | `object` | 否 | 交给 Agent 的 ToolSpec（含 inputSchema） |
+| `call_record` | `object` | 否 | 本次调用的耗时、状态码与裁剪后结果 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `BridgePolicyError` | 目标主机不在白名单，或方法不被允许 | 跑 tests/test_tool_bridge.py 的白名单用例 |
+| `BridgeTimeoutError` | 超时且重试耗尽 | 跑同一测试文件里的超时用例 |
+| `BridgeCredentialError` | 缺凭证或凭证注入位置不合法 | 不传 credentials 直接调用受保护接口 |
+
+相关：`agentkit.tool-schema`、`mcp.client`
 
 <a id="gatewayunified-response"></a>
 

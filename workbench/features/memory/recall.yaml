@@ -1,0 +1,95 @@
+feature: memory.recall
+title: 记忆召回
+module: memory
+status: stable
+
+description:
+  what: 按语义召回某个主体已记住的内容。响应里的 semantic 字段标明是走了向量，还是降级成了子串匹配。
+  why: 这是「语义原语」那一条路，补的是精确取回做不到的事——你记得「用户提过他讨厌某个框架」，但不记得 key 叫什么。关键约束在这里：向量库是平铺的、不认主体，所以召回必须按 scope 过滤后再截断，否则多租户下会把隔壁主体的相似记忆捞出来，那不是精度问题，是串数据。面板上把 scope_id 从 alice 改成 bob 就能看到同一个查询词返回不同条目。
+  notDoing: 不做跨 scope 检索（「从所有人的记忆里找」没有合理的权限模型）；不做记忆改写（把召回结果喂回模型让它总结属于调用方的事）；不做阈值参数（余弦 ≤ 0 直接丢弃，更细的阈值留给调用方）。
+
+usage:
+  sdk: |
+    import asyncio
+    from apexpilot.adapters.embedding import HashingEmbedding
+    from apexpilot.adapters.memory import InMemoryStore
+    from apexpilot.adapters.vector import MemoryVectorStore
+    from apexpilot.kernel import MemoryScope
+    from apexpilot.modules.memory import MemoryService
+
+    svc = MemoryService(
+        InMemoryStore(),
+        embeddings=HashingEmbedding(dim=256),
+        vectors=MemoryVectorStore(),
+    )
+    alice = MemoryScope("user", "alice")
+    asyncio.run(svc.put(alice, "preference", "lang", {"v": "python"}, text="用户偏好用 Python"))
+
+    hits = asyncio.run(svc.recall("Python", alice, top_k=3))
+    for hit in hits:
+        print(hit.entry.key, round(hit.score, 4))
+    # lang 0.7385
+
+    # 不注入 embeddings 时自动降级：子串匹配，score 恒为 1.0
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/memory/recall -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"scope_type":"user","scope_id":"alice","query":"Python","top_k":3}'
+    # => {"query":"Python","semantic":true,
+    #     "hits":[{"kind":"preference","key":"lang","value":{"v":"python"},
+    #              "text":"用户偏好用 Python","score":0.738549}]}
+
+inputs:
+  - name: scope_type
+    type: enum(app|tenant|user|thread)
+    required: true
+    description: 分域类型
+    example: user
+  - name: scope_id
+    type: string
+    required: true
+    description: 具体实体 id。换成 bob 能看到「同一个查询词、不同主体、不同结果」
+    example: alice
+  - name: query
+    type: text
+    required: true
+    description: 要回忆的内容。留空会 400——空查询等于召回任意条目，那不是检索
+    example: Python
+  - name: kind
+    type: string
+    required: false
+    description: 只在这一分类里召回
+    example: preference
+  - name: top_k
+    type: integer
+    required: false
+    description: 最多返回几条，默认 5。实际会多取 3 倍再按 scope 过滤后截断
+
+outputs:
+  - name: semantic
+    type: boolean
+    description: true 走向量召回；false 表示没注入嵌入模型，已降级为子串匹配
+  - name: hits
+    type: array<object>
+    description: 命中的记忆，含 kind / key / value / text / score（余弦相似度）
+
+errors:
+  - code: HTTP_400
+    message: query 为空
+    trigger: 清空 query 后运行
+  - code: HTTP_400
+    message: scope_type 或 scope_id 缺失
+    trigger: 清空 scope_id 后运行
+
+tester:
+  type: form
+  preset: memory.recall
+
+related:
+  - memory.put
+  - memory.items
+  - knowledge.search

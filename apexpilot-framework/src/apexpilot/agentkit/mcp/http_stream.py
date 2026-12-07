@@ -20,7 +20,7 @@ import json
 import logging
 import urllib.error
 import urllib.request
-from typing import Any, AsyncIterator, Mapping, Optional
+from typing import Any, AsyncIterator, Callable, Mapping, Optional
 
 from .errors import MCPConnectionError
 from .transport import parse_line
@@ -37,13 +37,22 @@ class StreamableHttpTransport:
     :param headers: 额外请求头（鉴权等）；``Mcp-Session-Id`` 由本类维护，不要手填
     """
 
-    __slots__ = ("_headers", "_loop", "_queue", "_session_id", "_timeout", "_url")
+    __slots__ = (
+        "_headers",
+        "_header_provider",
+        "_loop",
+        "_queue",
+        "_session_id",
+        "_timeout",
+        "_url",
+    )
 
     def __init__(
         self,
         url: str,
         *,
         headers: Optional[Mapping[str, str]] = None,
+        header_provider: Optional[Callable[[], Mapping[str, str]]] = None,
         timeout: float = 30.0,
     ) -> None:
         if not url or not str(url).startswith(("http://", "https://")):
@@ -52,6 +61,9 @@ class StreamableHttpTransport:
             raise ValueError(f"timeout 必须为正数，当前为 {timeout}")
         self._url = str(url)
         self._headers = dict(headers or {})
+        # 动态头：每个请求前取一次。OAuth 这类会中途过期的凭证必须走这里——
+        # 静态 headers 在构造那一刻就固定了，token 一过期，长连接的后续请求全 401。
+        self._header_provider = header_provider
         self._timeout = float(timeout)
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -94,6 +106,13 @@ class StreamableHttpTransport:
             "accept": "application/json, text/event-stream",
             **self._headers,
         }
+        if self._header_provider is not None:
+            # 本方法已在工作线程里，provider 可以是同步的（OAuthClient.headers 就是）
+            try:
+                headers.update(dict(self._header_provider() or {}))
+            except Exception as exc:  # noqa: BLE001 - 取头失败要告知上层，不能静默发匿名请求
+                self._push(MCPConnectionError(f"动态请求头获取失败：{exc}"))
+                return
         if self._session_id:
             headers["mcp-session-id"] = self._session_id
 

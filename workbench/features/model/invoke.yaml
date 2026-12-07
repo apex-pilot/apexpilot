@@ -1,0 +1,104 @@
+feature: model.invoke
+title: 模型调用（非流式）
+module: model
+status: stable
+
+description:
+  what: 经 ModelGateway 发起一次非流式模型调用，返回文本、结束原因与 token 用量。
+  why: 这是模型能力的唯一入口。路由、scope、配额、记账四件事都在网关里判完，调用方只看到「调哪个名字、拿到什么」——判据只有一处，就不会出现某个模块忘了判。
+  notDoing: 不做供应商适配（那是 ModelProvider 的事）；不做自动降级（已裁决 fail closed——降级会静默降低质量，调用方无从察觉）；不做重试退避（重试属 engine，网关盲目重试会让配额翻倍消耗）。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.agentkit.message import Message
+    from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
+    from apexpilot.gateway.model import ModelGateway, ModelRoute
+    from apexpilot.kernel.policy import Principal
+
+
+    class EchoProvider(BaseModelProvider):
+        @property
+        def model_id(self) -> str:
+            return "demo/echo"
+
+        async def _astream(self, messages, *, tools, **options):
+            yield ModelChunk(
+                delta_text=f"收到：{messages[-1].text}",
+                usage=Usage(input_tokens=5, output_tokens=3),
+                finish_reason="stop",
+            )
+
+
+    gateway = ModelGateway([ModelRoute("smart", EchoProvider())])
+    principal = Principal(subject_id="alice", scopes=frozenset({"model:invoke"}))
+
+    response = asyncio.run(
+        gateway.ainvoke(principal, "smart", [Message.user("你好")])
+    )
+    print(response.message.text, response.usage.total_tokens)  # 收到：你好 8
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/model/invoke \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"model":"smart","message":"你好"}'
+    # => {"model":"smart","text":"[demo/smart] 收到：你好","usage":{"total_tokens":20},...}
+
+    # 换成 premium：默认 token 没有 model:premium → 403
+    curl -s -X POST localhost:8000/model/invoke \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"model":"premium","message":"hi"}'
+    # => {"error":{"code":"forbidden",...}} [403]
+
+inputs:
+  - name: model
+    type: string
+    required: false
+    description: 路由名，不是供应商模型名。smart 无 scope 要求；premium 需要 model:premium
+    example: smart
+  - name: message
+    type: string
+    required: true
+    description: 用户输入。空字符串会被拒绝（空输入要么是前端 bug，要么是误点）
+    example: 用一句话解释什么是模型网关
+
+outputs:
+  - name: text
+    type: string
+    description: assistant 回复文本
+  - name: finish_reason
+    type: string
+    description: 结束原因，通常为 stop
+  - name: usage.input_tokens
+    type: integer
+    description: 输入 token 数
+  - name: usage.output_tokens
+    type: integer
+    description: 输出 token 数
+  - name: usage.total_tokens
+    type: integer
+    description: 合计；供应商没给用量时为 0，不省略字段
+
+errors:
+  - code: HTTP_404
+    message: 路由名不存在，响应里会列出可用路由
+    trigger: 把 model 改成 nope 后运行
+  - code: HTTP_403
+    message: 缺少该路由要求的 scope
+    trigger: 把 model 改成 premium（默认 token 没有 model:premium）
+  - code: HTTP_429
+    message: 超出配额；窗口口径带 Retry-After，累计口径不带
+    trigger: 把 demo 的 daily 限额改小后连续调用
+
+tester:
+  type: form
+  preset: model.invoke
+
+related:
+  - model.stream
+  - model.quota

@@ -1,0 +1,70 @@
+feature: agentkit.stream
+title: 后台执行与事件级断线续推
+module: agentkit
+status: stable
+
+description:
+  what: 把一次执行的每个节点事件（RUN_START / NODE_START / NODE_END / NODE_ERROR / INTERRUPT / RESUME / RUN_END）按 seq 写进 ExecutionStore，客户端带 Last-Event-ID 重连时从断点接着收，而不是从头重放一遍。
+  why: 长任务断线后从头收，等于把已经处理过的事件再处理一次——副作用翻倍且日志上看不出谁赢了。事件级重放靠显式游标，和「模型响应 tape 重放」（agentkit.replay）是两件不同的事：前者是过程可见性，后者是 CI 确定性。事件流的 SSE / WS 两条传输共用这里的 seq 口径。
+  notDoing: 不做事件的业务消费与去重（由订阅方决定）；不做跨进程事件存储（由宿主换 ExecutionStore 实现）；不把事件总线当外部消息通道用。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit.stream import (
+        InvalidLastEventIdError, MemoryExecutionStore, StreamEvent, StreamSession,
+    )
+
+    # StreamSession(handle, last_event_id=...) 从游标之后读；
+    # last_event_id 非法时抛 InvalidLastEventIdError，而不是静默从头开始。
+    print(StreamSession.__name__, MemoryExecutionStore.__name__, StreamEvent.__name__)
+  http: |
+    # 没有独立 HTTP 端点：SSE / WS 传输由 gateway/event 暴露，底层事件序列在这里。
+    # 试验台里 /events/subscribe（SSE）与 event.ws 面板是它的两个视图；
+    # 行为由 sdk/tests/test_stream.py 钉住。
+
+inputs:
+  - name: last_event_id
+    type: string | integer | null
+    required: false
+    description: 断线重连游标；空值表示从头读
+    example: 42
+  - name: batch_size
+    type: integer
+    required: false
+    description: 每次从 store 取多少条，默认 64
+    example: 64
+  - name: poll_timeout
+    type: number
+    required: false
+    description: 等待新事件的轮询间隔，默认 0.05 秒
+    example: 0.05
+
+outputs:
+  - name: events
+    type: array<StreamEvent>
+    description: 按 seq 递增的事件，每条带类型、节点与时间戳
+  - name: seq
+    type: integer
+    description: 当前游标，客户端把它当 Last-Event-ID 回传
+  - name: terminal
+    type: boolean
+    description: 是否已收到 RUN_END / NODE_ERROR 之类的终止事件
+
+errors:
+  - code: InvalidLastEventIdError
+    message: 游标不是合法序号，或指向已被清理的事件
+    trigger: 跑 tests/test_stream.py 的非法游标用例；必须报错，不能静默从头重放
+  - code: ExecutionNotStartedError
+    message: 执行还没开始就尝试订阅
+    trigger: 跑同一测试文件里的未启动用例
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.agentkit.stream import StreamSession, MemoryExecutionStore, StreamEvent, InvalidLastEventIdError, ExecutionNotStartedError; print(StreamSession.__name__, MemoryExecutionStore.__name__, StreamEvent.__name__, InvalidLastEventIdError.__name__, ExecutionNotStartedError.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_stream.py -q --basetemp=/tmp/apexpilot-stream'
+
+related:
+  - event.subscribe
+  - event.ws

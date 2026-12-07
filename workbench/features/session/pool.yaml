@@ -1,0 +1,91 @@
+feature: session.pool
+title: 会话池（复用）
+module: session
+status: stable
+
+description:
+  what: 按需借一条会话、用完归还。连借两次拿到的是**同一条**：`created` 不涨、`session_id` 不变。出异常时那条会话被丢弃并关闭，不会回到池里。
+  why: 数据库连接、HTTP 客户端、Redis 连接、浏览器上下文这些东西差异极大，但**骨架一模一样**：有上限、能复用、空闲要收、出错别放回池。不抽出来，每接一个后端就要重写一遍这套状态机，而其中「出错放回池」这一条几乎所有人第一次都会写错——坏连接递给下一个人，表现成偶发的、无法复现的奇怪报错。
+  notDoing: 不做连接健康检查（`ping` 探活属于驱动的事）；不做跨进程共享（池是进程内对象）；不实现具体驱动的连接协议（`factory` 与 `closer` 就是留给宿主的两个口子）。
+
+usage:
+  sdk: |
+    from apexpilot.adapters.session import PooledSessionProvider
+
+    pool = PooledSessionProvider(
+        factory=lambda: object(),   # 换成 pymysql.connect / httpx.Client / redis.Redis
+        max_size=2,
+        idle_timeout=30.0,
+        acquire_timeout=0.2,
+    )
+
+    with pool.session() as first:
+        pass                        # 借用期间 in_use=1
+
+    with pool.session() as second:
+        assert second is first      # 归还后被复用，没有新建
+
+    print(pool.stats())
+    # {'idle': 1, 'in_use': 0, 'max_size': 2, 'closed': False}
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/session/borrow -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"hold_ms":0}'
+    # => {"session_id":1,"hits":1,"reused":false,"created":1,"idle":0,"in_use":1,...}
+
+    # 再借一次：session_id 不变、created 仍是 1、reused 变 true —— 这就是复用
+    curl -s -X POST localhost:8000/session/borrow -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"hold_ms":0}'
+    # => {"session_id":1,"hits":2,"reused":true,"created":1,...}
+
+    curl -s localhost:8000/session/stats -H "authorization: Bearer $TOKEN"
+    # => {"idle":1,"in_use":0,"max_size":2,"closed":false,"created":1,"borrowed":2}
+
+inputs:
+  - name: hold_ms
+    type: integer
+    required: false
+    description: 每次借用持有多少毫秒，0 表示立刻归还。用来模拟「连接被占用了一会儿」
+    example: 0
+
+outputs:
+  - name: session_id
+    type: integer
+    description: 这条会话的编号。两次借用相同则是复用
+  - name: hits
+    type: integer
+    description: 这条会话累计被借过几次
+  - name: reused
+    type: boolean
+    description: 本次借到的是不是已有会话（hits > 1）
+  - name: created
+    type: integer
+    description: 池累计创建过多少条会话。复用生效时它不涨
+  - name: idle
+    type: integer
+    description: 此刻空闲可复用的会话数
+  - name: in_use
+    type: integer
+    description: 此刻正在被持有的会话数（含本次借用的这一条）
+  - name: duration_ms
+    type: float
+    description: 本次借用的总耗时（含工厂创建，所以第一次会明显更大）
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉试验台登录态后点击运行
+  - code: SESSION_POOL_BUSY
+    message: 等待空闲会话超时（池占满）
+    trigger: 在另一个窗口连续调用借用（上限 2 条）后再点运行
+
+tester:
+  type: form
+  preset: session.pool
+
+related:
+  - session.limits

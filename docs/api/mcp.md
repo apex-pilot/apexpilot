@@ -1,15 +1,17 @@
-<!-- 本文件由 workbench/scripts/gen-docs.mjs 从 workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
+<!-- 本文件由 sdk/workbench/scripts/gen-docs.mjs 从 sdk/workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
 
 # mcp
 
-共 4 项：可用 3 / 灰度 1。
+共 6 项：可用 4 / 灰度 2。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [MCP 握手](#mcpinitialize) | 可用 | 协商 MCP 协议版本，交换 capabilities 与 serverInfo —— 任何 MCP 客户端连上来的第一条消息。 |
+| [MCP 的 OAuth 2.1 授权（授权码 + PKCE）](#mcpoauth) | 可用 | 远程 MCP server 要求 OAuth 时用的客户端：生成带 PKCE(S256) 的授权 URL、用 code 换 token、过期自动刷新，并把 Bearer 头交给 StreamableHttpTransport 的动态 header_provider。 |
 | [MCP 调用工具](#mcptoolscall) | 可用 | 按名字调用一个已暴露的工具，返回 content 文本数组与 isError 标志。 |
 | [MCP 工具清单](#mcptoolslist) | 可用 | 返回当前对外暴露的工具清单，每项含扁平名、描述与 inputSchema。 |
-| [MCP 客户端（连别人的 MCP server）](#mcpclient) | 灰度 | 内置 MCP **客户端**：连上一个 MCP server，把它的工具包成 `ToolSpec` 交给 Agent 用。三种传输共用一份协议核心——stdio（起子进程）、Streamable HTTP（一个端点，响应可能是 JSON 也可能是 SSE）、旧版 HTTP+SSE（POST 只投递，结果从另一条长连接回来）。握手、请求按 id 关联、`tools/list` 自动翻页、`tools/call` 结果提取、超时与断链都在这一层。 |
+| [MCP 客户端（连别人的 MCP server）](#mcpclient) | 灰度 | 内置 MCP **客户端**：连上一个 MCP server，把它的工具包成 `ToolSpec` 交给 Agent 用。三种传输共用一份协议核心——stdio（起子进程）、Streamable HTTP（一个端点，响应可能是 JSON 也可能是 SSE）、旧版 HTTP+SSE（POST 只投递，结果从另一条长连接回来）。握手、请求按 id 关联、`tools/list` 自动翻页（nextCursor）、工具快照与 `refresh()`、`tools/call` 结果提取、超时与断链都在这一层。Q-27 上收的扩展面（`resources/list`、`resources/read`、`prompts/list`、`prompts/get`、`sampling/createMessage`）挂在同一个 `MCPClient` 上，单列在 `mcp.extensions` 能力里。 |
+| [MCP 扩展面（resources / prompts / sampling / 分页）](#mcpextensions) | 灰度 | Q-27 上收的 MCP 客户端扩展面。`tools/list` 按 nextCursor 通用翻页（21 个工具每页 10 个能取全且无重复，游标回环直接抛错）、工具结果做快照并支持 refresh() 与 notifications/tools/list_changed 自动失效；新增 list_resources / read_resource / list_prompts / get_prompt，对端 capabilities 未声明时本地先拒、不发请求；sampling/createMessage 作为 server → client 的反向请求由 Sampler 处理。 |
 
 ---
 
@@ -122,6 +124,77 @@ curl -s -X POST localhost:8000/mcp \
 | `JSONRPC_-32601` | 未知方法 | 把 method 写成 initializeX |
 
 相关：`mcp.tools.list`、`mcp.tools.call`
+
+<a id="mcpoauth"></a>
+
+### MCP 的 OAuth 2.1 授权（授权码 + PKCE）
+
+- 标识：`mcp.oauth`
+- 状态：**可用**
+
+**是什么。** 远程 MCP server 要求 OAuth 时用的客户端：生成带 PKCE(S256) 的授权 URL、用 code 换 token、过期自动刷新，并把 Bearer 头交给 StreamableHttpTransport 的动态 header_provider。
+
+**解决什么。** SDK 能握手、能列工具、能调用，但面对一个「先拿 token 再来」的 server，使用者只能自己实现整套授权码流程——而 PKCE、state、刷新、时钟偏差这些细节最容易写错。缺了它，客户端能握手却连不上主流远程 MCP server，是开局就卡。
+
+**不做什么。** 不做授权服务器元数据发现（/.well-known/oauth-authorization-server）；不做动态客户端注册；不做设备码流程——这三项要与具体供应商对齐，硬做通用版更容易出错；不持久化 token（凭证存哪由宿主的 CredentialProvider 决定）。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.mcp import MCPClient, OAuthClient, StreamableHttpTransport
+
+oauth = OAuthClient(
+    client_id="my-client",
+    authorization_endpoint="https://auth.example.com/authorize",
+    token_endpoint="https://auth.example.com/token",
+    redirect_uri="http://localhost:8080/cb",
+    scopes=["mcp"],
+)
+url, verifier = oauth.authorization_url(state="xyz")   # 把 url 交给浏览器
+token = await oauth.exchange(code, verifier)           # 回调拿到 code 后
+
+transport = StreamableHttpTransport(
+    "https://mcp.example.com/rpc",
+    header_provider=oauth.headers,   # 每次 POST 前取一次，过期自动刷新
+)
+client = MCPClient(transport)
+await client.initialize()
+```
+
+#### HTTP 用法
+
+```bash
+授权流程天然需要浏览器跳转与回调：宿主需提供 GET /mcp/oauth/start（回 302 到 authorization_url）与 GET /mcp/oauth/callback（拿 code 换 token 后写进 CredentialProvider）。SDK 只负责生成 URL 与换 token，不监听端口。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `client_id` | `string` | 是 | 授权服务器分配的客户端标识<br>例：`"my-client"` |
+| `authorization_endpoint` | `string` | 是 | 授权端点完整 URL |
+| `token_endpoint` | `string` | 是 | token 端点完整 URL |
+| `client_secret` | `string` | 否 | 机密客户端才需要；公开客户端留空走 PKCE |
+| `scopes` | `array<string>` | 否 | 申请的 scope 列表 |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `authorization_url` | `string` | 否 | 带 code_challenge / state 的授权地址 |
+| `access_token` | `string` | 否 | 换到的访问令牌 |
+| `expires_at` | `float` | 否 | 过期时刻（epoch 秒）；None 表示不过期 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `OAUTH_ERROR` | 授权服务器拒绝（invalid_grant / invalid_client） | 用错误的 code 换 token |
+| `OAUTH_ERROR` | token 已过期且没有 refresh_token | set_token 一个 expires_at=0 且无 refresh_token 的 token |
+| `OAUTH_ERROR` | 缺少 code_verifier | 不先调 authorization_url() 直接 exchange |
+
+相关：`mcp.client`、`mcp.initialize`
 
 <a id="mcptoolscall"></a>
 
@@ -330,11 +403,11 @@ curl -s -X POST localhost:8000/mcp \
 - 标识：`mcp.client`
 - 状态：**灰度**
 
-**是什么。** 内置 MCP **客户端**：连上一个 MCP server，把它的工具包成 `ToolSpec` 交给 Agent 用。三种传输共用一份协议核心——stdio（起子进程）、Streamable HTTP（一个端点，响应可能是 JSON 也可能是 SSE）、旧版 HTTP+SSE（POST 只投递，结果从另一条长连接回来）。握手、请求按 id 关联、`tools/list` 自动翻页、`tools/call` 结果提取、超时与断链都在这一层。
+**是什么。** 内置 MCP **客户端**：连上一个 MCP server，把它的工具包成 `ToolSpec` 交给 Agent 用。三种传输共用一份协议核心——stdio（起子进程）、Streamable HTTP（一个端点，响应可能是 JSON 也可能是 SSE）、旧版 HTTP+SSE（POST 只投递，结果从另一条长连接回来）。握手、请求按 id 关联、`tools/list` 自动翻页（nextCursor）、工具快照与 `refresh()`、`tools/call` 结果提取、超时与断链都在这一层。Q-27 上收的扩展面（`resources/list`、`resources/read`、`prompts/list`、`prompts/get`、`sampling/createMessage`）挂在同一个 `MCPClient` 上，单列在 `mcp.extensions` 能力里。
 
 **解决什么。** 三种传输的**协议核心是同一份**，差别只在消息怎么进出。真正的坑全在传输上：Streamable HTTP 必须按 `content-type` 分派（server 可以一次回 JSON、也可以回 SSE 流）；旧版 SSE 的 POST 回的是空体，结果从长连接走；HTTP 会话靠 `Mcp-Session-Id` 头，而它只出现在 `initialize` 的响应里。这些各写一遍必然各错一遍，写对一次就够了。
 
-**不做什么。** 不做 `resources` / `prompts` / `roots`（工具是最小可用面，其余等真实需求）；不处理 server → client 的请求（sampling / elicitation）——那要求客户端有回调通道，本批没有；不做 OAuth 授权流程（鉴权头由宿主通过 `headers=` 给，换 token 由宿主负责）；三种传输都不重试（重试归上层，客户端自己重试会把一次失败在账本上变成多次）。
+**不做什么。** 不做 `roots`（告诉对方本机目录边界，属宿主文件系统策略，SDK 没有立场）；不做 `elicitation`（本批只支持 sampling 这一种 server → client 请求）；不做 OAuth 授权流程（鉴权头由宿主通过 `headers=` 给，换 token 由宿主负责）；三种传输都不重试（重试归上层，客户端自己重试会把一次失败在账本上变成多次）。
 
 #### SDK 用法
 
@@ -435,3 +508,64 @@ curl -s -X POST localhost:8000/mcp/client/probe \
 | `MCP_TOOL` | 调用成立但工具业务失败（result.isError=true） | 调一个必然报错的远端工具 |
 
 相关：`mcp.initialize`、`mcp.tools.list`、`mcp.tools.call`、`agentkit.agent-run`
+
+<a id="mcpextensions"></a>
+
+### MCP 扩展面（resources / prompts / sampling / 分页）
+
+- 标识：`mcp.extensions`
+- 状态：**灰度**
+
+**是什么。** Q-27 上收的 MCP 客户端扩展面。`tools/list` 按 nextCursor 通用翻页（21 个工具每页 10 个能取全且无重复，游标回环直接抛错）、工具结果做快照并支持 refresh() 与 notifications/tools/list_changed 自动失效；新增 list_resources / read_resource / list_prompts / get_prompt，对端 capabilities 未声明时本地先拒、不发请求；sampling/createMessage 作为 server → client 的反向请求由 Sampler 处理。
+
+**解决什么。** 早期版本只认「工具是最小可用面」，把 resources/prompts/sampling/分页全留给宿主，结果每个宿主各写一遍翻页和协议分派，各错各的。更关键的是 sampling 这类反向请求带 id，旧 _dispatch 用「有没有 id」区分请求与响应，会把 server 主动发来的请求当成不认识的响应丢掉，客户端与服务端各自等到超时——这个真 bug 是按「有没有 method」分类才修掉的。把扩展面收进 SDK，才能一次写对。
+
+**不做什么。** 不做 roots（属宿主文件系统策略）；不做 elicitation（本批只支持 sampling）；不做 OAuth 授权流程；不做自动重试（归上层，客户端重试会把一次失败在账本上记成多次）；不把 resources/prompts 自动塞进模型上下文（取回来之后怎么用由宿主决定）。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.mcp import (
+    MCPClient, MCPProtocolError, SamplingRequest, SamplingResult,
+)
+
+# 扩展面挂在同一个 MCPClient 上，不是另起一个客户端：
+names = ("list_resources", "read_resource", "list_prompts", "get_prompt")
+print(all(hasattr(MCPClient, n) for n in names))
+print(MCPProtocolError.__name__, SamplingRequest.__name__, SamplingResult.__name__)
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：扩展面是 MCP 客户端协议层的方法，由宿主在自己的流程里调用。
+# 试验台里 /mcp/client/probe 只演示 tools 链路；扩展面由 tester.commands 实跑单测验证。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `cursor` | `string \| null` | 否 | tools/list 分页游标；回环（同一 cursor 再次出现）必须报错而不是继续请求<br>例：`"page-2"` |
+| `uri` | `string` | 否 | read_resource 的资源 URI<br>例：`"file:///tmp/report.md"` |
+| `name` | `string` | 否 | get_prompt 的提示名<br>例：`"triage"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `tools` | `array<object>` | 否 | 跨页取全的工具清单，按 cursor 去重 |
+| `resources / prompts` | `array<object>` | 否 | list 结果；能力未声明时本地先拒，不发请求 |
+| `resource_content / prompt_messages` | `array<object>` | 否 | read / get 的返回内容 |
+| `sampling_result` | `object` | 否 | Sampler 产出的 SamplingResult，回给发起请求的 server |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `MCP_CURSOR_LOOP` | 分页游标回环，抛 MCPProtocolError；不报错就会不停请求、白烧额度 | 跑 tests/test_mcp_extensions.py 的 cursor_loop 用例 |
+| `MCP_CAPABILITY_MISSING` | 对端 capabilities 未声明 resources 或 prompts，本地先拒、不发请求 | 跑同一测试文件里 capability 未声明的用例 |
+| `MCP_SERVER_REQUEST_DROPPED` | sampling 是 server → client 请求，必须按 method 分类；按 id 分类会丢包并两边超时 | 跑同一测试文件里的 sampling 用例（假 server 主动推请求） |
+
+相关：`mcp.client`、`mcp.tools.list`、`mcp.tools.call`

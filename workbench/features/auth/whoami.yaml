@@ -1,0 +1,69 @@
+feature: auth.whoami
+title: 查询当前身份
+module: auth
+status: stable
+
+description:
+  what: 带着当前登录态调 /auth/whoami，把服务端认出来的 subject / tenant / scopes 原样显示。
+  why: 这是"认证到底有没有生效"最直接的证据。面板上的身份是**服务端从 token 里解出来的**，不是前端自己填的——两者一致才说明签名、过期、claim 解析整条链都对。
+  notDoing: 不解析 token 内容（前端解码 JWT 只是看 base64，看不出签名对不对，容易给人虚假的安全感）；不缓存身份（缓存了就看不出 token 过期）。
+
+usage:
+  sdk: |
+    from apexpilot.gateway.auth import AuthGateway, HmacTokenVerifier, RateLimit
+
+    # 内部自己建 RateLimiter，外面只给"什么样的限流"这一条策略
+    gateway = AuthGateway(
+        HmacTokenVerifier(secret=SECRET),
+        rate_limit=RateLimit(capacity=20, refill_per_second=5.0),
+    )
+    # 注意传的是裸 token（header 里 "Bearer " 之后那段），不是整个 Authorization 头
+    identity = gateway.authenticate("eyJhbGciOiJIUzI1NiIs...", ip="127.0.0.1")
+    # 返回的是 kernel.policy.Principal，字段名是 *_id 后缀（与 token 层的 Claims 不同）
+    print(identity.subject_id, identity.tenant_id, identity.scopes)
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' \
+      -d '{"sub":"alice","tenant":"acme","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s localhost:8000/auth/whoami -H "authorization: Bearer $TOKEN"
+    # => {"subject":"alice","tenant":"acme","scopes":["chat"],"anonymous":false}
+
+    # 不带凭证：
+    curl -s -w ' [%{http_code}]' localhost:8000/auth/whoami
+    # => {"error":{"code":"missing_credential",...}} [401]
+
+inputs:
+  - name: token
+    type: string
+    required: false
+    description: 留空则用试验台登录态里存的那张；没有任何登录态时后端返回 401
+    example: （留空，用登录态）
+
+outputs:
+  - name: subject
+    type: string
+    description: JWT 的 sub
+  - name: tenant
+    type: string
+    description: 租户；未绑定时为 null
+  - name: scopes
+    type: array<string>
+    description: 该主体拥有的权限范围
+  - name: anonymous
+    type: boolean
+    description: 是否为匿名身份
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证或 token 无效/过期
+    trigger: 先不签发 token 直接点运行；或重启 demo（密钥每次启动随机，旧 token 立即失效）
+
+tester:
+  type: form
+  preset: auth.whoami
+
+related:
+  - auth.dev-token
+  - auth.usage

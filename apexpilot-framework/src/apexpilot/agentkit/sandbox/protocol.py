@@ -102,6 +102,10 @@ class Enforced:
     max_processes: bool = False
     network_isolated: bool = False
     filesystem_isolated: bool = False
+    #: 出网受 :class:`~apexpilot.agentkit.sandbox.egress.EgressPolicy` 限制。
+    #: 与 ``network_isolated`` 是**两件事**：断网是全禁，受限出网是「只能去白名单」。
+    #: 两者可以同时为 False（容器能上任意网），也可以后者为 True 前者为 False。
+    egress_restricted: bool = False
     notes: tuple[str, ...] = ()
 
     def summary(self) -> str:
@@ -114,6 +118,7 @@ class Enforced:
             ("file", self.max_file_bytes),
             ("proc", self.max_processes),
             ("net", self.network_isolated),
+            ("egress", self.egress_restricted),
             ("fs", self.filesystem_isolated),
         ]
         on = ",".join(name for name, enabled in flags if enabled) or "（无）"

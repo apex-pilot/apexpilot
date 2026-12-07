@@ -1,0 +1,48 @@
+feature: kernel.app-factory
+title: 应用工厂与生命周期
+module: kernel
+status: stable
+
+description:
+  what: create_app(Settings) 构建一个 app 实例，startup/shutdown 管理生命周期；不启动端口、不连库、不读环境变量。
+  why: 让「同一个进程里跑多个 app」成为构造上的事实而不是约定——每次调用都新建全部容器。
+  notDoing: 不做依赖注入容器（参数直接传），不管理进程级资源（端口、日志 handler、信号由宿主负责）。
+
+usage:
+  sdk: |
+    # 顶层包只导出 __version__（import 零副作用 + 分层入口），内核入口在 apexpilot.kernel
+    from apexpilot.kernel import create_app, Settings
+
+    app = create_app(Settings(app_name="demo", env="test"))
+    app.startup()
+    try:
+        ...  # 使用 app.ctx 下的容器
+    finally:
+        app.shutdown()
+  http: |
+    # 嵌入式形态没有 HTTP 接口；网关形态由 gateway 提供，
+    # 尚未实现，届时本段会补上启动命令与健康检查地址。
+
+inputs:
+  - name: app_name
+    type: string
+    required: false
+    description: 新建应用的名字；留空用 demo-factory。非法配置（空 app_name）由内置演示触发
+    example: demo-factory
+
+outputs:
+  - name: app
+    type: App
+    description: 持有 AppContext 与可选 router 的实例
+
+errors:
+  - code: SETTINGS_INVALID
+    message: 配置非法（空 app_name、prod 下 debug=true 等）
+    trigger: 传入 Settings(app_name="") 并 startup
+
+tester:
+  type: form
+  preset: kernel.app-factory
+
+related:
+  - kernel.instance-isolation

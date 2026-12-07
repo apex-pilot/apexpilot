@@ -1,0 +1,116 @@
+feature: event.subscribe
+title: 事件订阅（真 SSE）
+module: event
+status: stable
+
+description:
+  what: 把事件总线上的事件以 `text/event-stream` **边发生边推**。每帧带 `id:`（事件的全局 offset），客户端把它当 `Last-Event-ID` 回传即可从断开处接着读；不配存储时如实降级（响应头 `x-event-replay=none`，帧里没有 `id:`）。
+  why: 轮询有两个绕不开的代价：一是**延迟由轮询间隔决定**（想快点就得勤扫，扫得勤就空转）；二是**推进节奏是假的**——面板上看起来「事件陆续到达」，其实是一个批次里同时到的。真 SSE 让「什么时候到的」变成可观测的事实：首帧到末帧的间隔就是服务端的推送节奏，断了就是断了。另一个更容易被忽略的问题是**慢客户端**：如果发布方等订阅者，一个连不上网的客户端就能把整个应用拖慢，而日志里只看到「服务普遍变慢」。
+  notDoing: 不做 WebSocket（Q-13 裁决：SSE 单向推已够，而 WS 要处理双向帧、心跳与代理兼容，多出的复杂度没有对应需求）；不做跨进程广播（只留 `EventRelay` SPI，宿主接 Redis / Kafka 自己实现）；不做消息持久化（存储是宿主的 `EventStore`，网关只用它做补课）；不做 topic 通配订阅（`*` 是内部能力，对外暴露等于把工具调用、模型记账、别的租户的事件全广播出去）。
+
+usage:
+  sdk: |
+    from apexpilot.adapters.http import Router
+    from apexpilot.gateway.event import EventGateway, mount_events
+    from apexpilot.kernel.event import EventBus
+
+    # store 是可选的：配了就支持「断开重连补课」（至少一次），
+    # 没配就只能推新事件（响应头会如实写 x-event-replay: none）
+    bus = EventBus(app_id="my-app", store=my_store)
+    events = EventGateway(bus, allowed_topics=("domain.", "telemetry."))
+
+    router = Router()
+    mount_events(router, events)          # GET /events?topics=domain.order（scope event:subscribe）
+
+    # 业务代码里发事件：发布方**不会**被订阅者拖住（这是背压设计的全部意义）
+    bus.publish("domain.order.created", {"tenant": "acme", "id": "o-1"})
+
+    # 背压语义按类别分开：
+    #   telemetry./metric./trace. 这类观测数据 → 队列满时丢最旧（丢几条无所谓）
+    #   domain 这类业务事件        → 队列满时**断开订阅者**（让它带 Last-Event-ID 回来补课）
+    # 要换规则就注入自己的判定函数：
+    # events = EventGateway(bus, allowed_topics=("domain.",), policy_of=my_policy)
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' \
+      -d '{"sub":"alice","tenant":"acme","scopes":["event:subscribe","event:publish"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # 先造两条事件（不然订阅那头没东西可看）
+    curl -s -X POST localhost:8000/events/publish -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"topic":"domain.order.created","payload":{"id":"o-1"}}'
+    # => {"type":"domain.order.created","event_id":"...","offset":1,"replay":"offset"}
+
+    # 订阅：-N 关掉 curl 的输出缓冲，否则你看不出「一条一条到」
+    # 第一条是补课（历史里 offset>0 的都推给你），之后是实时的
+    curl -sN "localhost:8000/events?topics=domain.order" -H "authorization: Bearer $TOKEN"
+    # id: 1
+    # event: event
+    # data: {"type":"domain.order.created","event_id":"...","timestamp":...,"payload":{"id":"o-1"}}
+    #
+    # id: 2                                ← 另开一个终端 publish 一条就会立刻出现在这里
+    # ...
+
+    # 续推：带着上次收到的 id 重连，1 之前的不再重发（这就是「至少一次」的落点）
+    curl -sN "localhost:8000/events?topics=domain.order" -H "authorization: Bearer $TOKEN" \
+      -H 'last-event-id: 1'
+
+    # 网关侧的计数：订阅者数 / 投递 / 丢弃 / 断开 / 拒绝
+    curl -s localhost:8000/events/stats -H "authorization: Bearer $TOKEN"
+    # => {"subscribers":1,"delivered":2,"dropped":0,"overflowed":0,"rejected":0,
+    #     "replay":"offset","allowed_topics":["domain.","telemetry."]}
+
+inputs:
+  - name: topics
+    type: string
+    required: true
+    description: 订阅的主题前缀，逗号分隔。通配符 `*` 会被拒——对外只放白名单内的前缀
+    example: domain.order
+  - name: duration_ms
+    type: integer
+    required: false
+    description: 订阅窗口（毫秒，默认 3000）。**这条流不会自己结束**，面板必须有个到点收工的上限
+    example: 3000
+  - name: last_event_id
+    type: integer
+    required: false
+    description: 从这个 offset **之后**开始读。填 0 或留空=从头（有存储时会把已有的先补给你）
+    example: 0
+
+outputs:
+  - name: frames
+    type: integer
+    description: 窗口内收到的帧数
+  - name: with_id
+    type: integer
+    description: 带 `id:` 的帧数。为 0 说明服务端没配存储（只能收新事件，不能续推）
+  - name: first_id / last_id
+    type: integer
+    description: 首帧与末帧的 offset，用来验证「补课 + 续推」两段是连续的
+  - name: gap_ms
+    type: integer
+    description: 首末帧到达间隔。大于零说明帧是**陆续到达**的，不是攒齐了一次吐出来
+
+errors:
+  - code: HTTP_400
+    message: topic 不在白名单内 / Last-Event-ID 不是 >= 0 的整数
+    trigger: 把 topics 填成 internal.tool 后运行
+  - code: HTTP_403
+    message: 令牌缺少 event:subscribe
+    trigger: 用只带 chat 的票点运行（先在「签发开发令牌」里把 scopes 补上）
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉试验台登录态后运行
+  - code: NO_EVENT
+    message: 订阅窗口内没有收到任何事件
+    trigger: 还没造数就点运行——先用「事件发布」发一条，或把 topics 换成 telemetry.
+
+tester:
+  type: stream
+  preset: event.subscribe
+
+related:
+  - model.sse
+  - connector.deliver

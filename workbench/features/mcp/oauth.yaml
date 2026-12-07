@@ -1,0 +1,86 @@
+feature: mcp.oauth
+title: MCP 的 OAuth 2.1 授权（授权码 + PKCE）
+module: mcp
+status: stable
+
+description:
+  what: 远程 MCP server 要求 OAuth 时用的客户端：生成带 PKCE(S256) 的授权 URL、用 code 换 token、过期自动刷新，并把 Bearer 头交给 StreamableHttpTransport 的动态 header_provider。
+  why: SDK 能握手、能列工具、能调用，但面对一个「先拿 token 再来」的 server，使用者只能自己实现整套授权码流程——而 PKCE、state、刷新、时钟偏差这些细节最容易写错。缺了它，客户端能握手却连不上主流远程 MCP server，是开局就卡。
+  notDoing: 不做授权服务器元数据发现（/.well-known/oauth-authorization-server）；不做动态客户端注册；不做设备码流程——这三项要与具体供应商对齐，硬做通用版更容易出错；不持久化 token（凭证存哪由宿主的 CredentialProvider 决定）。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit.mcp import MCPClient, OAuthClient, StreamableHttpTransport
+
+    oauth = OAuthClient(
+        client_id="my-client",
+        authorization_endpoint="https://auth.example.com/authorize",
+        token_endpoint="https://auth.example.com/token",
+        redirect_uri="http://localhost:8080/cb",
+        scopes=["mcp"],
+    )
+    url, verifier = oauth.authorization_url(state="xyz")   # 把 url 交给浏览器
+    token = await oauth.exchange(code, verifier)           # 回调拿到 code 后
+
+    transport = StreamableHttpTransport(
+        "https://mcp.example.com/rpc",
+        header_provider=oauth.headers,   # 每次 POST 前取一次，过期自动刷新
+    )
+    client = MCPClient(transport)
+    await client.initialize()
+
+  http: |
+    授权流程天然需要浏览器跳转与回调：宿主需提供 GET /mcp/oauth/start（回 302 到 authorization_url）与 GET /mcp/oauth/callback（拿 code 换 token 后写进 CredentialProvider）。SDK 只负责生成 URL 与换 token，不监听端口。
+
+inputs:
+  - name: client_id
+    type: string
+    required: true
+    description: 授权服务器分配的客户端标识
+    example: my-client
+  - name: authorization_endpoint
+    type: string
+    required: true
+    description: 授权端点完整 URL
+  - name: token_endpoint
+    type: string
+    required: true
+    description: token 端点完整 URL
+  - name: client_secret
+    type: string
+    required: false
+    description: 机密客户端才需要；公开客户端留空走 PKCE
+  - name: scopes
+    type: array<string>
+    required: false
+    description: 申请的 scope 列表
+
+outputs:
+  - name: authorization_url
+    type: string
+    description: 带 code_challenge / state 的授权地址
+  - name: access_token
+    type: string
+    description: 换到的访问令牌
+  - name: expires_at
+    type: float
+    description: 过期时刻（epoch 秒）；None 表示不过期
+
+errors:
+  - code: OAUTH_ERROR
+    message: 授权服务器拒绝（invalid_grant / invalid_client）
+    trigger: 用错误的 code 换 token
+  - code: OAUTH_ERROR
+    message: token 已过期且没有 refresh_token
+    trigger: set_token 一个 expires_at=0 且无 refresh_token 的 token
+  - code: OAUTH_ERROR
+    message: 缺少 code_verifier
+    trigger: 不先调 authorization_url() 直接 exchange
+
+tester:
+  type: form
+  preset: mcp.oauth
+
+related:
+  - mcp.client
+  - mcp.initialize

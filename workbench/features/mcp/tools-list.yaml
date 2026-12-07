@@ -1,0 +1,87 @@
+feature: mcp.tools.list
+title: MCP 工具清单
+module: mcp
+status: stable
+
+description:
+  what: 返回当前对外暴露的工具清单，每项含扁平名、描述与 inputSchema。
+  why: 清单**只含 manifest 里声明过的工具**（Q-11 默认不暴露）。默认不暴露而不是默认全开，因为可回收性不对称：漏列一个工具只需加一行，漏排一个敏感工具则是不可回收的数据事故——客户端可能已经调过了。面板逐个列出来，是为了能一眼核对「manifest 声明了几个」与「实际上去几个」；两者不等就是装配 bug，而这件事只有对着清单数才看得出来。
+  notDoing: 不做分页（几十个工具分页是无谓复杂度，nextCursor 一律不返回）；不发 list_changed 通知（清单装配后不变，要变更就显式 refresh()）；不返回原始 id 作为 name（对外统一扁平名，原始 id 只写在描述里便于溯源）。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.agentkit.tool import register_tools, tool
+    from apexpilot.gateway.mcp import MCPServer
+    from apexpilot.kernel import SUPPORTED_ABI, AppContext, McpExposure, ModuleManifest, Settings
+
+
+    @tool(id="module:demo.echo", description="原样回显输入文本")
+    def echo(text: str) -> dict:
+        """回显。"""
+        return {"echo": text}
+
+
+    ctx = AppContext(app_id="demo", settings=Settings(app_name="demo").validate())
+    register_tools(ctx.tool_registry, (echo,))
+    ctx.modules.register(
+        ModuleManifest(
+            id="demo",
+            version="0.1.0",
+            abi=f"{SUPPORTED_ABI[0]}.{SUPPORTED_ABI[1]}",
+            mcp=McpExposure(tools=("echo",)),
+        )
+    )
+    server = MCPServer(specs=(echo,), modules=ctx.modules, registry=ctx.tool_registry)
+
+
+    async def main() -> None:
+        reply = await server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        for item in reply["result"]["tools"]:
+            print(item["name"], item["inputSchema"]["properties"].keys())
+
+
+    asyncio.run(main())
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/mcp \
+      -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -H 'accept: application/json, text/event-stream' \
+      -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+    # => {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"module_demo__echo",
+    #      "description":"原样回显输入文本，用来验证 MCP 全链路",
+    #      "inputSchema":{"type":"object","properties":{"text":{...}},"required":["text"]}}, ...]}}
+
+inputs: []
+
+outputs:
+  - name: tools[].name
+    type: string
+    description: '扁平名：原始 id 里的 `:` 变 `_`、`.` 变 `__`（如 module:demo.echo → module_demo__echo），不含冒号与点号'
+  - name: tools[].description
+    type: string
+    description: 工具描述；没写描述时给「<原始 id>（未提供描述）」，不返回空
+  - name: tools[].inputSchema
+    type: object
+    description: 由 Python 签名生成的 JSON Schema，可直接给模型做函数调用
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉登录态后运行
+  - code: HTTP_406
+    message: Accept 缺 text/event-stream
+    trigger: 用 curl 手调时漏掉 accept 头
+
+tester:
+  type: form
+  preset: mcp.tools.list
+
+related:
+  - mcp.initialize
+  - mcp.tools.call

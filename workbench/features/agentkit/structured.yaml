@@ -1,0 +1,97 @@
+feature: agentkit.structured
+title: 结构化输出（三级降级）
+module: agentkit
+status: stable
+
+description:
+  what: 用 ResponseFormat 声明 JSON Schema，StructuredRunner 按 json_schema → json_object → 提示词兜底三级链拿到结构化结果；失败时带原文和走了哪条路（via / repairs）返回，不静默吞掉。
+  why: 让模型"返回 JSON"光靠提示词不可靠——中转可能不支持 response_format，模型也可能第一次输出不合 schema。三级降级把这条链变成可观察的一次调用：排障时能看到走了哪级、修了几次，而不是拿到一个不知道从哪来的字典。与流式互斥是硬约束：流式片段无法在途中校验完整对象，强行允许只会得到半截 JSON。
+  notDoing: 不与流式同时启用（配置期抛 StructuredRequiresNonStreamError）；不做任意 JSON Schema 子集之外的校验（只支持 object / array / string / integer / number / boolean / null 与 required / properties / items / enum）；不替业务决定字段含义，只保证形状与类型。
+
+usage:
+  sdk: |
+    # runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+    from apexpilot.agentkit import ResponseFormat
+    from apexpilot.agentkit.structured import StructuredRunner
+
+    fmt = ResponseFormat(
+        schema={
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}, "reason": {"type": "string"}},
+            "required": ["ok"],
+        },
+        repair_attempts=1,
+    )
+    print(fmt.enabled, fmt.kind)  # True json_schema
+
+    # 交给 StructuredRunner 跑一轮：
+    # result = asyncio.run(StructuredRunner(agent, fmt).run(messages))
+    # result.value 是通过校验的对象；result.via 说明走了哪级；result.repairs 是修复次数。
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # 合法输出
+    curl -s -X POST localhost:8000/agent/structured -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"bad":false}'
+    # => {"ok":true,"value":{"ok":true},"via":"json_object","repairs":0,"calls":1}
+
+    # 故意让 ok 不是布尔值：修复 1 次后仍失败
+    curl -s -X POST localhost:8000/agent/structured -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"bad":true}'
+    # => {"ok":false,"error_code":"structured_output_invalid",
+    #     "errors":["$.ok: 期望 boolean，实际 str"],"calls":2}
+
+inputs:
+  - name: schema
+    type: object
+    required: true
+    description: JSON Schema（type / properties / required / items / enum），kind=json_schema 时必填
+    example: '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}'
+  - name: kind
+    type: "enum(json_schema|json_object|none)"
+    required: false
+    description: 想要的形状；none 等于不启用，默认 json_schema
+    example: json_schema
+  - name: repair_attempts
+    type: integer
+    required: false
+    description: 输出不合 schema 时让模型修几次，默认 1，不能为负
+    example: 1
+  - name: strict
+    type: boolean
+    required: false
+    description: 严格模式，默认 true
+    example: true
+
+outputs:
+  - name: value
+    type: object
+    description: 通过校验的结构化结果
+  - name: via
+    type: string
+    description: 实际走了哪一级（json_schema / json_object / instruction）
+  - name: repairs
+    type: integer
+    description: 修了几次才通过
+  - name: response
+    type: object
+    description: 原始模型响应，排障时看原文
+
+errors:
+  - code: structured_requires_non_stream
+    message: 流式与结构化同时启用（配置错误）
+    trigger: 给 StructuredRunner 传一个开启 stream 的调用
+  - code: structured_output_invalid
+    message: 输出不合 schema 且修复次数用尽（带原文）
+    trigger: 让 provider 始终返回非 JSON，repair_attempts=0
+
+tester:
+  type: form
+  preset: agentkit.structured
+
+related:
+  - agentkit.agent-run
+  - agentkit.tool-schema

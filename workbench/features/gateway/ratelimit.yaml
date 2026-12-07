@@ -1,0 +1,67 @@
+feature: gateway.ratelimit
+title: 限流接入层（分路由令牌桶）
+module: gateway
+status: stable
+
+description:
+  what: 可替换桶存储的令牌桶限流器，按路由配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。
+  why: 限流最容易被「做出来了但没生效」骗过去：键取 token 而不是 sub，刷新一次凭证就换一个桶；规则按路由配了，请求却走了另一条没配的路径。把键口径与分路由规则写进实现，比在业务函数里各写一份 if 更可靠。这一层没有独立 HTTP 端点，行为由单测钉住。
+  notDoing: 不做分布式限流算法（多副本共享额度由宿主接 Redis 等 BucketStore 实现）；不做限流后台配置界面；不在 SDK 里决定默认阈值。
+
+usage:
+  sdk: |
+    from apexpilot.gateway.ratelimit import MemoryBucketStore, RateLimiter, RateRule
+
+    # 装配：RateLimiter 接一个 BucketStore（可替换成 Redis 实现），
+    # RateRule 按路由声明额度与 cost。限流键取主体 sub，不取 token。
+    print(RateLimiter.__name__, RateRule.__name__, MemoryBucketStore.__name__)
+  http: |
+    # 没有独立 HTTP 端点：这一层由宿主挂在中间件链的 RateLimit 槽位。
+    # 验证方式见 tester.commands；真实行为由 sdk/tests/test_ratelimit_layer.py 钉住。
+
+inputs:
+  - name: principal_key
+    type: string
+    required: true
+    description: 限流键，必须取主体 sub；取 token 会在刷新凭证后换桶
+    example: alice
+  - name: route
+    type: string
+    required: true
+    description: 命中的路由规则名
+    example: chat
+  - name: cost
+    type: number
+    required: false
+    description: 本次消耗，默认 1.0
+    example: 1
+
+outputs:
+  - name: allowed
+    type: boolean
+    description: 是否放行
+  - name: remaining
+    type: number
+    description: 桶内剩余额度
+  - name: retry_after
+    type: number | null
+    description: 被拒时建议等待的秒数
+
+errors:
+  - code: RATE_LIMITED
+    message: 桶已空，返回拒绝而不是抛异常
+    trigger: 跑 tests/test_ratelimit_layer.py 里的超额用例；生产里只是 allowed=false + retry_after
+  - code: KEY_MISMATCH
+    message: 键取了 token 而不是 sub，刷新凭证后额度被绕过
+    trigger: 把 subject 换成 token 字符串再跑同一组用例，观察两次是否被算成两个主体
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.gateway.ratelimit import RateLimiter, RateRule, RateDecision, MemoryBucketStore; print(RateLimiter.__name__, RateRule.__name__, RateDecision.__name__, MemoryBucketStore.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_ratelimit_layer.py -q --basetemp=/tmp/apexpilot-ratelimit'
+
+related:
+  - gateway.middleware-chain
+  - auth.dev-token

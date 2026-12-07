@@ -1,0 +1,82 @@
+feature: agentkit.approval
+title: 人工审批与检查点中断恢复
+module: agentkit
+status: stable
+
+description:
+  what: 执行到敏感节点时抛 NodeInterrupt 落下检查点与待审批记录；批准后带 fencing token 从检查点恢复，同一条审批第二次恢复必须被拒。响应里给出 side_effects.commit_executions（副作用实际执行次数）与 resume_again.rejected。
+  why: 审批最容易在演示里被跳过——大家通常只验证「工具能调」，不验证「没批的时候真的没执行」「批了之后真的只执行一次」。把中断落在检查点而不是在业务函数里阻塞，超时、重试、并发才不会咬人；恢复时用 fencing token 拒绝迟到的旧执行，避免两个执行同时恢复、后写覆盖先写。
+  notDoing: 不做审批 UI 与审批人目录（决策在宿主）；不做审批策略 DSL；不替宿主决定超时后是自动拒绝还是自动批准。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit.checkpoint import (
+        AlreadyResumedError,
+        InterruptStatus,
+        MemoryCheckpointStore,
+        MemoryInterruptStore,
+    )
+
+    # 执行器遇到 NodeInterrupt 时把状态写进 CheckpointStore，并往 InterruptStore
+    # 登记一条待审批记录；恢复时按 approval_id 认领，认领过的再认领会抛
+    # AlreadyResumedError —— 这就是「批准只算一次」的落地方式。
+    checkpoints, interrupts = MemoryCheckpointStore(), MemoryInterruptStore()
+    print(InterruptStatus.APPROVED.value, AlreadyResumedError.__name__)
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/agent/resume -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"approver":"alice","target":"prod.yaml"}'
+    # => {"resumed":{"committed":true},"side_effects":{"commit_executions":1},
+    #     "resume_again":{"rejected":true,"type":"already_resumed"},...}
+
+inputs:
+  - name: approver
+    type: string
+    required: false
+    description: 批准人，默认 alice
+    example: alice
+  - name: target
+    type: string
+    required: false
+    description: 待变更的目标，仅用于展示这次审批针对什么
+    example: prod.yaml
+
+outputs:
+  - name: interrupted
+    type: object
+    description: 中断点状态、节点与请求说明
+  - name: waiting
+    type: array<object>
+    description: 落下的待审批记录（approval_id / status / request / node_id）
+  - name: resumed
+    type: object
+    description: 恢复后的状态，committed 表示副作用是否真的发生
+  - name: side_effects.commit_executions
+    type: integer
+    description: 提交节点实际执行次数，必须是 1
+  - name: resume_again.rejected
+    type: boolean
+    description: 同一条审批再恢复一次是否被拒，必须是 true
+  - name: timeline
+    type: array<object>
+    description: draft → gate → commit 的时间线
+
+errors:
+  - code: already_resumed
+    message: 同一条审批重复恢复被 fencing token 拒绝
+    trigger: 运行面板即可——它会在同一次调用里用同一个 approval_id 再恢复一次
+  - code: HTTP_401
+    message: 未携带凭证 / scope 不足
+    trigger: 清掉登录态后运行
+
+tester:
+  type: form
+  preset: agentkit.resume
+
+related:
+  - agentkit.agent-run
+  - agentkit.tool-schema

@@ -1,0 +1,96 @@
+feature: session.limits
+title: 并发上限实测
+module: session
+status: stable
+
+description:
+  what: 同时借 4 条会话，每条持有 300ms。池的上限是 2，所以结果必然是 2 条成功、2 条等待超时（超时上限 0.2s）。
+  why: 「有上限」这件事在串行点击下面永远看不出来——一次只借一条，池永远不会满，面板就会给人一种「上限没用」的错觉。只有真的并发压一下，才能看到它在拦。这也正是池最容易被写错的地方：忘了在创建期间占住名额，或者忘了在工厂失败时归还名额，都会让上限悄悄失效。
+  notDoing: 不做压力测试与长稳（并发数、内存增长、空闲回收曲线属于基准测试）；不做分布式协调（池是进程内的，跨进程要靠配置总连接数）；不保证先到先得（`Condition.notify` 不承诺公平，等太久就该调大上限）。
+
+usage:
+  sdk: |
+    import concurrent.futures
+    import time
+
+    from apexpilot.adapters.session import PooledSessionProvider, SessionPoolError
+
+    pool = PooledSessionProvider(
+        factory=lambda: object(),
+        max_size=2,
+        acquire_timeout=0.2,
+    )
+
+    def borrow(hold: float) -> str:
+        try:
+            with pool.session():
+                time.sleep(hold)        # 占着连接干点活
+            return "ok"
+        except SessionPoolError:
+            return "timeout"
+
+    # 池是**同步阻塞**的：等待名额用的是 Condition.wait。所以并发要用线程，
+    # 不要放进 async 协程里（那会把事件循环卡住 0.2s）。异步框架里用 asyncio.to_thread。
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(borrow, [0.3] * 4))
+
+    print(sorted(results))   # ['ok', 'ok', 'timeout', 'timeout']
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/session/burst -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"n":4,"hold_ms":300}'
+    # => {"n":4,"hold_ms":300,"ok":2,"timeout":2,
+    #     "results":[{"ok":true,"session_id":1,...},{"ok":true,"session_id":2,...},
+    #                {"ok":false,"error":"等待空闲会话超时（0.2s，上限 2）"}, ...],
+    #     "idle":2,"in_use":0,"max_size":2,"closed":false}
+
+inputs:
+  - name: n
+    type: integer
+    required: false
+    description: 同时借几条（1..8）。要大于上限（2）才能看到超时
+    example: 4
+  - name: hold_ms
+    type: integer
+    required: false
+    description: 每条持有多少毫秒。持有时间要大于 `acquire_timeout`（0.2s）才会真的等到超时
+    example: 300
+
+outputs:
+  - name: n
+    type: integer
+    description: 实际并发借用的条数
+  - name: ok
+    type: integer
+    description: 借成功的条数（demo 里等于上限 2）
+  - name: timeout
+    type: integer
+    description: 撞上限后等待超时的条数
+  - name: results
+    type: array<object>
+    description: 每次借用的结果，失败项带 `error` 原文（含等待时长与上限）
+  - name: idle
+    type: integer
+    description: 全部归还后空闲的会话数
+  - name: max_size
+    type: integer
+    description: 池的上限，用来对照 ok 是否真的被它卡住
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉试验台登录态后点击运行
+  - code: HTTP_400
+    message: n 或 hold_ms 超出范围（n 必须在 1..8，hold_ms 在 0..5000）
+    trigger: 把 n 填成 20
+
+tester:
+  type: form
+  preset: session.limits
+
+related:
+  - session.pool

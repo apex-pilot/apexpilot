@@ -1,0 +1,82 @@
+feature: knowledge.embedding
+title: 真语义 embedding（零第三方依赖）
+module: knowledge
+status: stable
+
+description:
+  what: 走 POST {base_url}/embeddings 的嵌入实现。和 HashingEmbedding 一样满足 EmbeddingProvider 协议，但产出的是**真语义**向量——「模型网关」与「model gateway」在它眼里是相关的。
+  why: HashingEmbedding 能跑通链路，但没有同义词语义，RAG 在默认配置下只有词面能力，而开源用户装完跑 knowledge 拿到无语义结果会判定「框架是坏的」。这个实现用标准库 urllib 发请求，**零第三方依赖**，守住了 dependencies=[] 这条硬约束。
+  notDoing: 不做本地模型推理（那要 onnx/模型文件，属 extras 且体积大）；不做维度自动探测（VectorStore 需要事先知道维度才能建索引，未传 dim 时按已知模型表推断，查不到就要求显式给）；不支持 HTTP/2 与连接复用（低频调用可忽略，真要高频请注入自己的 transport）。
+
+usage:
+  sdk: |
+    from apexpilot.adapters.embedding import OpenAICompatEmbedding, HashingEmbedding
+
+    emb = OpenAICompatEmbedding(
+        api_key="sk-...",
+        model="text-embedding-3-small",   # 维度按已知表推断（1536）
+    )
+    vectors = await emb.aembed(["模型网关", "model gateway"])
+    len(vectors[0]) == 1536
+    emb.is_semantic  # True
+
+    # 也可以指向任何 OpenAI 兼容网关（通义、DeepSeek、自建）
+    emb2 = OpenAICompatEmbedding(
+        api_key="...", base_url="https://gw.internal/v1",
+        model="bge-m3", dim=1024,
+    )
+
+    # 零配置时仍是词面级，但会如实标注：
+    HashingEmbedding().is_semantic  # False
+
+  http: |
+    向量化发生在 ingest / search 内部，没有独立端点。宿主换实现只需在创建 KnowledgeBase 时注入；若要对外暴露，建议给 GET /knowledge/config 回显 provider 与 is_semantic，让调用方知道当前是不是语义检索。
+
+inputs:
+  - name: api_key
+    type: string
+    required: true
+    description: 供应商密钥。不必是 OpenAI 的，任何兼容该形状的网关都行
+    example: sk-xxx
+  - name: model
+    type: string
+    required: false
+    description: 模型名。同时用于 model_id 与默认维度查表
+    example: text-embedding-3-small
+  - name: base_url
+    type: string
+    required: false
+    description: 接口前缀，默认 https://api.openai.com/v1
+    example: https://api.openai.com/v1
+  - name: dim
+    type: integer
+    required: false
+    description: 向量维度。不传则按已知模型表推断；查不到必须显式给
+    example: '1536'
+
+outputs:
+  - name: vectors
+    type: array<array<float>>
+    description: 与入参**严格等长**的向量序列；条数或维度不符会抛 EmbeddingError
+  - name: is_semantic
+    type: boolean
+    description: 该实现是否具备语义能力（OpenAICompat=True / Hashing=False）
+
+errors:
+  - code: EMBEDDING_ERROR
+    message: 缺少 api_key / 未知模型且未给 dim
+    trigger: 用 model=mystery-model 且不传 dim
+  - code: EMBEDDING_ERROR
+    message: 响应条数与入参不符
+    trigger: 网关少返回一条
+  - code: EMBEDDING_ERROR
+    message: 维度不符（期望 N，实际 M）
+    trigger: 换了模型但没改 dim
+
+tester:
+  type: form
+  preset: knowledge.embedding
+
+related:
+  - knowledge.search
+  - knowledge.hybrid

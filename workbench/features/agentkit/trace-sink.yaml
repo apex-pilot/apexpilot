@@ -1,0 +1,57 @@
+feature: agentkit.trace-sink
+title: 引擎事件自动配对成 trace span
+module: agentkit
+status: stable
+
+description:
+  what: 一个 EventSink 实现：收到 run_start / node_start / node_end / node_error / run_end 时自动开合 Span，跑完就能拿到一棵完整 span 树。
+  why: kernel/trace.py 早就有 Span/Tracer，但引擎的节点事件不自动开 span，等于每个宿主都要重写一遍同样的胶水。做成 EventSink 而不是改引擎，是因为 engine/events.py 的契约明确写着「引擎只回答发生了什么，不负责存到哪、推给谁」——这样引擎一行未改、不注入时零开销、还能与存储 sink 串联。
+  notDoing: 不映射 fanout / interrupt / cancel / resume 为 span（它们没有天然的开始-结束配对，硬套会造出一堆零长度 span）；不做 span 属性写入（Tracer 目前没有 set_attribute）；不做 OTLP 导出（那是 SpanExporter 的事）。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit import TracingSink
+    from apexpilot.kernel.trace import Tracer
+
+    tracer = Tracer(app_id="demo")
+    sink = TracingSink(tracer)              # 也可 TracingSink(tracer, store_sink) 串联落库
+    await engine.run(..., on_event=sink)
+
+    for span in tracer.spans():
+        print(span.name, span.parent_span_id, span.status)
+    # run / node:worker / node:writer，父子关系完整
+
+  http: |
+    这是事件侧订阅，不是 HTTP 端点。宿主把它接在引擎的 on_event 上；查询已有 span 走既有的 GET /trace/{run_id}，TracingSink 只是让那次运行真的有 span 可查。
+
+inputs:
+  - name: tracer
+    type: object
+    required: true
+    description: 目标 Tracer 实例
+  - name: downstream
+    type: object
+    required: false
+    description: 下游 sink（通常是落库/推送那个）。本类先处理事件再转发
+
+outputs:
+  - name: open_spans
+    type: integer
+    description: 尚未配对的 span 数。正常结束应为 0
+  - name: orphan_ends
+    type: integer
+    description: 找不到配对 start 的 end 事件数。子图与并发下正常
+
+
+errors:
+  - code: NONE_RAISED
+    message: 本类不向上抛异常（EventSink 协议硬约束）
+    trigger: 传入脏 payload 时只会记 debug 日志，不影响业务运行
+
+tester:
+  type: form
+  preset: agentkit.trace-sink
+
+related:
+  - agentkit.agent-run
+  - kernel.observability

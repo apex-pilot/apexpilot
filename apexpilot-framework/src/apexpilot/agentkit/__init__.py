@@ -114,10 +114,19 @@ from .replay import (
     verify_replay,
 )
 from .sandbox import (
+    DockerSandbox,
+    EgressDecision,
+    EgressDenied,
+    EgressEndpoint,
+    EgressGateway,
+    EgressPolicy,
+    EgressProxy,
+    EgressProxyConfig,
     Enforced,
     InProcessSandbox,
     IsolationLevel,
     Limits,
+    MicroVMSandbox,
     Sandbox,
     SandboxError,
     SandboxRegistry,
@@ -143,6 +152,7 @@ from .tool import (
     tool,
     validate_arguments,
 )
+from .trace_sink import TracingSink
 
 __all__ = (
     # 模型响应缓存（Q-21）
@@ -273,7 +283,19 @@ __all__ = (
     "SandboxRegistry",
     "InProcessSandbox",
     "SubprocessSandbox",
+    "DockerSandbox",
+    "MicroVMSandbox",
     "Limits",
     "Enforced",
     "IsolationLevel",
+    # 出口网关（§5-1：能出网，但只许出到白名单）
+    "EgressPolicy",
+    "EgressEndpoint",
+    "EgressDecision",
+    "EgressDenied",
+    "EgressGateway",
+    "EgressProxy",
+    "EgressProxyConfig",
+    # 事件 → span 自动配对（§5-3）
+    "TracingSink",
 )

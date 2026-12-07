@@ -1,0 +1,56 @@
+feature: agentkit.tool-schema
+title: 工具定义与参数校验
+module: agentkit
+status: stable
+
+description:
+  what: 用 @tool 装饰器把 Python 函数变成工具，自动生成 JSON Schema 并按 Schema 校验模型传来的参数。
+  why: 模型给的参数不可信。Schema 生成错或校验放松，错误会一路跑到业务逻辑里才暴露，排查成本极高。
+  notDoing: 不支持嵌套 dataclass、多分支 Union、固定长度元组、dict 非 str 键、*args/**kwargs；不做隐式类型转换。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit import tool
+
+    @tool(id="module:demo.echo")
+    def echo(text: str, times: int = 1) -> list[str]:
+        """原样回显。"""
+        return [text] * times
+
+    print(echo.schema()["parameters"])
+    # {'type': 'object', 'properties': {...}, 'required': ['text'],
+    #  'additionalProperties': False}
+  http: |
+    # 工具本身无 HTTP 接口；经 gateway 暴露为函数调用接口，尚未实现。
+
+inputs:
+  - name: text
+    type: string
+    required: true
+    description: 要回显的文本
+    example: hi
+  - name: times
+    type: integer
+    required: false
+    description: 重复次数，默认 1
+    example: 2
+
+outputs:
+  - name: parameters
+    type: object
+    description: 生成的 JSON Schema（含 required 与 additionalProperties=false）
+
+errors:
+  - code: UNSUPPORTED_TYPE
+    message: 注解不在支持范围内
+    trigger: 给参数标注自定义 dataclass
+  - code: TOOL_ARGUMENT_INVALID
+    message: 实参不符合 Schema（含类型不符与未知参数）
+    trigger: 传 times="2"（字符串）
+
+tester:
+  type: form
+  preset: agentkit.tool-schema
+
+related:
+  - agentkit.agent-run

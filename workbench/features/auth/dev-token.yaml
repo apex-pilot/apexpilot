@@ -1,0 +1,75 @@
+# 四件套第一份完整样例：这条打通了，「面板 → src/api/auth.ts → 后端」整条链
+# 对 auth 就是真跑通的，后面每个功能照这个模子做。
+feature: auth.dev-token
+title: 签发开发令牌
+module: auth
+status: stable
+
+description:
+  what: 用 sub / tenant / scopes 换一张 HS256 JWT，签发成功后写入试验台登录态，后续所有面板自动带上。
+  why: 认证是所有网关的第一道（ADR-008 规定 Identity 必须先于限流/租户/计量），而它的入口是"先有一张票"。没有这个面板，后面每个需要凭证的功能都得手工去命令行签发再贴进 localStorage——链条一长就没人愿意点第二遍。
+  notDoing: 不做真实登录（用户名密码、OAuth、SSO 都在 IDP 那边）；不在前端验签（验签只在服务端，前端拿到了也没法伪造）；不回显完整 token（面板截图会外流，只给前缀）。
+
+usage:
+  sdk: |
+    from apexpilot.gateway.auth import HmacTokenVerifier, sign_token
+
+    # 真实系统由 IDP 签发，SDK 只负责验。sign_token 是给演示和本地联调用的。
+    token = sign_token(
+        secret=b"demo-secret-at-least-32-bytes-long!!",
+        subject="alice",
+        tenant="acme",
+        scopes=("chat",),
+        expires_in=3600,
+    )
+
+    verifier = HmacTokenVerifier(secret=b"demo-secret-at-least-32-bytes-long!!")
+    claims = verifier.verify(token)
+    print(claims.subject, claims.tenant, claims.scopes)  # alice acme ('chat',)
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' \
+      -d '{"sub":"alice","tenant":"acme","scopes":["chat"]}'
+    # => {"access_token":"eyJhbGciOiJIUzI1NiIs...","token_type":"Bearer"}
+
+inputs:
+  - name: sub
+    type: string
+    required: true
+    description: 主体标识，落到 JWT 的 sub。空值会直接拒绝（空 sub 等于所有人都是同一个人）
+    example: alice
+  - name: tenant
+    type: string
+    required: false
+    description: 租户标识，落到 JWT 的自定义 claim；不传表示不绑定租户
+    example: acme
+  - name: scopes
+    type: string
+    required: false
+    description: 权限范围，逗号或空格分隔；留空表示一张没有任何 scope 的票（能过认证，过不了授权）
+    example: chat,usage
+
+outputs:
+  - name: access_token
+    type: string
+    description: HS256 JWT。面板上只显示前 24 字符 + 省略号
+  - name: token_type
+    type: string
+    description: 固定 Bearer
+
+errors:
+  - code: HTTP_400
+    message: 请求体非法（sub 为空、JSON 不合法、body 不是对象）
+    trigger: sub 留空后点击运行
+  - code: TOKEN_INVALID
+    message: 服务端密钥不可用（过短或未配置）
+    trigger: 手工把 demo 的 secret 改成 3 个字符后重启
+
+tester:
+  type: form
+  preset: auth.devtoken
+
+related:
+  - auth.whoami
+  - auth.usage

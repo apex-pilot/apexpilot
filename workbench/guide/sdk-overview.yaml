@@ -1,0 +1,196 @@
+# 「SDK 全景说明」页的唯一事实源。
+#
+# 为什么单独一个目录，不放进 features/：
+#   features/ 里的每一份 yaml 都是**一项可探测的能力**（要接面板、要进能力矩阵、
+#   要至少声明一条可复现错误）。这一页不是能力，是「怎么读这个 SDK」的导览，
+#   混进去会把能力计数和 G-COVER 矩阵一起污染。
+#
+# 数字不写在这份文件里：能力数、可用率、模块分布全部由 features/ 实时聚合，
+# 写死在这里必然先过期。这里只放「需要人判断」的内容：分层边界、缺口理由、阅读顺序。
+# 路径一律相对**仓库根**，由 guide.contract.test.ts 逐条校验真实存在，写错文件名会红。
+
+title: SDK 全景说明
+tagline: 零第三方依赖的 Python 内核 —— 一个进程里跑多个互不干扰的 app 实例；没装 fastapi 时嵌入式形态照常可用。
+
+# ---------------------------------------------------------------- 分层
+# 依赖方向由源码 import 关系实测得出，不是设计愿望：
+#   kernel 不 import 任何内部包；agentkit 只 → kernel；gateway → kernel/agentkit/adapters；
+#   modules → kernel/agentkit/gateway；cli/contract 在最上层。
+# 每条 entry 都会被测试校验存在，重构挪文件时这一页会先报错。
+layers:
+  - name: kernel
+    role: 应用外壳与能力件。create_app 造 App，AppContext 挂载全部可变状态（事件、工具、策略、队列、会话池、模型缓存），另有 event / policy / graph / storage / scheduler / metering / abi / plugin / chat。
+    boundary: 不 import agentkit / gateway / adapters / modules；不 import 任何第三方库（fastapi 只在函数体内惰性 import）；import 零副作用，不读 env、不建连接、不建 logger。
+    entry:
+      - sdk/apexpilot-framework/src/apexpilot/kernel/app.py
+      - sdk/apexpilot-framework/src/apexpilot/kernel/context.py
+      - sdk/apexpilot-framework/src/apexpilot/kernel/abi.py
+  - name: agentkit
+    role: 自研 Agent 运行时。消息与多模态、工具 Schema 与校验、模型适配抽象、ReAct 循环与预算、图执行器、检查点与审批中断、后台执行与断线续推、重放（A/B 层 + C 层重跑一致性）、沙箱（进程内/子进程/容器/microVM）、上下文压缩与召回；prompt / state / graph / memory 四个子包各自独立。
+    boundary: 只依赖 kernel；不碰 HTTP、不碰业务模块、不认租户。失败一律降级为显式错误，不静默吞。
+    entry:
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/agent.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/engine/runner.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/state.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/replay/consistency.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/sandbox/docker.py
+  - name: gateway
+    role: 对外接入协议。认证、独立限流接入层（分路由规则 + 可替换桶存储）、多租户接入层（凭证/头/域名解析 + 目录 + 隔离前缀）、OpenAPI 生成与注册表、MCP、A2A、事件网关（SSE）、模型网关与配额、HTTP 接口转工具、JSON-RPC。
+    boundary: 只做协议翻译与校验，不实现业务决策；鉴权只有一个入口 authenticate()；对外暴露面由 manifest 白名单控制。
+    entry:
+      - sdk/apexpilot-framework/src/apexpilot/gateway/auth/service.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/ratelimit/service.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/tenant/resolver.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/openapi/generator.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/mcp/server.py
+  - name: adapters
+    role: 可替换实现。HTTP 接入（路由 + 十层中间件）、WebSocket 接入（ASGI 通道 + 帧编解码 + 裸 socket 桥）、内存与向量存储、嵌入、会话池、SQLite 存储。
+    boundary: 每个适配器只实现 kernel 定义的协议，不反过来定义协议；中间件槽位顺序固定在 LAYER_ORDER，不能按需重排。
+    entry:
+      - sdk/apexpilot-framework/src/apexpilot/adapters/http/middleware.py
+      - sdk/apexpilot-framework/src/apexpilot/adapters/http/websocket.py
+      - sdk/apexpilot-framework/src/apexpilot/adapters/sqlite.py
+      - sdk/apexpilot-framework/src/apexpilot/adapters/session.py
+  - name: modules
+    role: 业务模块。对话、知识库、记忆、定时任务、连接器、多 Agent 编排（group / planner / supervisor / module 四种）。
+    boundary: 只能用 kernel + agentkit + gateway，不允许被下层 import；暴露哪些工具与路由写在各模块的 manifest 里，不在代码里散落判断。
+    entry:
+      - sdk/apexpilot-framework/src/apexpilot/modules/knowledge/service.py
+      - sdk/apexpilot-framework/src/apexpilot/modules/app/app.py
+      - sdk/apexpilot-framework/src/apexpilot/modules/connector/service.py
+  - name: cli + contract
+    role: 开发体验。apex version / doctor / init / plugin new / contract；插件十二项契约检查。
+    boundary: 只做开发期工具，不进运行时热路径；contract 只读插件目录，不改状态。
+    entry:
+      - sdk/apexpilot-framework/src/apexpilot/cli/scaffold.py
+      - sdk/apexpilot-framework/src/apexpilot/contract/checks.py
+
+# ---------------------------------------------------------------- 未排期缺口
+# 与「明确不做」分开：这些是**该做但还没做**（或只做了一半），集成方按缺口排期；
+# 「明确不做」不在能力清单里登记：SDK 边界见裁决-Q15-Q27 与各 manifest 的 notDoing 字段。
+gaps:
+  - name: 从检查点自动重跑的执行器编排
+    state: 部分可用
+    impact: C 层已经能判定「重跑结果是否相同」，但「自动拿检查点再跑一遍」需要接到具体执行器上，SDK 不做这件事。
+    alternative: 用 engine 的 resume 自己起一次重跑，把两次的「节点 → 状态」映射交给 verify_replay；口径用 DeterminismPolicy 显式声明。
+
+# ---------------------------------------------------------------- 源码阅读顺序
+# 每一步都给「看完能回答什么问题」——没有问题牵引的阅读顺序只是文件清单。
+reading:
+  - title: 先决定用谁的模型
+    question: 面板上那句「链路通了」，到底是我自己的模型通了，还是 demo 的回显通了？
+    note: 使用方案页顶部可以填 base_url / model / api_key，下发后 /agent/run 改走你的模型；不填则走 demo 的脚本 provider。配之前验的是链路，配之后验的才是模型 —— 这两件事混在一起，就会得出错误结论。
+    paths:
+      - sdk/docs/tutorial/04-models.md
+      - sdk/apexpilot-framework/src/apexpilot/providers/openai_compat.py
+  - title: 先跑通一次，再读代码
+    question: 一次 Agent.run 到底经过哪些对象？
+    note: 先有体感：真实处置流程 → 查数据 → 汇总 → 停下来等审批 → 批准后恢复。不需要 API key，也不联网。
+    paths:
+      - sdk/docs/tutorial/02-first-agent.md
+      - sdk/examples/ops_assistant/README.md
+  - title: 应用外壳
+    question: create_app 做了什么？startup 之前检查什么？
+    note: 工厂只装配不启动；preflight 在启动前把配置、ABI、依赖缺失一次性拦掉，而不是等第一个请求才炸。
+    paths:
+      - sdk/apexpilot-framework/src/apexpilot/kernel/settings.py
+      - sdk/apexpilot-framework/src/apexpilot/kernel/app.py
+  - title: 隔离载体
+    question: 同一进程里两个 app 为什么互不干扰？
+    note: 全部可变状态挂在 AppContext 上，没有模块级单例；ABI 由 kernel/abi.py 的常量单方面决定，配置只能声明与之一致的值。
+    paths:
+      - sdk/apexpilot-framework/src/apexpilot/kernel/context.py
+      - sdk/apexpilot-framework/src/apexpilot/kernel/abi.py
+  - title: 一条执行链
+    question: ReAct 循环、中断恢复、断线续推分别落在哪？
+    note: 按 message → tool → model → agent → engine 的顺序读；checkpoint 负责中断与 fencing，stream 负责后台执行与续推。
+    paths:
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/message.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/model.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/agent.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/checkpoint/stores.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/stream/session.py
+  - title: 扩展契约
+    question: 别人怎么写一个模块 / 插件？凭什么判定兼容？
+    note: 模块协议在 kernel/module.py；插件装配是事务式的，拒载时零残留；契约检查十二项是可执行形态，不靠文档自觉。
+    paths:
+      - sdk/apexpilot-framework/src/apexpilot/kernel/module.py
+      - sdk/apexpilot-framework/src/apexpilot/kernel/plugin.py
+      - sdk/apexpilot-framework/src/apexpilot/contract/checks.py
+  - title: 对外协议
+    question: 同一个能力怎么对四种客户端暴露？
+    note: 认证、MCP、A2A、事件、模型网关各自只做翻译；tool_bridge 把 HTTP 接口描述成工具，凭证走 CredentialProvider 而不是消息体。
+    paths:
+      - sdk/apexpilot-framework/src/apexpilot/gateway/auth/service.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/mcp/server.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/event/gateway.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/tool_bridge/bridge.py
+  - title: HTTP 横切
+    question: 十个中间件槽位的顺序为什么不能换？
+    note: LAYER_ORDER 是文档顺序、execution_order 是实际执行序，两者分开表达；追踪必须在最外层，统一响应必须在最内层。
+    paths:
+      - sdk/apexpilot-framework/src/apexpilot/adapters/http/middleware.py
+  - title: 业务模块怎么用内核
+    question: 上层如何做到「只用内核」而不反向污染？
+    note: 模块的入口永远是 manifest（声明暴露什么），service 里只做业务判断；四种多 Agent 编排共用同一套检查点、流式与审批。
+    paths:
+      - sdk/apexpilot-framework/src/apexpilot/modules/knowledge/manifest.py
+      - sdk/apexpilot-framework/src/apexpilot/modules/app/supervisor.py
+  - title: 接入层的三件套
+    question: 一个请求进来，租户、限流、文档分别在哪一步生效？
+    note: 顺序不是随意排的：先定身份（auth）→ 定租户（tenant）→ 定额度（ratelimit）→ 文档只是描述。OpenAPI 的生成不碰运行时，它读注册表与真实路由做漂移校验。
+    paths:
+      - sdk/apexpilot-framework/src/apexpilot/gateway/tenant/service.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/ratelimit/service.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/openapi/routes.py
+  - title: 长连接与隔离执行
+    question: 为什么要区分「ASGI 消息」和「帧」？沙箱凭什么说自己隔离了？
+    note: ASGI 下 ping/close 由服务器处理，把 bytes 消息当帧解析会把二进制载荷误判成 close；沙箱的 capabilities() 只报真正强制了的项，容器参数与 microVM 的 assume 是唯一的依据。
+    paths:
+      - sdk/apexpilot-framework/src/apexpilot/adapters/http/websocket.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/sandbox/docker.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/sandbox/microvm.py
+  - title: 重放与「同结果」的口径
+    question: 「重跑结果相同」到底由谁定义？
+    note: 由 DeterminismPolicy 定义（忽略项、归一化、浮点容差），比对器只执行。默认不忽略任何字段——默认忽略太多等于把 C 层做成永远绿的装饰。
+    paths:
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/replay/consistency.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/state.py
+  - title: 哪些能力没有 HTTP 面板，改用 cli 验证
+    question: 限流、多租户、OpenAPI、计量、调度这些，为什么点开不是表单而是一串命令？
+    note: 它们是框架级接入层，没有独立的 HTTP 端点。能力面板里登记的是 cli 型 manifest：commands 实跑 SDK 片段与对应单测，而不是编一个「演示得很好」的假表单——「面板能点」和「能力真的在」是两件事。G-COVER 同时按 kind=code 用源码路径定位；使用方案页把它们挂在最贴近的方案上，教程里也有对应章节。
+    paths:
+      - sdk/apexpilot-framework/src/apexpilot/gateway/ratelimit/service.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/tenant/service.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/openapi/generator.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/tool_bridge/bridge.py
+      - sdk/apexpilot-framework/src/apexpilot/kernel/scheduler.py
+      - sdk/apexpilot-framework/src/apexpilot/kernel/metering/meter.py
+      - sdk/apexpilot-framework/src/apexpilot/agentkit/stream/session.py
+      - sdk/apexpilot-framework/src/apexpilot/adapters/sqlite.py
+  - title: 读门禁（约束是被测试钉住的）
+    question: 哪些规则是真被拦住的，哪些只是写在文档里？
+    note: 隔离、ABI、强制中断这三类最容易口头承诺、实际失守，所以各有专用测试文件；读它们比读 README 更能知道边界在哪。
+    paths:
+      - sdk/tests/test_isolation.py
+      - sdk/tests/test_abi.py
+      - sdk/tests/test_gate_g_sdk_5.py
+      - sdk/tests/test_no_side_effect.py
+
+# ---------------------------------------------------------------- 门禁
+gates:
+  - name: 全量门禁
+    command: ./scripts/gate.sh
+    proves: sdk 四步 + workbench（docs:check / G-COVER → vitest → build）全过才算可交付。
+  - name: Python 四步
+    command: cd sdk && ./scripts/ci.sh
+    proves: ruff → pytest → 构建 wheel → 在全新 venv 只装 wheel 跑冒烟。后两步刻意离开源码树，专抓「源码能跑、装完就废」。
+  - name: 试验台契约
+    command: cd workbench && npm test
+    proves: manifest 校验、preset 能解析、引用不悬空、文档与 manifest 无漂移。
+  - name: 重新生成文档
+    command: cd workbench && npm run docs:gen && npm run coverage:gen
+    proves: sdk/docs 下的 API 参考与能力总览是 manifest 的一个视图，手改会被 CI 比对出来。
+  - name: 插件自查
+    command: apex contract ./your-plugin
+    proves: 十二项契约全绿才算合规；apex doctor 另查安装形态、ABI 自洽、kernel 里有没有混进第三方 import。

@@ -1,0 +1,94 @@
+feature: event.publish
+title: 事件发布
+module: event
+status: stable
+
+description:
+  what: 往事件总线发一条事件，返回它在网关里的全局 `offset` 与 `replay` 能力。发布走的是**同一条**经过白名单校验、租户注入与统计的路，而不是绕过网关直接写总线。
+  why: 面板要能演示订阅，总得有人造数。但造数如果直接调 `bus.publish`，那面板上看到的「事件从哪来」就是一条只存在于演示里的路径，与业务代码里真正发生的事不是同一个入口——接受的东西越多，越容易在什么也不验证的情况下得到「看起来正常」。另外租户必须由**令牌**决定而不是请求体说了算：否则任何人都能给别家租户发事件，事件层的隔离就只剩句空话。
+  notDoing: 不做批量发布（一次多条会让「哪条失败」的语义变复杂，而它服务不了任何真实场景）；不做事件去重（同一条事件发两次是合法的业务语义，是否重复取决于消费端怎么处理，网关不该替它决定）；不做投递确认（发布成功 = 入总线，不是 = 被某个人收到）。
+
+usage:
+  sdk: |
+    from apexpilot.gateway.event import EventGateway
+
+    events = EventGateway(bus, allowed_topics=("domain.", "telemetry."))
+
+    # 业务代码发事件：不受网关白名单限制的那条路（直接 bus.publish）依然可用，
+    # 只是它不经过租户注入与计数——对外入口一律走网关
+    bus.publish("domain.order.created", {"tenant": "acme", "id": "o-1"})
+
+    # 想统一切到网关的收口（白名单 + 计数）
+    event = events.publish("domain.order.created", {"id": "o-1"})
+    print(event.offset)        # 配了 store 就是全局递增序号；没配就是 0
+    print(events.replay_available)   # 能不能续推
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' \
+      -d '{"sub":"alice","tenant":"acme","scopes":["event:subscribe","event:publish"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/events/publish -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"topic":"domain.order.created","payload":{"id":"o-1"}}'
+    # => {"type":"domain.order.created","event_id":"78a1...","offset":1,"replay":"offset"}
+
+    # 白名单外的 topic 会被 400：这是**故意的**，不是漏配
+    curl -s -X POST localhost:8000/events/publish -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' \
+      -d '{"topic":"internal.tool","payload":{}}'
+    # => {"error":{"code":"bad_request","message":"事件主题 'internal.tool' 不允许对外订阅..."}}
+
+inputs:
+  - name: topic
+    type: string
+    required: true
+    description: 事件主题。必须在网关白名单内（demo 只放 `domain.` 与 `telemetry.`）
+    example: domain.order.created
+  - name: payload
+    type: string
+    required: false
+    description: JSON 对象（不是字符串、不是数组）。写了租户的令牌会被自动注入 `tenant`
+    example: '{"id":"o-1"}'
+  - name: kind
+    type: enum(telemetry|domain)
+    required: false
+    description: 显式声明投递类别。不填就沿用主题前缀规则（`telemetry./metric./trace./log.` → 最多一次，其余 → 至少一次）。**填了就以它为准**，两套规则不投票
+    example: telemetry
+
+outputs:
+  - name: type
+    type: string
+    description: 实际落到总线上的事件类型
+  - name: event_id
+    type: string
+    description: 事件 id（排查时把它当搜索关键字）
+  - name: kind
+    type: string
+    description: 这条事件实际声明的投递类别；`null` 表示没声明、按主题前缀判定
+  - name: offset
+    type: integer
+    description: 全局递增序号；没配存储时为 0
+  - name: replay
+    type: string
+    description: offset（能续推）/ none（没配存储，只能收新事件）
+
+errors:
+  - code: HTTP_400
+    message: topic 不在白名单内 / payload 不是合法 JSON 对象 / topic 为空
+    trigger: 把 topic 填成 internal.tool 后运行
+  - code: HTTP_403
+    message: 令牌缺少 event:publish
+    trigger: 用只带 event:subscribe 的票点运行（面板上先补 scopes）
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉试验台登录态后运行
+
+tester:
+  type: form
+  preset: event.publish
+
+related:
+  - event.subscribe
+  - event.stats

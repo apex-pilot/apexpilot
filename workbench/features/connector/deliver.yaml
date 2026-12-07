@@ -1,0 +1,121 @@
+feature: connector.deliver
+title: 出站投递与熔断
+module: connector
+status: stable
+
+description:
+  what: 按通道投递一条消息。对方连续失败到阈值就**熔断**：之后一段时间内直接拒绝（`circuit_open`，`attempts=0`），到期放一个探针试探，成功即恢复。凭证在投递前由 `CredentialProvider` 现取，不进消息体。
+  why: 两个「不这样写就会出事」的点。其一，对方挂了还继续打，就是把配额和连接池烧在必然失败的请求上，还把上游拖慢——熔断是唯一的刹车。其二，凭证不能放进消息对象：消息会被序列化、打日志、写检查点、在调试时回显给模型，token 放进去等于在这四个地方各泄露一次。所以凭证是「发请求前现取」，失败归为 `credential` 一类，与网络故障分开展示——换密钥和查网络是两个完全不同的动作。
+  notDoing: 不做自动重试（重试与幂等绑定，而幂等是通道侧的能力，有的通道重发会产生两条）；不做入站签名校验；不做限流（属于网关治理）；不做附件上传下载（只传引用，SDK 不碰字节）。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.gateway.tool_bridge.credentials import StaticCredentials
+    from apexpilot.modules.connector import (
+        CircuitBreaker,
+        ConnectorService,
+        EchoChannel,
+        OutboundMessage,
+    )
+
+    service = ConnectorService(circuit=CircuitBreaker(failure_threshold=3, open_seconds=30.0))
+    channel = EchoChannel("echo")
+    service.register(channel, credentials=StaticCredentials({"authorization": "Bearer demo"}))
+
+    # 正常投递：拿到通道侧 id
+    print(asyncio.run(service.deliver("echo", OutboundMessage(text="收到"))))
+    # DeliveryResult(ok=True, channel='echo', external_id='echo-1', attempts=1, ...)
+
+    # 让通道故障三次：第三次之后熔断打开
+    channel.fail = True
+    for _ in range(3):
+        asyncio.run(service.deliver("echo", OutboundMessage(text="hi")))
+
+    blocked = asyncio.run(service.deliver("echo", OutboundMessage(text="hi")))
+    print(blocked.ok, blocked.attempts, blocked.error_code)
+    # False 0 circuit_open —— attempts=0 说明请求根本没发出去
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/connector/send -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"text":"收到"}'
+    # => {"ok":true,"channel":"echo","external_id":"echo-1","attempts":1,"circuit":"closed",...}
+
+    # 连投三次失败（demo 的阈值是 3 次 / 5 秒）
+    for i in 1 2 3; do
+      curl -s -X POST localhost:8000/connector/send -H "authorization: Bearer $TOKEN" \
+        -H 'content-type: application/json' -d '{"text":"hi","fail":true}' >/dev/null
+    done
+
+    curl -s -X POST localhost:8000/connector/send -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"text":"hi","fail":true}'
+    # => {"ok":false,"attempts":0,"error_code":"circuit_open","circuit":"open",...}
+
+    # 复位（换好密钥不必等满 5 秒）
+    curl -s -X POST localhost:8000/connector/reset -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{}'
+
+inputs:
+  - name: text
+    type: string
+    required: false
+    description: 消息正文。与附件都为空时会被拒
+    example: 收到
+  - name: times
+    type: integer
+    required: false
+    description: 连续投几次（1..8）。要大于熔断阈值（demo 里是 3）才能看到 circuit_open
+    example: 4
+  - name: fail
+    type: boolean
+    required: false
+    description: 让通道抛错，用来演示熔断打开。打开后 `attempts` 变 0
+    example: true
+  - name: reset_first
+    type: boolean
+    required: false
+    description: 投递前先复位熔断（默认 true，保证每次点击都能完整看到 closed → open）
+    example: true
+
+outputs:
+  - name: ok
+    type: boolean
+    description: 本次是否投递成功
+  - name: external_id
+    type: string
+    description: 通道侧返回的消息 id；失败或未发出时为 null
+  - name: attempts
+    type: integer
+    description: 真正调了几次通道。**0 表示熔断挡住了，请求没发出去**
+  - name: error_code
+    type: string
+    description: circuit_open / credential / channel_error；成功时为 null
+  - name: error
+    type: string
+    description: 原始异常文本（代号给人分类，原文给排障）
+  - name: circuit
+    type: string
+    description: 投递结束时的熔断状态快照（closed / open / half_open）
+
+errors:
+  - code: HTTP_401
+    message: 未携带凭证
+    trigger: 清掉试验台登录态后点击运行
+  - code: HTTP_400
+    message: 通道未注册（通道名拼错）
+    trigger: 把 channel 填成 nope
+  - code: circuit_open
+    message: 熔断打开中，请求被拒（不是 HTTP 错误，是投递结果的一种）
+    trigger: 勾上 fail 连点 4 次
+
+tester:
+  type: form
+  preset: connector.deliver
+
+related:
+  - connector.ingest

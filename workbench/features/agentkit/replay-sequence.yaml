@@ -1,0 +1,109 @@
+feature: agentkit.replay-sequence
+title: 工具调用序列对比（执行重放的 A 层）
+module: agentkit
+status: stable
+
+description:
+  what: 同输入跑两遍，比**模型的工具调用序列**——还是不是按原来的顺序调同样的工具、传同样的参数。基准可以从 tape 里直接读（`tool_sequence_from_chunks`），也可以来自上一次真实执行（`tool_sequence` 读 `AgentEvent` 流）。结论给一个布尔，证据给「首个分歧在第几位、哪种形态、参数路径从什么变成了什么」。
+  why: B 层的 tape 保证了「同输入同结果」，但它只回答「模型说了什么」。真正会静默坏掉的是**工具行为**：提示词改一句、工具描述改一行、换了模型版本，模型可能就不查直接写了。这类回归不会让测试报错——最终答复看起来仍然通顺，只是绕过了业务约束。没有序列对比时，只能靠人读日志，或者写一堆「断言这次调了 search」的脆弱测试；有了它，一次比较就能定位到第几个调用、哪个参数。
+  notDoing: 不比工具结果（结果由工具实现决定，改一行工具代码就会让 diff 全是噪音，真正「模型变了」反而看不见）；不按集合比较、不重排（先查后写与先写后查是完全不同的行为，做成集合比较会让最该抓的回归漏掉）；不做完整序列对齐（LCS / 编辑距离）——只做一步探测，探不出来就保守报 `name_changed`，因为完整对齐会把「少调一次」摊成两处细微差异，比「第 3 位期望 search 实际 write」难读得多；不比较模型文本（那是 B 层 tape 的事）；不做「通过/失败」的自动裁决——是否把分歧算回归由人判断，有时改提示词就是为了改序列；不做自动重录（否则回归基准会悄悄跟着实现走，最终永远绿）。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit import ToolStep, compare_sequences
+
+    # 基准：上次录制的工具调用序列（也可从 tape 直接读，见 agentkit.replay）
+    baseline = [
+        ToolStep(name="search", arguments={"query": "保留策略"}),
+        ToolStep(name="write", arguments={"path": "/tmp/retention"}),
+    ]
+
+    # 实际：这次跑了一遍，收 AgentEvent 里 type == "tool_call" 的那些
+    actual = [
+        ToolStep(name="search", arguments={"query": "保留策略"}),
+        ToolStep(name="now", arguments={}),
+        ToolStep(name="write", arguments={"path": "/tmp/retention"}),
+    ]
+
+    report = compare_sequences(baseline, actual)
+    print(report.match)                                   # False
+    print(report.first_divergence.index)                  # 1
+    print(report.first_divergence.kind.value)             # extra —— 多调了一个 now
+
+    # 只看参数：路径直接指到出问题的那个字段，而不是「参数不同」
+    changed = compare_sequences(
+        [ToolStep(name="search", arguments={"query": "保留策略"})],
+        [ToolStep(name="search", arguments={"query": "保留多久"})],
+    )
+    print(changed.first_divergence.argument_diffs[0].path)   # arguments.query
+
+    # 真实执行路径：只有 tool_call 算调用，tool_result 不算
+    # from apexpilot.agentkit import tool_sequence
+    # events = [event async for event in agent.astream([Message.user("...")])]
+    # actual = tool_sequence(events)
+
+    # 拿 tape 当基准时，一条都用不上「重跑」：
+    # baseline = tool_sequence_from_chunks(store.get(key).chunks)
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    # 中段多调一个：一步探测报 extra@1（不是「该调 write 调了 now」）
+    curl -s -X POST localhost:8000/agent/replay/sequence -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{"scenario":"extra"}'
+    # => {"scenario":"extra","match":false,"base_len":2,"actual_len":3,
+    #     "first_divergence":{"index":1,"kind":"extra","expected":null,
+    #                         "actual":{"name":"now","arguments":{}},
+    #                         "argument_diffs":[],"truncated":false},
+    #     "base":[{"name":"search",...},{"name":"write",...}],
+    #     "actual":[{"name":"search",...},{"name":"now",...},{"name":"write",...}]}
+
+    # 四种分歧各一个场景，切换就能看到 diff 长什么样
+    for s in same missing rename arguments; do
+      curl -s -X POST localhost:8000/agent/replay/sequence -H "authorization: Bearer $TOKEN" \
+        -H 'content-type: application/json' -d "{\"scenario\":\"$s\"}" \
+        | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["scenario"], d["match"], (d["first_divergence"] or {}).get("kind"))'
+    done
+    # => same True None
+    #    missing False missing
+    #    rename False name_changed
+    #    arguments False arguments_changed
+
+inputs:
+  - name: scenario
+    type: enum(same|extra|missing|rename|arguments)
+    required: true
+    description: same 全一致 / extra 中段多调一个 / missing 中段少调一个 / rename 等长换工具 / arguments 工具没换参数变了
+    example: extra
+
+outputs:
+  - name: match
+    type: boolean
+    description: 两份序列是否一致。CI 用它做判定；false 时下面一定有 first_divergence
+  - name: first_divergence
+    type: object
+    description: 首个分歧。含 index（第几次调用）、kind（四种形态）、expected / actual、argument_diffs（路径 + 期望 + 实际）、truncated
+  - name: base
+    type: array<object>
+    description: 基准序列（name + arguments，不含 id）
+  - name: actual
+    type: array<object>
+    description: 实际序列。与 base 并排看，能直接看出错位在哪
+
+errors:
+  - code: HTTP_400
+    message: scenario 不在五个取值内
+    trigger: 把 scenario 改成 whatever 后点运行
+  - code: HTTP_403
+    message: 没有 chat scope
+    trigger: 换成不带 chat scope 的 token 后点运行
+
+tester:
+  type: form
+  preset: agentkit.replay-sequence
+
+related:
+  - agentkit.replay
+  - agentkit.compress

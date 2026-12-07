@@ -1,0 +1,77 @@
+feature: mcp.extensions
+title: MCP 扩展面（resources / prompts / sampling / 分页）
+module: mcp
+status: beta
+
+description:
+  what: Q-27 上收的 MCP 客户端扩展面。`tools/list` 按 nextCursor 通用翻页（21 个工具每页 10 个能取全且无重复，游标回环直接抛错）、工具结果做快照并支持 refresh() 与 notifications/tools/list_changed 自动失效；新增 list_resources / read_resource / list_prompts / get_prompt，对端 capabilities 未声明时本地先拒、不发请求；sampling/createMessage 作为 server → client 的反向请求由 Sampler 处理。
+  why: 早期版本只认「工具是最小可用面」，把 resources/prompts/sampling/分页全留给宿主，结果每个宿主各写一遍翻页和协议分派，各错各的。更关键的是 sampling 这类反向请求带 id，旧 _dispatch 用「有没有 id」区分请求与响应，会把 server 主动发来的请求当成不认识的响应丢掉，客户端与服务端各自等到超时——这个真 bug 是按「有没有 method」分类才修掉的。把扩展面收进 SDK，才能一次写对。
+  notDoing: 不做 roots（属宿主文件系统策略）；不做 elicitation（本批只支持 sampling）；不做 OAuth 授权流程；不做自动重试（归上层，客户端重试会把一次失败在账本上记成多次）；不把 resources/prompts 自动塞进模型上下文（取回来之后怎么用由宿主决定）。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit.mcp import (
+        MCPClient, MCPProtocolError, SamplingRequest, SamplingResult,
+    )
+
+    # 扩展面挂在同一个 MCPClient 上，不是另起一个客户端：
+    names = ("list_resources", "read_resource", "list_prompts", "get_prompt")
+    print(all(hasattr(MCPClient, n) for n in names))
+    print(MCPProtocolError.__name__, SamplingRequest.__name__, SamplingResult.__name__)
+  http: |
+    # 没有独立 HTTP 端点：扩展面是 MCP 客户端协议层的方法，由宿主在自己的流程里调用。
+    # 试验台里 /mcp/client/probe 只演示 tools 链路；扩展面由 tester.commands 实跑单测验证。
+
+inputs:
+  - name: cursor
+    type: string | null
+    required: false
+    description: tools/list 分页游标；回环（同一 cursor 再次出现）必须报错而不是继续请求
+    example: page-2
+  - name: uri
+    type: string
+    required: false
+    description: read_resource 的资源 URI
+    example: file:///tmp/report.md
+  - name: name
+    type: string
+    required: false
+    description: get_prompt 的提示名
+    example: triage
+
+outputs:
+  - name: tools
+    type: array<object>
+    description: 跨页取全的工具清单，按 cursor 去重
+  - name: resources / prompts
+    type: array<object>
+    description: list 结果；能力未声明时本地先拒，不发请求
+  - name: resource_content / prompt_messages
+    type: array<object>
+    description: read / get 的返回内容
+  - name: sampling_result
+    type: object
+    description: Sampler 产出的 SamplingResult，回给发起请求的 server
+
+errors:
+  - code: MCP_CURSOR_LOOP
+    message: 分页游标回环，抛 MCPProtocolError；不报错就会不停请求、白烧额度
+    trigger: 跑 tests/test_mcp_extensions.py 的 cursor_loop 用例
+  - code: MCP_CAPABILITY_MISSING
+    message: 对端 capabilities 未声明 resources 或 prompts，本地先拒、不发请求
+    trigger: 跑同一测试文件里 capability 未声明的用例
+  - code: MCP_SERVER_REQUEST_DROPPED
+    message: sampling 是 server → client 请求，必须按 method 分类；按 id 分类会丢包并两边超时
+    trigger: 跑同一测试文件里的 sampling 用例（假 server 主动推请求）
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.agentkit.mcp import MCPClient, MCPProtocolError, SamplingRequest, SamplingResult; print(MCPClient.__name__, hasattr(MCPClient, \"list_resources\"), hasattr(MCPClient, \"read_resource\"), hasattr(MCPClient, \"list_prompts\"), hasattr(MCPClient, \"get_prompt\"), MCPProtocolError.__name__, SamplingRequest.__name__, SamplingResult.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_mcp_extensions.py -q --basetemp=/tmp/apexpilot-mcp-ext'
+
+related:
+  - mcp.client
+  - mcp.tools.list
+  - mcp.tools.call

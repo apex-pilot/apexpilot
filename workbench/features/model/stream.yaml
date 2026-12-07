@@ -1,0 +1,108 @@
+feature: model.stream
+title: 模型调用（流式）
+module: model
+status: stable
+
+description:
+  what: 经 ModelGateway 发起流式调用，逐片拿到增量文本；网关在流结束、调用方中断、provider 抛错三种退出路径上都结算用量。
+  why: 流式最容易被记漏账——调用方点了「停止」就走了，token 却已经花掉。网关用 try/finally 覆盖全部三条退出路径，账本与拦截用的是同一个数，配额才不会被「故意中断」刷穿。
+  notDoing: 本端点**不推流**：它回的是聚合结果（`chunks` 数组），适合脚本断言与回归。要边收边处理请用 `model.sse`（`POST /model/stream/sse`）——两条路共用同一个 `ModelGateway.astream`，路由/配额/结算完全一致，只差传输形状。不做断线续推（`Last-Event-ID` 重放），那属于事件网关（Q-13）。
+
+usage:
+  sdk: |
+    import asyncio
+
+    from apexpilot.agentkit.message import Message
+    from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
+    from apexpilot.gateway.model import ModelGateway, ModelRoute
+    from apexpilot.kernel.policy import Principal
+
+
+    class PiecesProvider(BaseModelProvider):
+        @property
+        def model_id(self) -> str:
+            return "demo/pieces"
+
+        async def _astream(self, messages, *, tools, **options):
+            for index, piece in enumerate(["你", "好", "呀"]):
+                last = index == 2
+                yield ModelChunk(
+                    delta_text=piece,
+                    usage=Usage(input_tokens=4, output_tokens=3) if last else None,
+                    finish_reason="stop" if last else None,
+                )
+
+
+    gateway = ModelGateway([ModelRoute("smart", PiecesProvider())])
+    principal = Principal(subject_id="alice", scopes=frozenset({"model:invoke"}))
+
+
+    async def main() -> None:
+        stream = gateway.astream(principal, "smart", [Message.user("打个招呼")])
+        async for chunk in stream:
+            print(chunk.delta_text, end="", flush=True)   # 你好呀
+        print()
+
+
+    asyncio.run(main())
+  http: |
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/model/stream \
+      -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      -d '{"model":"smart","message":"数三个数"}'
+    # => {"chunks":["[demo/","smart]"," 收到：数","三个数"],"text":"...",
+    #     "streamed":false,"sse_endpoint":"/model/stream/sse"}
+
+    # streamed=false 表示「本端点返回聚合体」，不再表示「宿主做不到流式」；
+    # 真推流看 model.sse（curl -N 能看到一片一片到）
+
+inputs:
+  - name: model
+    type: string
+    required: false
+    description: 路由名。与 invoke 相同，走同一套路由与配额判定
+    example: smart
+  - name: message
+    type: string
+    required: true
+    description: 用户输入
+    example: 数三个数
+
+outputs:
+  - name: chunks
+    type: array<string>
+    description: 各片增量文本
+  - name: text
+    type: string
+    description: 拼接后的完整文本
+  - name: usage.total_tokens
+    type: integer
+    description: 来自最后一片的非空 usage；全程没有则为 0
+  - name: streamed
+    type: boolean
+    description: 聚合端点恒为 false——它表示「本端点返回聚合体」，不代表宿主做不到流式。真流式见 model.sse
+  - name: sse_endpoint
+    type: string
+    description: 真 SSE 端点路径（`/model/stream/sse`）
+
+errors:
+  - code: HTTP_404
+    message: 路由名不存在
+    trigger: 把 model 改成 nope 后运行
+  - code: HTTP_403
+    message: 缺少该路由要求的 scope
+    trigger: 把 model 改成 premium
+  - code: HTTP_429
+    message: 超出配额
+    trigger: 配额用尽后运行
+
+tester:
+  type: form
+  preset: model.stream
+
+related:
+  - model.invoke
+  - model.quota
