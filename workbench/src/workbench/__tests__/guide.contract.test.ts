@@ -19,11 +19,24 @@ import { describe, it, expect } from 'vitest'
 import yaml from 'js-yaml'
 import { GuideError, loadGuide, validateGuide } from '../guide'
 
-// workbench 已移入 sdk/，所以仓库根要从 __tests__ 往上 5 级（不是 4 级）。
-// 导览 yaml 里的路径一律相对**仓库根**书写（如 sdk/docs/...），保持这一口径。
-const REPO_ROOT = fileURLToPath(new URL('../../../../../', import.meta.url))
-const GUIDE_FILE = join(REPO_ROOT, 'sdk', 'workbench', 'guide', 'sdk-overview.yaml')
-const SDK_PKG = join(REPO_ROOT, 'sdk', 'apexpilot-framework', 'src', 'apexpilot')
+// 4 级在两种布局下都指向「包含 workbench/ 的那一层」：主仓库里是 sdk/，
+// SDK 独立仓库里就是仓库根。别写 5 级——那在独立仓库里直接越界到仓库外。
+const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url))
+const GUIDE_FILE = join(REPO_ROOT, 'workbench', 'guide', 'sdk-overview.yaml')
+const SDK_PKG = join(REPO_ROOT, 'apexpilot-framework', 'src', 'apexpilot')
+
+/**
+ * 导览 yaml 里的路径按主仓库根书写（`sdk/apexpilot-framework/...`）。
+ * SDK 独立仓库里没有 `sdk/` 这一层，所以两种前缀都试一次——否则同一份数据
+ * 在两种布局下必有一种解析不到，而这不是数据写错，是布局差异。
+ */
+function resolveGuidePath(relative: string): string | null {
+  const candidates = [
+    join(REPO_ROOT, relative),
+    join(REPO_ROOT, relative.replace(/^sdk\//, '')),
+  ]
+  return candidates.find((candidate) => existsSync(candidate)) ?? null
+}
 
 function loadReal() {
   return validateGuide(yaml.load(readFileSync(GUIDE_FILE, 'utf8')), 'guide/sdk-overview.yaml')
@@ -43,9 +56,10 @@ describe('导览 manifest 的契约', () => {
     expect(paths.length).toBeGreaterThan(0)
     for (const path of paths) {
       expect(path.startsWith('sdk/') || path.startsWith('docs/'), path).toBe(true)
-      expect(existsSync(join(REPO_ROOT, path)), `路径不存在：${path}`).toBe(true)
+      const resolved = resolveGuidePath(path)
+      expect(resolved, `路径不存在：${path}`).not.toBeNull()
       // 目录也算存在，但导览承诺的是「读这个文件」，所以必须是文件
-      expect(statSync(join(REPO_ROOT, path)).isFile(), `不是文件：${path}`).toBe(true)
+      expect(statSync(resolved as string).isFile(), `不是文件：${path}`).toBe(true)
     }
   })
 
@@ -79,8 +93,8 @@ describe('导览 manifest 的契约', () => {
   })
 
   it('导览目录不会被能力清单扫到（否则会污染能力总数）', () => {
-    const guideDir = join(REPO_ROOT, 'sdk', 'workbench', 'guide')
-    const featuresDir = join(REPO_ROOT, 'sdk', 'workbench', 'features')
+    const guideDir = join(REPO_ROOT, 'workbench', 'guide')
+    const featuresDir = join(REPO_ROOT, 'workbench', 'features')
     expect(existsSync(guideDir)).toBe(true)
     // 两个目录是兄弟：features 的递归扫描不可能扫进 guide
     expect(guideDir.startsWith(featuresDir)).toBe(false)

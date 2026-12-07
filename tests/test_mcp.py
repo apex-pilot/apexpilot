@@ -576,7 +576,10 @@ async def test_three_abi_minor_tracked_together() -> None:
     """#35：R4/R6/R9 三条 ABI minor 在台账里必须同批。"""
     from pathlib import Path
 
-    ledger = Path(__file__).resolve().parent.parent.parent / "docs" / "实施" / "裁决-Q10-Q14.md"
+    ledger = Path(__file__).resolve().parents[2] / "docs" / "实施" / "裁决-Q10-Q14.md"
+    if not ledger.is_file():
+        # 台账只存在于主仓库（内部实施文档不进 SDK 发布仓）
+        pytest.skip("主仓库内部台账不存在（SDK 独立仓库）")
     text = ledger.read_text(encoding="utf-8")
     assert "R4" in text and "R6" in text and "R9" in text
     assert "同批" in text or "同一次发版" in text

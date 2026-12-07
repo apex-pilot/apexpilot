@@ -24,10 +24,16 @@ from pathlib import Path
 
 import pytest
 
-DOCS = Path(__file__).resolve().parents[2] / "docs"
-#: SDK 文档与 SDK 代码同一个目录：`sdk/docs/`（不在 `docs/sdk/`）。
-SDK_DOCS = Path(__file__).resolve().parents[2] / "sdk" / "docs"
-REPO_ROOT = DOCS.parent
+#: 包含 ``apexpilot-framework/`` 的那一层。两种布局下含义一致：
+#: 主仓库里是 ``sdk/``，SDK 独立仓库里就是仓库根——所以 ``parents[1]`` 自适应。
+SDK_ROOT = Path(__file__).resolve().parents[1]
+#: SDK 自己的文档：tutorial 各章 + api 各模块页（生成物）。
+SDK_DOCS = SDK_ROOT / "docs"
+#: 主仓库的对外文档（``docs/实施`` 内部规格）。SDK 独立仓库里没有这一层，
+#: 所以这里必须是「有就守、没有就跳过」，否则测试在独立仓库里必然 FileNotFound。
+_MONOREPO_DOCS = SDK_ROOT.parent / "docs"
+DOCS = _MONOREPO_DOCS if (_MONOREPO_DOCS / "实施").is_dir() else None
+REPO_ROOT = SDK_ROOT
 
 #: 文档里点名、且我们承诺长期稳定的 API。改这里等于改对读者的承诺。
 CONTRACTS: dict[str, dict[str, tuple[str, ...]]] = {
@@ -119,7 +125,9 @@ def _markdown_files() -> list[Path]:
     `sdk/docs/` 必须一起扫：SDK 文档搬进 `sdk/` 后仍然是最该守的那批
     （tutorial 17 章 + api 各模块页），漏掉它等于把守门砍掉一半。
     """
-    files = sorted(DOCS.rglob("*.md")) + sorted(SDK_DOCS.rglob("*.md"))
+    files = sorted(SDK_DOCS.rglob("*.md"))
+    if DOCS is not None:
+        files = sorted(DOCS.rglob("*.md")) + files
     root_readme = REPO_ROOT / "README.md"
     return ([root_readme] + files) if root_readme.exists() else files
 
