@@ -39,6 +39,12 @@ jobs:
           print("✓ dependencies = []")
           PY
 
+      # ci.sh 直接调 pytest，但 setup-python 只提供解释器本身。本地靠 .venv 里的
+      # 依赖才能跑，CI 里必须先把它们装上——否则第一步 ruff 过了、第二步直接
+      # `No module named pytest`。只用 [test] extras，不把 dev 工具带进来。
+      - name: 安装测试依赖
+        run: uv pip install --system -e './apexpilot-framework[test]'
+
       # 四步门禁：lint → 测试 → 打 wheel → 洁净环境安装并冒烟
       - name: 四步门禁
         run: ./scripts/ci.sh

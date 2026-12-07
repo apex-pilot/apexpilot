@@ -36,7 +36,11 @@ jobs:
             exit 1
           fi
 
-      # 发布前必须过全部门禁：能打 tag 不等于能发版
+      # 发布前必须过全部门禁：能打 tag 不等于能发版。ci.sh 调 pytest，
+      # 而 setup-python 只有解释器，测试依赖得自己装。
+      - name: 安装测试依赖
+        run: uv pip install --system -e './apexpilot-framework[test]'
+
       - name: 四步门禁
         run: ./scripts/ci.sh
 
