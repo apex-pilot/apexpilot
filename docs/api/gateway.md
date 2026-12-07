@@ -1,0 +1,403 @@
+<!-- 本文件由 workbench/scripts/gen-docs.mjs 从 workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
+
+# gateway
+
+共 4 项：可用 4。
+
+| 功能 | 状态 | 一句话 |
+|---|---|---|
+| [A2A 智能体间协议（服务端）](#gatewaya2a) | 可用 | 让别的智能体来调你——`AgentCard` 声明能力（skills / 输入输出模态 / 是否支持流式），`message/send` 建任务，`tasks/get` 查状态，`tasks/cancel` 取消。任务走六态状态机（submitted / working / input-required / completed / failed / canceled），`input-required` 用来向调用方要补充信息。三个方法都是标准 JSON-RPC 2.0，复用与 MCP 同一份信封实现。 |
+| [幂等（同键只执行一次）](#gatewayidempotency) | 可用 | 带 `Idempotency-Key` 头的写请求（POST/PUT/PATCH）在进程内只执行一次：首个请求执行并缓存结果，后续同键请求直接重放，响应头标 `x-idempotent-replay: true`。并发同键的后来者等首个结果；等不到回 409 而不是再执行一遍。 |
+| [中间件链（10 层固定序）](#gatewaymiddleware-chain) | 可用 | 十条槽位按 ADR-008 固定顺序装配：Trace / SubdomainPreview（留槽）/ CORS / Idempotency / Identity / TenantContext / QuotaMeter / RateLimit / Audit / UnifiedResponse。没装的槽位直接跳过，装了的层顺序不可能被传入顺序改掉。 |
+| [统一响应封装](#gatewayunified-response) | 可用 | 纯 ASGI 中间件把业务返回与异常包成 `{"code","message","data","trace_id"}`；`text/event-stream` 与多分片响应原样透传，不改写一个字节。只包 `paths` 显式点名的路径。 |
+
+---
+
+<a id="gatewaya2a"></a>
+
+### A2A 智能体间协议（服务端）
+
+- 标识：`gateway.a2a`
+- 状态：**可用**
+
+**是什么。** 让别的智能体来调你——`AgentCard` 声明能力（skills / 输入输出模态 / 是否支持流式），`message/send` 建任务，`tasks/get` 查状态，`tasks/cancel` 取消。任务走六态状态机（submitted / working / input-required / completed / failed / canceled），`input-required` 用来向调用方要补充信息。三个方法都是标准 JSON-RPC 2.0，复用与 MCP 同一份信封实现。
+
+**解决什么。** 多智能体协作里最容易腐烂的是**跨进程的契约**：谁负责取消、任务状态到底几个、失败了算不算终态。如果每个项目自己拍一套，「这个 agent 能不能被中断」这种问题就要读对方的代码才知道。A2A 把这些定成协议：终态不可再改（调用方据此停止轮询）、取消终态必须报错（不能让它误以为结果不会再有了）、参数错误与对象不存在用不同的错误码（一个改代码、一个换 id）。有了状态机在前，`input-required` 才不是「随便挂起」，而是「必须带一条提问消息」的可恢复中断。
+
+**不做什么。** 不做客户端（谁去连、怎么鉴权、怎么重试是宿主的事，SDK 做客户端等于替宿主选型）；不做 `message/stream`（流式任务要与事件网关的背压语义对齐，单独一批做才有意义）；不做 Push Notification（需要出站 HTTP + 签名 + 重试，与 connector 的出站熔断高度重叠）；不做 agent card 的发现与注册（那是平台侧服务）；不与审批 `durability` 联动——`ApprovalPolicy` 目前没有这个字段，假装接上就是编造一个不存在的保证，本批只保证状态与消息经 `TaskStore` 可恢复；不在协议核心再存一份 `tenant_id`（租户边界由宿主在传输层用 `Principal` 做）。
+
+#### SDK 用法
+
+```python
+import asyncio
+
+from apexpilot.gateway.a2a import (
+    A2AServer,
+    AgentCard,
+    AgentSkill,
+    Artifact,
+    Task,
+    TaskState,
+    TextPart,
+    advance,
+)
+
+
+async def my_agent_run(text: str) -> str:
+    return f"收到：{text}"
+
+
+class MyExecutor:
+    """宿主实现：怎么跑一个任务。
+
+    用 advance() 推进状态，别自己构造 Task——否则状态机校验会被绕过。
+    """
+
+    async def execute(self, task: Task) -> Task:
+        answer = await my_agent_run(task.history[-1].text)
+        return advance(
+            task,
+            TaskState.COMPLETED,
+            artifacts=(Artifact(name="answer", parts=(TextPart(text=answer),)),),
+        )
+
+
+card = AgentCard(
+    name="my-agent",
+    description="把发布顺序讲一遍",
+    version="0.1.0",
+    url="https://example.com/a2a/rpc",
+    skills=(AgentSkill(id="explain", name="解释发布流程"),),
+    # 如实声明：本批没有流式与推送，调用方据此决定用轮询
+    capabilities={"streaming": False, "pushNotifications": False},
+)
+
+# 默认是内存 TaskStore：**重启即空**，而 A2A 客户端可能隔很久才来 tasks/get。
+# 生产换持久版（协议与内存版完全一致，换掉不动业务代码）：
+#   from apexpilot.adapters.sqlite import SqliteTaskStore
+#   server = A2AServer(card=card, executor=MyExecutor(), store=SqliteTaskStore("a2a.db"))
+server = A2AServer(card=card, executor=MyExecutor())
+
+task = asyncio.run(
+    server.handle(
+        "message/send",
+        {
+            "message": {
+                "role": "user",
+                "parts": [{"kind": "text", "text": "讲讲发布顺序"}],
+                "messageId": "m-1",
+            }
+        },
+    )
+)
+print(task["status"]["state"])                 # completed
+print(task["artifacts"][0]["parts"][0]["text"])  # 收到：讲讲发布顺序
+
+# 标准 JSON-RPC 入口：吃一段文本、吐一段文本，传输层只管搬字节
+raw = '{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"%s"}}' % task["id"]
+print(asyncio.run(server.handle_rpc(raw)))
+
+# 对象不存在用业务错误码 -32001，不是参数错 -32602：
+# 前者该换 id 重试，后者该改代码——混用会让调用方选错方向
+miss = '{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"id":"nope"}}'
+print(asyncio.run(server.handle_rpc(miss)))     # error.code == -32001
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+# ① 能力声明（纯声明，能缓存）
+curl -s localhost:8000/a2a/card -H "authorization: Bearer $TOKEN"
+# => {"name":"apexpilot-demo","skills":[{"id":"explain",...}],
+#     "capabilities":{"streaming":false,"pushNotifications":false},...}
+
+# ② 完整链路：先要补充输入，再补一句后完成（同一个 taskId）
+curl -s -X POST localhost:8000/a2a/demo -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"scenario":"interactive"}'
+# => steps[0].state = "input-required"，且 status.message.role = "agent"
+#    steps[1].state = "completed"，产出 artifacts[0]（模型真的回了话）
+
+# ③ 对已完成的任务取消：必须被拒绝（否则调用方会以为结果不会再有了）
+curl -s -X POST localhost:8000/a2a/demo -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"scenario":"cancel-terminal"}'
+# => steps[1].code = -32002，error 里写着「取消没有意义」
+
+# ④ 标准 JSON-RPC：请求体原样交给协议核心
+curl -s -X POST localhost:8000/a2a/rpc -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"nope"}}'
+# => {"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"任务 nope 不存在…"}}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `scenario` | `enum(complete\|interactive\|cancel\|cancel-terminal)` | 是 | complete 短任务直接完成 / interactive 先要补充输入再完成 / cancel 取消进行中的任务 / cancel-terminal 取消已终态的任务（必须被拒绝）<br>例：`"complete"` |
+| `text` | `string` | 否 | 发给智能体的一句话。demo 的 executor 会真的调一次模型（用回显代替推理）<br>例：`"把发布顺序讲一遍"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `steps` | `array<object>` | 否 | 按调用排列的轨迹。每步带 call、state；有 task 时带完整任务快照（status / history / artifacts），被拒绝的步骤带 error 与 code |
+| `state` | `string` | 否 | 该步结束时任务的状态。input-required 说明在等调用方补充信息 |
+| `artifacts` | `array<object>` | 否 | 任务产出。与 message 分开：artifact 是「结果」，message 是「对话」 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `HTTP_400` | scenario 不在四个取值内 / text 为空 | 把 scenario 改成 whatever 后点运行 |
+| `HTTP_403` | 没有 chat scope | 换成不带 chat scope 的 token 后点运行 |
+| `-32001` | 任务不存在（业务错误码，不是参数错 -32602） | 对 /a2a/rpc 发一个 id 不存在的 tasks/get |
+| `-32002` | 任务已在终态，取消没有意义 | scenario 选 cancel-terminal |
+
+相关：`gateway.middleware-chain`、`gateway.idempotency`
+
+<a id="gatewayidempotency"></a>
+
+### 幂等（同键只执行一次）
+
+- 标识：`gateway.idempotency`
+- 状态：**可用**
+
+**是什么。** 带 `Idempotency-Key` 头的写请求（POST/PUT/PATCH）在进程内只执行一次：首个请求执行并缓存结果，后续同键请求直接重放，响应头标 `x-idempotent-replay: true`。并发同键的后来者等首个结果；等不到回 409 而不是再执行一遍。
+
+**解决什么。** 三个必须写清的判断。①**只认显式 `Idempotency-Key`，不拿 body 哈希兜底**：body 哈希要先读完整个请求体，读完就得替下游重放 receive，重放实现只要偏一点，下游看到的就是半个 body，故障现场极难还原。②**键里带凭证指纹**：ADR-008 把幂等排在 Identity 之前，拿不到 subject；但只用 (method, path, key) 会让两个用户撞同一个键、拿到对方的响应，所以条目里存授权头摘要，不一致就不重放——既不越权，也不违反层序。③**5xx 不缓存**：那是可重试失败，缓存它等于把一次瞬时故障固化成永久结论。流式响应同样不缓存（缓存 SSE 等于把它攒成一次性响应）。
+
+**不做什么。** 不做跨进程幂等（进程内表，多副本部署要宿主换 Redis 等共享存储）；不缓存流式响应；不为 GET 等无副作用方法建表；不保证重放响应逐字节相同（body 里的 trace_id 属于当前请求，是真重放由 x-idempotent-replay 标记）。
+
+#### SDK 用法
+
+```python
+from apexpilot.adapters.http import IdempotencyMiddleware, MiddlewareChain
+
+app = MiddlewareChain(base, [IdempotencyMiddleware(ttl=300.0, max_entries=1024)])
+
+# 客户端侧：重试时带同一个键
+#   POST /orders          Idempotency-Key: fix-1   -> 201 {"serial":1}
+#   POST /orders (重试)   Idempotency-Key: fix-1   -> 201 {"serial":1}
+#                                                  + x-idempotent-replay: true
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+# 第一次：真的执行
+curl -s -D- -X POST localhost:8000/mw/idempotent \
+  -H "authorization: Bearer $TOKEN" -H 'idempotency-key: fix-1'
+# => 201  {"code":0,"message":"ok","data":{"serial":1,"executed":true},"trace_id":"d5b2..."}
+
+# 第二次（同键）：重放，serial 不变，带 x-idempotent-replay
+curl -s -D- -X POST localhost:8000/mw/idempotent \
+  -H "authorization: Bearer $TOKEN" -H 'idempotency-key: fix-1'
+# => 201  x-idempotent-replay: true
+#    {"code":0,...,"data":{"serial":1,"executed":true},"trace_id":"c6da..."}
+
+# 并发同键（真并发下也只执行一次，实测两个响应 serial 都是 1）
+(curl -s -X POST localhost:8000/mw/idempotent -H "authorization: Bearer $TOKEN" \
+   -H 'idempotency-key: race-1' & \
+ curl -s -X POST localhost:8000/mw/idempotent -H "authorization: Bearer $TOKEN" \
+   -H 'idempotency-key: race-1' & wait)
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `key` | `string` | 否 | 幂等键。面板默认每次生成一个新的；填同一个值连点两次就能看到重放<br>例：`"demo-fixed-key"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `data.serial` | `integer` | 否 | demo 侧的全局序号。**重放时不变**——它就是"只执行一次"的证据 |
+| `data.executed` | `boolean` | 否 | 业务侧真的跑过了。重放时为 true（缓存的就是这次执行的结果） |
+| `x-idempotent-replay` | `string` | 否 | 响应头。true 表示本次是重放，业务没再跑 |
+| `code` | `number\|string` | 否 | 统一响应体的状态码（0 成功 / 字符串错误码） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `idempotency_in_flight` | 同键的首个请求还在执行，等不到结果（HTTP 409） | 同键并发且首个超过 wait_timeout；客户端用同键重试即可取回结果 |
+| `HTTP_401` | 未携带凭证 | 清掉登录态后运行 |
+| `跨身份复用同键` | 不会重放对方结果，按新请求执行（并记一条 warning 日志） | 两个不同 authorization 用同一个 Idempotency-Key |
+
+相关：`gateway.middleware-chain`、`gateway.unified-response`
+
+<a id="gatewaymiddleware-chain"></a>
+
+### 中间件链（10 层固定序）
+
+- 标识：`gateway.middleware-chain`
+- 状态：**可用**
+
+**是什么。** 十条槽位按 ADR-008 固定顺序装配：Trace / SubdomainPreview（留槽）/ CORS / Idempotency / Identity / TenantContext / QuotaMeter / RateLimit / Audit / UnifiedResponse。没装的槽位直接跳过，装了的层顺序不可能被传入顺序改掉。
+
+**解决什么。** 顺序错了**不会报错**，只会让结果悄悄变样——限流排到认证前面就拿不到 subject、只能按 IP 限（刷新 token 即绕过）；统一响应排到最内就包不住外层的 401/429。这类问题在联调时表现为"有的接口对、有的接口不对"，比缺功能难查一个量级。所以本项把「层序」与「执行序」分开表达并各有测试：LAYER_ORDER 是文档里的逻辑顺序，execution_order 把 UnifiedResponse 提到最前——语义最内、实现最外，两者关系只在一处表达。
+
+**不做什么。** 不实现 SubdomainPreview（旧系统的子域名预览特性，留槽由宿主注入，SDK 不猜业务）；不做跨进程幂等（进程内表，多副本换 Redis 是宿主的事）；不在中间件里做业务判定（权限规则、配额口径都由 kernel 给）。
+
+#### SDK 用法
+
+```python
+from apexpilot.adapters.http import build_default_chain, create_asgi_app
+
+base = create_asgi_app(router=router, auth=gateway, public_paths={"/healthz"})
+app = build_default_chain(
+    base,
+    auth=gateway,                      # 装 Identity 层
+    public_paths={"/healthz"},         # Identity 放行的路径
+    cors_origins=("http://localhost:5174",),
+    unified_paths={"/mw/unified"},     # 只对显式点名的路径改响应体
+)
+
+print([layer.value for layer in app.layers()])   # 逻辑序
+# ['trace_context', 'cors', 'idempotency', 'identity',
+#  'tenant_context', 'audit', 'unified_response']
+print([layer.value for layer in app.order()])    # 执行序（统一响应在最前）
+# ['unified_response', 'trace_context', 'cors', 'idempotency', ...]
+
+# 装配期就会拒的三种错：同一层装两次、整不出名字的层、
+# Identity 与 RateLimit 共用同一个 RateLimiter（一个请求扣两次额度）
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s localhost:8000/mw/chain -H "authorization: Bearer $TOKEN"
+# => {"declared":["trace_context","subdomain_preview","cors","idempotency",
+#                 "identity","tenant_context","quota_meter","rate_limit",
+#                 "audit","unified_response"],
+#     "layers":["trace_context","idempotency","audit","unified_response"],
+#     "order":["unified_response","trace_context","idempotency","audit"]}
+
+# declared 是架构声明的 10 层（永不随装配变化），layers 是本宿主真装了的，
+# order 是实际执行顺序。三者一起看才分得清「没装」和「装错序」。
+```
+
+#### 输入
+
+无输入参数。
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `declared` | `array` | 否 | 架构声明的 10 层（逻辑序），不随装配变化 |
+| `layers` | `array` | 否 | 本宿主实际装配的层，按逻辑序 |
+| `order` | `array` | 否 | 实际执行顺序。UnifiedResponse 恒在最前（语义最内 = 实现最外） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `layering_conflict` | 同一层装两次 / 认不出的层 / Identity 与 RateLimit 共用限流器 | 装配期抛 ValueError，不会拖到运行期才发现 |
+| `HTTP_401` | 未携带凭证（Identity 层拦下，且该响应本身也被统一响应包装） | 清掉登录态后运行 |
+
+相关：`gateway.unified-response`、`gateway.idempotency`
+
+<a id="gatewayunified-response"></a>
+
+### 统一响应封装
+
+- 标识：`gateway.unified-response`
+- 状态：**可用**
+
+**是什么。** 纯 ASGI 中间件把业务返回与异常包成 `{"code","message","data","trace_id"}`；`text/event-stream` 与多分片响应原样透传，不改写一个字节。只包 `paths` 显式点名的路径。
+
+**解决什么。** 前端与集成方只认一种响应结构与一套错误码。用 BaseHTTPMiddleware 会把流式响应攒齐再发，导致 SSE 全废——旧系统 21 处 StreamingResponse 就是被这么废掉的。另一个同样重要的取舍：**包装 send 的动作必须发生在最外层**。写在 app 隔壁（语义上的"最内"）时，外层中间件自己发出的 401/429 不经过它，"包住全部异常"当场落空，症状是"有的错误是统一体、有的不是"。
+
+**不做什么。** 不改造 text/event-stream 与多分片响应（必须透传，违反等于废掉流式）；不处理非 http scope（websocket 直接放行）；不做全局默认开启（统一响应是对外契约，改它等于改所有客户端的解析代码，宿主该按路径逐个接管）；包装失败降级为透传，中间件不能自己变成单点故障。
+
+#### SDK 用法
+
+```python
+from apexpilot.adapters.http import UnifiedResponseMiddleware, MiddlewareChain
+
+# 只包 /mw/unified 与 /mw/idempotent：存量端点全部保持原形状
+app = MiddlewareChain(
+    base,
+    [UnifiedResponseMiddleware(paths={"/mw/unified", "/mw/idempotent"})],
+)
+
+# 业务侧什么都不用改：它照旧返回 Response.json({...})，
+# 包成统一体是中间件的事。手写两份迟早不一致。
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s localhost:8000/mw/unified -H "authorization: Bearer $TOKEN"
+# => {"code":0,"message":"ok",
+#     "data":{"endpoint":"mw/unified","subject":"alice","note":"业务返回的原样内容在 data 里"},
+#     "trace_id":"ff0e775feadb40818d104a67af40dfd5"}
+
+# 没被点名的端点保持原形状（对照）：
+curl -s localhost:8000/usage -H "authorization: Bearer $TOKEN"
+# => {"totals":{"calls":5,...},"by_route":[...]}   ← 顶层没有被包
+
+# 错误也成统一体（认证失败在 Identity 层发出，同样被包住）：
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8000/mw/unified
+# 401
+curl -s localhost:8000/mw/unified
+# => {"code":"missing_credential","message":"请求未携带凭证","data":null,"trace_id":"..."}
+
+# 流式端点不受影响（SSE 必须逐帧到达）：
+curl -sN -X POST localhost:8000/model/stream/sse \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"message":"你好","delay_ms":120}'
+# 实测首帧 0ms、第二帧 +121ms、第三帧 +242ms、done +364ms —— 没有被攒齐
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `path` | `string` | 否 | 要验证的路径。demo 里只有 /mw/unified 与 /mw/idempotent 被接管<br>例：`"/mw/unified"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `code` | `number\|string` | 否 | 成功为 0，失败为字符串错误码（如 missing_credential） |
+| `message` | `string` | 否 | 给人看的说明；成功固定 "ok" |
+| `data` | `object` | 否 | 业务原本的返回。失败时为 null |
+| `trace_id` | `string` | 否 | 当前请求的 trace id；客户端带了合法 x-trace-id 就沿用 |
+| `x-trace-id` | `string` | 否 | 响应头里的 trace id，与 body 中一致（便于在代理日志里 grep） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `missing_credential` | 未携带凭证。401 响应本身也是统一体 | 清掉登录态后访问 /mw/unified |
+| `UNIFIED_RESPONSE_BUFFERED` | 流式响应被缓冲（用 BaseHTTPMiddleware 实现时的典型症状） | 用 curl -N 观察 SSE 是否逐帧到达；G-MW 门禁会直接挂 |
+| `trace_id 注入` | 回显客户端 trace id 前必须过滤字符集与长度 | 把 x-trace-id 设成 "abcd\r\nX-Evil: 1"，服务端会丢弃并重新生成 |
+
+相关：`gateway.middleware-chain`、`gateway.idempotency`

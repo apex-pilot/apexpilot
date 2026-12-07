@@ -89,13 +89,13 @@ def test_cron_impossible_date_returns_none() -> None:
 @pytest.mark.parametrize(
     "expr",
     [
-        "* * * *",          # 字段数不足
-        "* * * * * *",      # 字段数过多
-        "60 * * * *",       # 分钟越界
-        "* 24 * * *",       # 小时越界
-        "*/0 * * * *",      # 步长为 0
-        "a * * * *",        # 非数字
-        "5-1 * * * *",      # 区间反向
+        "* * * *",  # 字段数不足
+        "* * * * * *",  # 字段数过多
+        "60 * * * *",  # 分钟越界
+        "* 24 * * *",  # 小时越界
+        "*/0 * * * *",  # 步长为 0
+        "a * * * *",  # 非数字
+        "5-1 * * * *",  # 区间反向
     ],
 )
 def test_cron_rejects_invalid(expr: str) -> None:
@@ -115,7 +115,7 @@ def test_tick_fires_when_due() -> None:
     calls: list[int] = []
     scheduler.add(Job("j", Interval(10), lambda: calls.append(1)))
 
-    assert scheduler.tick(BASE) == ()          # 刚注册，还没到点
+    assert scheduler.tick(BASE) == ()  # 刚注册，还没到点
     records = scheduler.tick(BASE + timedelta(seconds=10))
 
     assert len(calls) == 1
@@ -193,9 +193,7 @@ def test_overlap_is_skipped() -> None:
 def test_misfire_skip_runs_once() -> None:
     scheduler, _now = make_scheduler()
     calls: list[int] = []
-    scheduler.add(
-        Job("j", Interval(10), lambda: calls.append(1), misfire=MisfirePolicy.SKIP)
-    )
+    scheduler.add(Job("j", Interval(10), lambda: calls.append(1), misfire=MisfirePolicy.SKIP))
 
     scheduler.tick(BASE + timedelta(seconds=100))
 
@@ -207,9 +205,7 @@ def test_misfire_skip_runs_once() -> None:
 def test_misfire_all_catches_up_every_missed_point() -> None:
     scheduler, _now = make_scheduler()
     calls: list[int] = []
-    scheduler.add(
-        Job("j", Interval(10), lambda: calls.append(1), misfire=MisfirePolicy.ALL)
-    )
+    scheduler.add(Job("j", Interval(10), lambda: calls.append(1), misfire=MisfirePolicy.ALL))
 
     # 10..100 共 10 个触发点全部补上
     scheduler.tick(BASE + timedelta(seconds=100))
@@ -222,9 +218,7 @@ def test_misfire_all_is_capped() -> None:
     """上限保护：极端积压时不会把进程拖死。"""
     scheduler, _now = make_scheduler()
     calls: list[int] = []
-    scheduler.add(
-        Job("j", Interval(1), lambda: calls.append(1), misfire=MisfirePolicy.ALL)
-    )
+    scheduler.add(Job("j", Interval(1), lambda: calls.append(1), misfire=MisfirePolicy.ALL))
 
     scheduler.tick(BASE + timedelta(days=1))
 

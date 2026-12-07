@@ -176,9 +176,7 @@ def test_max_turns_is_the_hard_stop() -> None:
 
 
 def test_empty_stop_token_disables_early_stop() -> None:
-    app, a_model, b_model = build_group(
-        a_texts=["[DONE]"], max_turns=4, stop_token=""
-    )
+    app, a_model, b_model = build_group(a_texts=["[DONE]"], max_turns=4, stop_token="")
 
     app.run({"input": "讨论"})
 

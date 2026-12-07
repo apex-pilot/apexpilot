@@ -11,16 +11,20 @@
 
 from __future__ import annotations
 
+from .docker import DockerSandbox
 from .inprocess import InProcessSandbox
+from .microvm import MicroVMSandbox
 from .protocol import Enforced, IsolationLevel, Limits, Sandbox, SandboxError, encoded_size
 from .registry import SandboxRegistry
 from .subprocess import SubprocessSandbox
 
 __all__ = (
+    "DockerSandbox",
     "Enforced",
     "InProcessSandbox",
     "IsolationLevel",
     "Limits",
+    "MicroVMSandbox",
     "Sandbox",
     "SandboxError",
     "SandboxRegistry",

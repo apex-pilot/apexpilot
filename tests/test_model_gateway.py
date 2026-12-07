@@ -74,9 +74,7 @@ class FakeProvider(BaseModelProvider):
             last = index == len(self._texts) - 1
             yield ModelChunk(
                 delta_text=text,
-                usage=None
-                if self._no_usage or not (last or self._usage_every)
-                else self._usage,
+                usage=None if self._no_usage or not (last or self._usage_every) else self._usage,
                 finish_reason="stop" if last else None,
             )
 
@@ -149,18 +147,14 @@ async def test_unknown_route_raises_with_available_names_2() -> None:
 
 async def test_scope_satisfied_passes_3() -> None:
     fake = FakeProvider()
-    gw, _, _ = gateway(
-        fake, routes=[ModelRoute("smart", fake, requires_scope="model:invoke")]
-    )
+    gw, _, _ = gateway(fake, routes=[ModelRoute("smart", fake, requires_scope="model:invoke")])
     await gw.ainvoke(who(scopes=("model:invoke",)), "smart", HELLO)
     assert fake.calls == 1
 
 
 async def test_scope_missing_raises_4() -> None:
     fake = FakeProvider()
-    gw, _, _ = gateway(
-        fake, routes=[ModelRoute("smart", fake, requires_scope="model:invoke")]
-    )
+    gw, _, _ = gateway(fake, routes=[ModelRoute("smart", fake, requires_scope="model:invoke")])
     with pytest.raises(ModelScopeForbiddenError) as err:
         await gw.ainvoke(who(scopes=()), "smart", HELLO)
     assert err.value.required == "model:invoke"
@@ -169,9 +163,7 @@ async def test_scope_missing_raises_4() -> None:
 async def test_scope_missing_provider_never_called_5() -> None:
     """证明是前置拦截，不是调完再判。"""
     fake = FakeProvider()
-    gw, _, _ = gateway(
-        fake, routes=[ModelRoute("smart", fake, requires_scope="model:invoke")]
-    )
+    gw, _, _ = gateway(fake, routes=[ModelRoute("smart", fake, requires_scope="model:invoke")])
     with pytest.raises(ModelScopeForbiddenError):
         await gw.ainvoke(who(scopes=()), "smart", HELLO)
     assert fake.calls == 0
@@ -326,7 +318,7 @@ async def test_stream_provider_error_still_settles_17() -> None:
         async for chunk in gw.astream(who(), "smart", HELLO):
             seen.append(chunk.delta_text)
 
-    assert seen == ["a", "b"]                 # 已推送的不回收
+    assert seen == ["a", "b"]  # 已推送的不回收
     assert ledger.used("alice", QuotaLimit("daily", 0, window_seconds=86_400), 1_000.0) == 15
     assert meter.entries()[0].total.failures == 1
 
@@ -348,7 +340,7 @@ async def test_recording_then_quota_actually_bites_19() -> None:
     fake = FakeProvider(usage=Usage(input_tokens=60, output_tokens=40))  # 每次 100
     gw, _, _ = gateway(fake, quota=policy)
 
-    await gw.ainvoke(who(), "smart", HELLO)   # 100/100
+    await gw.ainvoke(who(), "smart", HELLO)  # 100/100
     with pytest.raises(QuotaExceededError):
         await gw.ainvoke(who(), "smart", HELLO)
     assert fake.calls == 1
@@ -402,8 +394,8 @@ async def test_quota_policy_without_ledger_builds_one() -> None:
     """配了策略但没给账本 → 自动建内存账本，而不是静默失效。"""
     policy = StaticQuotaPolicy(grant_with(QuotaLimit("daily", 1, window_seconds=86_400)))
     gw = ModelGateway([ModelRoute("smart", FakeProvider())], quota_policy=policy)
-    await gw.ainvoke(who(), "smart", HELLO)       # 已用 0 < 上限 1 → 放行
-    with pytest.raises(QuotaExceededError):        # 已用 15 >= 1 → 拒
+    await gw.ainvoke(who(), "smart", HELLO)  # 已用 0 < 上限 1 → 放行
+    with pytest.raises(QuotaExceededError):  # 已用 15 >= 1 → 拒
         await gw.ainvoke(who(), "smart", HELLO)
 
 

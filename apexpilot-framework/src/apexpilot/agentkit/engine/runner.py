@@ -12,8 +12,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +30,7 @@ from ..checkpoint import (
     plan_resume,
 )
 from ..checkpoint.errors import UnknownThreadError
+from ..state import State, fingerprint, merge_value
 from .config_schema import validate_config
 from .control import Command, FanOut, NodeInterrupt, OnBranchError, SendBatch
 from .errors import (
@@ -59,7 +58,6 @@ from .registry import NodeRegistry, RouterRegistry
 
 __all__ = ("Engine", "RunResult", "InterruptInfo", "BranchError", "Reducer")
 
-State = dict[str, Any]
 Reducer = Callable[[Any, Any], Any]
 
 _log = logging.getLogger(__name__)
@@ -528,6 +526,10 @@ class Engine:
             else (InterruptStatus.APPROVED,)
         )
         plan = plan_resume(self._checkpoints, self._interrupts, approval_id, allowed=allowed)
+        # 认领：同一条审批只能执行一次。放在「查完、开始跑之前」是有意的——
+        # 执行中途失败也不退还，因为审批授权的是「发生一次副作用」，
+        # 失败重试应当走新的审批，而不是拿旧批准再赌一次。
+        self._interrupts.mark_resumed(approval_id)
         state = dict(plan.checkpoint.state)
         # 审批结论注入到保留键里：节点重跑时靠它判断「已批过了」。
         # 不直接合并 payload 到顶层，避免覆盖业务字段（如 payload 里恰好有同名字段）。
@@ -721,13 +723,9 @@ class Engine:
         return merged, errors
 
     def _merge_value(self, merged: State, key: str, value: Any, base: State) -> None:
-        reducer = self._reducers.get(key)
-        if key in merged:
-            merged[key] = reducer(merged[key], value) if reducer else value
-        elif reducer is not None and key in base:
-            merged[key] = reducer(base[key], value)
-        else:
-            merged[key] = value
+        # 合并语义在 ``agentkit.state``：并行分支、中断恢复与检查点回放必须用同一套，
+        # 否则「先写分支」与「后写分支」会给出不同结果，且只在特定分支顺序下暴露。
+        merge_value(merged, key, value, base, self._reducers.get(key))
 
     def _route(
         self,
@@ -790,8 +788,5 @@ def _checkpoint(stack: list[_Frame], work: State) -> dict[str, Any]:
 
 
 def _fingerprint(state: State) -> str:
-    try:
-        raw = json.dumps(state, sort_keys=True, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
-        raw = repr(sorted(state.items(), key=lambda kv: kv[0]))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    """状态指纹。算法在 ``agentkit.state``：检查点比对与重放一致性必须同一个算法。"""
+    return fingerprint(state)

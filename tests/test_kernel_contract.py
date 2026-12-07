@@ -19,6 +19,7 @@ from apexpilot.kernel.logging import APP_ID_ATTR, TRACE_ID_ATTR, get_logger
 # 从代码常量派生：抬 ABI minor 时不必回来改测试
 _HOST_ABI = f"{SUPPORTED_ABI[0]}.{SUPPORTED_ABI[1]}"
 
+
 def _settings(app_name: str = "contract", **overrides: Any) -> Settings:
     kwargs: dict[str, Any] = {
         "app_name": app_name,

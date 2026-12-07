@@ -1,0 +1,692 @@
+<!-- 本文件由 workbench/scripts/gen-docs.mjs 从 workbench/features/**/*.yaml 生成，请勿手工编辑。改内容请改 manifest 后重跑 `npm run docs:gen`。 -->
+
+# model
+
+共 7 项：可用 5 / 灰度 2。
+
+| 功能 | 状态 | 一句话 |
+|---|---|---|
+| [模型调用（非流式）](#modelinvoke) | 可用 | 经 ModelGateway 发起一次非流式模型调用，返回文本、结束原因与 token 用量。 |
+| [Agent 走模型网关](#modelprovider) | 可用 | 把「某主体 × 某路由」绑成一个 ModelProvider 形状的视图，交给 Agent(model=...)。此后 agent 的每一轮模型调用都走网关的准入（路由 → scope → 配额）与结算（账本 + 计量），调用方拿到的 usage 与账本记的是同一份。 |
+| [配额状态](#modelquota) | 可用 | 查看当前主体各档配额的已用量、上限、剩余与窗口长度；窗口口径与累计口径并列显示。 |
+| [模型调用（真 SSE）](#modelsse) | 可用 | 经 ModelGateway 发起流式调用，并把 Provider 的每一片**即刻**推给客户端（`text/event-stream`）。帧类型三种：`chunk` / `done` / `error`，每帧到达时刻就是时间轴上的时刻。 |
+| [模型调用（流式）](#modelstream) | 可用 | 经 ModelGateway 发起流式调用，逐片拿到增量文本；网关在流结束、调用方中断、provider 抛错三种退出路径上都结算用量。 |
+| [Anthropic Messages 协议适配器](#modelanthropic) | 灰度 | 内置一份零依赖的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。 |
+| [OpenAI 兼容协议适配器](#modelopenai-compat) | 灰度 | 内置一份零依赖的 `ModelProvider` 实现，认的是 **OpenAI 兼容协议**（`POST {base_url}/chat/completions`、SSE 分帧、tool_calls 按 index 分片累积、`stream_options.include_usage`）。DeepSeek / 通义 / 月之暗面 / vLLM / Ollama / one-api 对外都是这套，一份实现覆盖一片。 |
+
+---
+
+<a id="modelinvoke"></a>
+
+### 模型调用（非流式）
+
+- 标识：`model.invoke`
+- 状态：**可用**
+
+**是什么。** 经 ModelGateway 发起一次非流式模型调用，返回文本、结束原因与 token 用量。
+
+**解决什么。** 这是模型能力的唯一入口。路由、scope、配额、记账四件事都在网关里判完，调用方只看到「调哪个名字、拿到什么」——判据只有一处，就不会出现某个模块忘了判。
+
+**不做什么。** 不做供应商适配（那是 ModelProvider 的事）；不做自动降级（已裁决 fail closed——降级会静默降低质量，调用方无从察觉）；不做重试退避（重试属 engine，网关盲目重试会让配额翻倍消耗）。
+
+#### SDK 用法
+
+```python
+import asyncio
+
+from apexpilot.agentkit.message import Message
+from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
+from apexpilot.gateway.model import ModelGateway, ModelRoute
+from apexpilot.kernel.policy import Principal
+
+
+class EchoProvider(BaseModelProvider):
+    @property
+    def model_id(self) -> str:
+        return "demo/echo"
+
+    async def _astream(self, messages, *, tools, **options):
+        yield ModelChunk(
+            delta_text=f"收到：{messages[-1].text}",
+            usage=Usage(input_tokens=5, output_tokens=3),
+            finish_reason="stop",
+        )
+
+
+gateway = ModelGateway([ModelRoute("smart", EchoProvider())])
+principal = Principal(subject_id="alice", scopes=frozenset({"model:invoke"}))
+
+response = asyncio.run(
+    gateway.ainvoke(principal, "smart", [Message.user("你好")])
+)
+print(response.message.text, response.usage.total_tokens)  # 收到：你好 8
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST localhost:8000/model/invoke \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"model":"smart","message":"你好"}'
+# => {"model":"smart","text":"[demo/smart] 收到：你好","usage":{"total_tokens":20},...}
+
+# 换成 premium：默认 token 没有 model:premium → 403
+curl -s -X POST localhost:8000/model/invoke \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"model":"premium","message":"hi"}'
+# => {"error":{"code":"forbidden",...}} [403]
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `model` | `string` | 否 | 路由名，不是供应商模型名。smart 无 scope 要求；premium 需要 model:premium<br>例：`"smart"` |
+| `message` | `string` | 是 | 用户输入。空字符串会被拒绝（空输入要么是前端 bug，要么是误点）<br>例：`"用一句话解释什么是模型网关"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `text` | `string` | 否 | assistant 回复文本 |
+| `finish_reason` | `string` | 否 | 结束原因，通常为 stop |
+| `usage.input_tokens` | `integer` | 否 | 输入 token 数 |
+| `usage.output_tokens` | `integer` | 否 | 输出 token 数 |
+| `usage.total_tokens` | `integer` | 否 | 合计；供应商没给用量时为 0，不省略字段 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `HTTP_404` | 路由名不存在，响应里会列出可用路由 | 把 model 改成 nope 后运行 |
+| `HTTP_403` | 缺少该路由要求的 scope | 把 model 改成 premium（默认 token 没有 model:premium） |
+| `HTTP_429` | 超出配额；窗口口径带 Retry-After，累计口径不带 | 把 demo 的 daily 限额改小后连续调用 |
+
+相关：`model.stream`、`model.quota`
+
+<a id="modelprovider"></a>
+
+### Agent 走模型网关
+
+- 标识：`model.provider`
+- 状态：**可用**
+
+**是什么。** 把「某主体 × 某路由」绑成一个 ModelProvider 形状的视图，交给 Agent(model=...)。此后 agent 的每一轮模型调用都走网关的准入（路由 → scope → 配额）与结算（账本 + 计量），调用方拿到的 usage 与账本记的是同一份。
+
+**解决什么。** Agent 持有的 model 只有 astream(messages) 一个位置参数，而网关的准入需要「谁在调」和「调哪条路由」两个上下文。没有这层就只能让 agent 直接打裸 provider——scope、配额、记账全失效，而调用方完全看不出区别：返回的文本一模一样，只有账本不会涨。
+
+**不做什么。** 不缓存这个视图（它持有 principal，按主体缓存等于让缓存键变成「谁在用」，而主体数没有上界）；不翻译准入异常（QuotaExceededError 不是 ModelError，翻译成模型错误会让 ReAct 当成可自愈反复重试，那正是配额被刷穿的方式）；不含任何供应商 wire 格式——那是 ModelProvider 实现方的事。
+
+#### SDK 用法
+
+```python
+import asyncio
+
+from apexpilot.agentkit import Agent
+from apexpilot.agentkit.message import Message
+from apexpilot.agentkit.model import BaseModelProvider, ModelCapabilities, ModelChunk, Usage
+from apexpilot.gateway.model import (
+    MemoryQuotaLedger,
+    ModelGateway,
+    ModelRoute,
+    QuotaLimit,
+    StaticQuotaPolicy,
+    grant_with,
+)
+from apexpilot.kernel.policy import Principal
+
+
+class EchoProvider(BaseModelProvider):
+    @property
+    def model_id(self) -> str:
+        return "vendor/gpt-x"
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return ModelCapabilities(supports_streaming=True)
+
+    async def _astream(self, messages, *, tools, **options):
+        yield ModelChunk(
+            delta_text=f"收到：{messages[-1].text}",
+            usage=Usage(input_tokens=10, output_tokens=5),
+            finish_reason="stop",
+        )
+
+
+ledger = MemoryQuotaLedger()
+gateway = ModelGateway(
+    [ModelRoute("smart", EchoProvider())],
+    quota_policy=StaticQuotaPolicy(
+        grant_with(QuotaLimit("daily", 10_000, window_seconds=86_400))
+    ),
+    ledger=ledger,
+)
+principal = Principal(subject_id="alice", scopes=frozenset({"model:invoke"}))
+
+
+async def main() -> None:
+    # 一行：principal 与路由名被绑进一个 ModelProvider
+    agent = Agent(
+        name="q",
+        instructions="用一句话回答用户。",
+        model=gateway.provider_for(principal, "smart"),
+    )
+    result = await agent.run([Message.user("你好")])
+
+    print(agent.model.model_id)              # smart —— 路由名，不是 vendor/gpt-x
+    print(result.usage.total_tokens)         # 15
+    print([s.used for s in gateway.quota_state(principal)])   # [15]
+
+
+asyncio.run(main())
+```
+
+#### HTTP 用法
+
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s localhost:8000/model/governed \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"model":"smart","message":"你好"}'
+# => {"model":"smart","vendor_model":"demo/smart",
+#     "capabilities":{"supports_tools":false,"supports_streaming":true,...},
+#     "text":"[demo/smart] 收到：你好","usage":{"total_tokens":15,...},
+#     "ledger":[{"name":"daily","before":0,"after":15,"delta":15}, ...]}
+
+# 换成 premium 会 403：那条路由要求 model:premium，而 agent 不会把它吞成一次工具失败
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8000/model/governed \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"model":"premium","message":"你好"}'
+# => 403
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `model` | `string` | 否 | 路由名（不是供应商 model_id）；改成 premium 可看到 403<br>例：`"smart"` |
+| `message` | `string` | 否 | 交给 agent 的一句话；不要用空串——那会先被 400 拒掉<br>例：`"你好"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `model` | `string` | 否 | 对外报的路由名；与底层 vendor_model 故意分离 |
+| `vendor_model` | `string` | 否 | 底层 provider 的 model_id，只用于对照「两者确实是两个东西」 |
+| `capabilities` | `object` | 否 | 被路由 provider 的能力，原样透传；网关自己从不声明能力 |
+| `text` | `string` | 否 | agent 的最终答复 |
+| `usage.total_tokens` | `integer` | 否 | agent 聚合后的用量；与账本本次增量一致 |
+| `ledger` | `array<QuotaDelta>` | 否 | 各档额度调用前后的差值；delta 为 0 说明这次没记账 |
+| `ledger[].delta` | `integer` | 否 | 本次调用记到这一档的量；正常应等于 usage.total_tokens |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `HTTP_403` | 缺少该路由要求的 scope | 把 model 改成 premium（它要求 model:premium）后运行 |
+| `HTTP_404` | 路由名不存在 | 把 model 改成 nope 后运行——装配期就失败，不会空跑一轮 |
+| `HTTP_400` | message 为空 | 把 message 改成空格后运行 |
+
+相关：`model.invoke`、`model.quota`、`agentkit.agent-run`
+
+<a id="modelquota"></a>
+
+### 配额状态
+
+- 标识：`model.quota`
+- 状态：**可用**
+
+**是什么。** 查看当前主体各档配额的已用量、上限、剩余与窗口长度；窗口口径与累计口径并列显示。
+
+**解决什么。** 配额最怕「配了但不生效」。这个面板读的是网关准入时用的同一个账本，所以「这里显示已满」与「下一次调用被拒」必然是同一件事——不会出现面板说还有额度、调用却 429。
+
+**不做什么。** 不做提额（额度由 QuotaPolicy 决定，属宿主配置）；不显示其他主体的用量（那需要管理员权限，demo 里没有）；不做历史曲线（需要时序库）。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
+from apexpilot.gateway.model import (
+    MemoryQuotaLedger,
+    ModelGateway,
+    ModelRoute,
+    QuotaLimit,
+    StaticQuotaPolicy,
+    grant_with,
+)
+from apexpilot.kernel.policy import Principal
+
+
+class EchoProvider(BaseModelProvider):
+    @property
+    def model_id(self) -> str:
+        return "demo/echo"
+
+    async def _astream(self, messages, *, tools, **options):
+        yield ModelChunk(
+            delta_text="ok", usage=Usage(input_tokens=12, output_tokens=8), finish_reason="stop"
+        )
+
+
+# 两档同时生效：每日窗口 + 终身累计
+gateway = ModelGateway(
+    [ModelRoute("smart", EchoProvider())],
+    quota_policy=StaticQuotaPolicy(
+        grant_with(
+            QuotaLimit("daily", 10_000, window_seconds=86_400),
+            QuotaLimit("lifetime", 100_000),          # window_seconds=None 即累计
+        )
+    ),
+    ledger=MemoryQuotaLedger(),
+)
+principal = Principal(subject_id="alice", scopes=frozenset({"model:invoke"}))
+
+for snapshot in gateway.quota_state(principal):
+    print(snapshot.name, snapshot.used, "/", snapshot.limit,
+          "剩余", snapshot.remaining, "窗口", snapshot.window_seconds)
+# daily 0 / 10000 剩余 10000 窗口 86400
+# lifetime 0 / 100000 剩余 100000 窗口 None
+```
+
+#### HTTP 用法
+
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s localhost:8000/model/quota -H "authorization: Bearer $TOKEN"
+# => {"subject":"alice","routes":["smart","premium"],
+#     "limits":[{"name":"daily","used":40,"limit":10000,"remaining":9960,
+#                "window_seconds":86400,"exhausted":false},
+#               {"name":"lifetime","used":40,"limit":100000,"remaining":99960,
+#                "window_seconds":null,"exhausted":false}]}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `token` | `string` | 否 | 留空用试验台登录态；配额按 token 里的 sub 分账<br>例：`"（留空，用登录态）"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `subject` | `string` | 否 | 配额归属的主体 |
+| `routes` | `array<string>` | 否 | 当前可用的路由名 |
+| `limits` | `array<QuotaLimitState>` | 否 | 各档限额；window_seconds 为 null 表示累计口径 |
+| `limits[].exhausted` | `boolean` | 否 | 已用是否达到上限；为 true 时下一次调用会被拒 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `HTTP_401` | 未携带凭证 | 清掉登录态后运行 |
+
+相关：`model.invoke`、`model.stream`
+
+<a id="modelsse"></a>
+
+### 模型调用（真 SSE）
+
+- 标识：`model.sse`
+- 状态：**可用**
+
+**是什么。** 经 ModelGateway 发起流式调用，并把 Provider 的每一片**即刻**推给客户端（`text/event-stream`）。帧类型三种：`chunk` / `done` / `error`，每帧到达时刻就是时间轴上的时刻。
+
+**解决什么。** 聚合返回看着够用，但它把两个问题藏起来了。其一，**首字延迟**：用户要等整段生成完才看到第一个字，感知上是「卡住了」。其二，**中断的代价**：客户端想停时，服务端往往已经算完并结算了用量——聚合端点做不到「停在半路」。真 SSE 让这两件事都变成可观测的：首帧何时到、中止发生在第几帧。
+
+**不做什么。** 不做断线续推（`Last-Event-ID` 重放）——那需要事件持久化，属于事件网关（Q-13）；不做多路复用（一个 HTTP 连接只跑一个流）；不在流中做内容安全过滤（过滤需要完整文本，与流式天然冲突）。
+
+#### SDK 用法
+
+```python
+# 服务端就是「拿一个异步生成器喂给 Response.stream_response」，
+# 剩下的事（分块 + flush）由 ASGI 层与宿主负责，SDK 不再包一层。
+import asyncio
+
+from apexpilot.adapters.http import Response
+
+
+async def events():
+    for index, piece in enumerate(["你", "好", "呀"]):
+        yield f'event: chunk\ndata: {{"index": {index}, "text": "{piece}"}}\n\n'.encode()
+    yield b'event: done\ndata: {"chunks": 3}\n\n'
+
+
+async def main() -> None:
+    response = Response.stream_response(
+        events(),
+        headers={
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache",
+            # 反代默认会 buffer，不写这一行流会被攒成一坨
+            "x-accel-buffering": "no",
+        },
+    )
+    assert response.stream is not None
+    async for chunk in response.stream:
+        print(chunk.decode().split("\n")[0])
+
+
+asyncio.run(main())
+# event: chunk
+# event: chunk
+# event: chunk
+# event: done
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+# -N 关掉 curl 自己的输出缓冲，否则你看不出「一片一片到」
+curl -sN -X POST localhost:8000/model/stream/sse \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"model":"smart","message":"数三个数","delay_ms":200}'
+# event: chunk                        ← 约 0ms
+# data: {"index":0,"text":"[demo/"}
+#
+# event: chunk                        ← 约 200ms
+# data: {"index":1,"text":"smart]"}
+# ...
+# event: done                         ← 约 800ms
+# data: {"model":"smart","text":"[demo/smart] 收到：数三个数","chunks":4,
+#        "usage":{"input_tokens":12,"output_tokens":8,"total_tokens":20}}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `model` | `string` | 否 | 路由名。与 invoke 相同，走同一套路由与配额判定<br>例：`"smart"` |
+| `message` | `string` | 是 | 用户输入<br>例：`"数三个数"` |
+| `delay_ms` | `integer` | 否 | 每片之间的服务端停顿（0..2000），只服务演示；生产里这个间隔由模型速度决定<br>例：`200` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `frames` | `array<object>` | 否 | 收到的全部帧，含 event 名、data 与到达时刻 at |
+| `gap_ms` | `integer` | 否 | 首帧与末帧的到达间隔。**大于零才是真推流**——攒完再写时它约等于 0 |
+| `event` | `string` | 否 | chunk（增量文本）/ done（收尾与用量）/ error（头已发出后的失败） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `HTTP_400` | message 为空（在发头之前就拒绝，所以还能返回正常状态码） | 把 message 留空后运行 |
+| `HTTP_401` | 未携带凭证 | 清掉试验台登录态后运行 |
+| `stream_error` | 流中途出错（此时 HTTP 头已发出，只能用事件告知） | 服务端 Provider 在产流过程中抛错 |
+
+相关：`model.stream`、`model.invoke`
+
+<a id="modelstream"></a>
+
+### 模型调用（流式）
+
+- 标识：`model.stream`
+- 状态：**可用**
+
+**是什么。** 经 ModelGateway 发起流式调用，逐片拿到增量文本；网关在流结束、调用方中断、provider 抛错三种退出路径上都结算用量。
+
+**解决什么。** 流式最容易被记漏账——调用方点了「停止」就走了，token 却已经花掉。网关用 try/finally 覆盖全部三条退出路径，账本与拦截用的是同一个数，配额才不会被「故意中断」刷穿。
+
+**不做什么。** 本端点**不推流**：它回的是聚合结果（`chunks` 数组），适合脚本断言与回归。要边收边处理请用 `model.sse`（`POST /model/stream/sse`）——两条路共用同一个 `ModelGateway.astream`，路由/配额/结算完全一致，只差传输形状。不做断线续推（`Last-Event-ID` 重放），那属于事件网关（Q-13）。
+
+#### SDK 用法
+
+```python
+import asyncio
+
+from apexpilot.agentkit.message import Message
+from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, Usage
+from apexpilot.gateway.model import ModelGateway, ModelRoute
+from apexpilot.kernel.policy import Principal
+
+
+class PiecesProvider(BaseModelProvider):
+    @property
+    def model_id(self) -> str:
+        return "demo/pieces"
+
+    async def _astream(self, messages, *, tools, **options):
+        for index, piece in enumerate(["你", "好", "呀"]):
+            last = index == 2
+            yield ModelChunk(
+                delta_text=piece,
+                usage=Usage(input_tokens=4, output_tokens=3) if last else None,
+                finish_reason="stop" if last else None,
+            )
+
+
+gateway = ModelGateway([ModelRoute("smart", PiecesProvider())])
+principal = Principal(subject_id="alice", scopes=frozenset({"model:invoke"}))
+
+
+async def main() -> None:
+    stream = gateway.astream(principal, "smart", [Message.user("打个招呼")])
+    async for chunk in stream:
+        print(chunk.delta_text, end="", flush=True)   # 你好呀
+    print()
+
+
+asyncio.run(main())
+```
+
+#### HTTP 用法
+
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST localhost:8000/model/stream \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"model":"smart","message":"数三个数"}'
+# => {"chunks":["[demo/","smart]"," 收到：数","三个数"],"text":"...",
+#     "streamed":false,"sse_endpoint":"/model/stream/sse"}
+
+# streamed=false 表示「本端点返回聚合体」，不再表示「宿主做不到流式」；
+# 真推流看 model.sse（curl -N 能看到一片一片到）
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `model` | `string` | 否 | 路由名。与 invoke 相同，走同一套路由与配额判定<br>例：`"smart"` |
+| `message` | `string` | 是 | 用户输入<br>例：`"数三个数"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `chunks` | `array<string>` | 否 | 各片增量文本 |
+| `text` | `string` | 否 | 拼接后的完整文本 |
+| `usage.total_tokens` | `integer` | 否 | 来自最后一片的非空 usage；全程没有则为 0 |
+| `streamed` | `boolean` | 否 | 聚合端点恒为 false——它表示「本端点返回聚合体」，不代表宿主做不到流式。真流式见 model.sse |
+| `sse_endpoint` | `string` | 否 | 真 SSE 端点路径（`/model/stream/sse`） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `HTTP_404` | 路由名不存在 | 把 model 改成 nope 后运行 |
+| `HTTP_403` | 缺少该路由要求的 scope | 把 model 改成 premium |
+| `HTTP_429` | 超出配额 | 配额用尽后运行 |
+
+相关：`model.invoke`、`model.quota`
+
+<a id="modelanthropic"></a>
+
+### Anthropic Messages 协议适配器
+
+- 标识：`model.anthropic`
+- 状态：**灰度**
+
+**是什么。** 内置一份零依赖的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。
+
+**解决什么。** 它不能靠 `base_url` 复用 OpenAI 适配器，因为四处结构不同且每处都有坑：`system` 是顶层字段（塞进 messages 直接 400）；SSE 是 `message_start` / `content_block_delta` 这类命名事件；工具声明叫 `input_schema`、参数叫 `input`；**同一轮的多个 `tool_result` 必须合并进同一条 user 消息**。最后一条最阴——它不报错，只是模型开始胡答。
+
+**不做什么。** 不绑定任何厂商（端点 / 模型 / 凭证 / 计量归属全由宿主传）；不做重试（归上层 engine）；不假装支持多模态（图片块被丢弃，`supports_vision` 保持 False）；不实现 prompt caching / batch / 文件上传这些 Messages 之外的能力。
+
+#### SDK 用法
+
+```python
+import asyncio
+import os
+
+from apexpilot.agentkit import Agent
+from apexpilot.agentkit.message import Message
+from apexpilot.providers import AnthropicProvider
+
+provider = AnthropicProvider(
+    api_key=os.environ["ANTHROPIC_API_KEY"],
+    model="claude-3-5-sonnet-latest",
+    max_tokens=1024,        # 这个协议必填，不传直接 400
+    vendor="anthropic",     # → model_id: anthropic:claude-3-5-sonnet-latest
+)
+
+agent = Agent(name="q", instructions="用一句话回答用户。", model=provider)
+result = asyncio.run(agent.run([Message.user("你好")]))
+print(result.message.text, result.usage.total_tokens)
+
+# 走网关（配额/计费）：model=gateway.provider_for(principal, "smart")
+```
+
+#### HTTP 用法
+
+```bash
+curl -s localhost:8000/model/anthropic/probe \
+  -H 'content-type: application/json' \
+  -d '{"model":"claude-3-5-sonnet-latest","vendor":"acme","max_tokens":1024}'
+# => {"model_id":"acme:claude-3-5-sonnet-latest","max_tokens":1024,
+#     "capabilities":{"supports_tools":true,"supports_streaming":true,...},
+#     "configured":false,"note":"装配自检：未发真实请求"}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `model` | `string` | 否 | 发给端点的 model 字段<br>例：`"claude-3-5-sonnet-latest"` |
+| `base_url` | `string` | 否 | 端点根地址；适配器会拼成 {base_url}/v1/messages<br>例：`"https://api.anthropic.com"` |
+| `vendor` | `string` | 否 | 只影响 model_id 前缀与计量归属<br>例：`"anthropic"` |
+| `max_tokens` | `integer` | 否 | 这个协议必填；构造期定默认值，单次可覆盖<br>例：`"1024"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `model_id` | `string` | 否 | 形如 <vendor>:<model> |
+| `max_tokens` | `integer` | 否 | 实际会发给端点的上限 |
+| `capabilities.supports_tools` | `boolean` | 否 | 协议支持工具调用 |
+| `configured` | `boolean` | 否 | 环境里有没有 ANTHROPIC_API_KEY；只影响能否真调用 |
+| `note` | `string` | 否 | 明确写出这是装配自检、未发真实请求 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `HTTP_400` | model 为空 | 把 model 改成空格后运行 |
+| `HTTP_400` | max_tokens 非正整数 | 传 max_tokens=0 后运行 |
+
+相关：`model.openai-compat`、`model.invoke`、`agentkit.agent-run`
+
+<a id="modelopenai-compat"></a>
+
+### OpenAI 兼容协议适配器
+
+- 标识：`model.openai-compat`
+- 状态：**灰度**
+
+**是什么。** 内置一份零依赖的 `ModelProvider` 实现，认的是 **OpenAI 兼容协议**（`POST {base_url}/chat/completions`、SSE 分帧、tool_calls 按 index 分片累积、`stream_options.include_usage`）。DeepSeek / 通义 / 月之暗面 / vLLM / Ollama / one-api 对外都是这套，一份实现覆盖一片。
+
+**解决什么。** 宿主自己写适配器的成本不在「发 HTTP 请求」，而在三件反复踩的事上——流式 tool_calls 参数是逐字符分片的；usage 不显式索取就恒为 0（配额统计直接作废）；重试放错层会让一次请求在账本上变成多次消耗。把它们固定一份，比每个宿主各踩一遍划算。
+
+**不做什么。** 不绑定任何厂商（端点 / 模型 / 凭证 / 计量归属全由宿主传，换供应商只改三个参数）；不做重试（重试归上层 engine，适配器自己重试会掩盖真实失败率并放大计费）；不假装支持多模态（图片/音频块被显式丢弃，`supports_vision/audio` 保持 False）；非兼容协议的厂商仍需宿主自己实现 `ModelProvider`。
+
+#### SDK 用法
+
+```python
+import asyncio
+import os
+
+from apexpilot.agentkit import Agent
+from apexpilot.agentkit.message import Message
+from apexpilot.providers import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    api_key=os.environ["DEEPSEEK_API_KEY"],
+    model="deepseek-chat",
+    base_url="https://api.deepseek.com",   # 换成任何兼容端点
+    vendor="deepseek",                     # → model_id: deepseek:deepseek-chat
+)
+print(provider.model_id)                   # deepseek:deepseek-chat
+print(provider.capabilities.supports_tools)  # True
+
+agent = Agent(name="q", instructions="用一句话回答用户。", model=provider)
+result = asyncio.run(agent.run([Message.user("你好")]))
+print(result.message.text, result.usage.total_tokens)
+
+# 想连网关（配额/计费）就再包一层：model=gateway.provider_for(principal, "smart")
+```
+
+#### HTTP 用法
+
+```bash
+curl -s localhost:8000/model/openai-compat/probe \
+  -H 'content-type: application/json' \
+  -d '{"model":"deepseek-chat","base_url":"https://api.deepseek.com","vendor":"deepseek"}'
+# => {"model_id":"deepseek:deepseek-chat","vendor":"deepseek",
+#     "capabilities":{"supports_tools":true,"supports_streaming":true,...},
+#     "configured":false,"note":"装配自检：未发真实请求（demo 没有供应商凭证）"}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `model` | `string` | 否 | 发给端点的 model 字段<br>例：`"deepseek-chat"` |
+| `base_url` | `string` | 否 | 兼容端点根地址；适配器会拼成 {base_url}/chat/completions<br>例：`"https://api.deepseek.com"` |
+| `vendor` | `string` | 否 | 只影响 model_id 前缀与计量归属，不参与请求<br>例：`"deepseek"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `model_id` | `string` | 否 | 形如 <vendor>:<model>；默认 vendor 是 openai-compat（适配器不知道对面是谁就如实报） |
+| `capabilities.supports_tools` | `boolean` | 否 | 协议支持工具调用；真能否用取决于具体端点 |
+| `capabilities.supports_vision` | `boolean` | 否 | 恒为 false —— 适配器会丢弃图片块，不假装支持多模态 |
+| `configured` | `boolean` | 否 | 环境里有没有 OPENAI_API_KEY；只影响「能不能真调用」，不影响装配 |
+| `note` | `string` | 否 | 明确写出这是装配自检、未发真实请求 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `HTTP_400` | model 为空 | 把 model 改成空格后运行 |
+| `HTTP_400` | base_url 非法 | 传一个不含 scheme 的地址（如 api.deepseek.com） |
+
+相关：`model.invoke`、`agentkit.agent-run`、`model.provider`

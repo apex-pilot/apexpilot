@@ -34,6 +34,8 @@ from ...gateway.model.errors import (
     ModelScopeForbiddenError,
     QuotaExceededError,
 )
+from ...gateway.openapi.registry import OpenAPIError
+from ...gateway.tenant.errors import TenantError
 from .middleware import PRINCIPAL_KEY, LayerMiddleware, MiddlewareChain
 from .router import Router
 from .types import Request, Response
@@ -52,7 +54,15 @@ _log = logging.getLogger("apexpilot.adapters.http")
 class ApexHttpApp:
     """ASGI 应用。构造后可直接 ``await app(scope, receive, send)``。"""
 
-    __slots__ = ("_auth", "_error_mapper", "_max_body", "_public", "_router", "_state")
+    __slots__ = (
+        "_auth",
+        "_error_mapper",
+        "_max_body",
+        "_public",
+        "_router",
+        "_state",
+        "_websocket",
+    )
 
     def __init__(
         self,
@@ -63,6 +73,7 @@ class ApexHttpApp:
         max_body_bytes: int = 1_000_000,
         state: Any = None,
         error_mapper: Callable[[BaseException], Response] | None = None,
+        websocket: Any = None,
     ) -> None:
         if max_body_bytes < 1:
             raise ValueError(f"max_body_bytes 至少为 1，当前为 {max_body_bytes!r}")
@@ -72,13 +83,22 @@ class ApexHttpApp:
         self._max_body = max_body_bytes
         self._state = state
         self._error_mapper = error_mapper if error_mapper is not None else map_error
+        #: websocket 应用（``WebSocketApp``）。不传就是旧行为：收到 ws scope 直接报错，
+        #: 而不是静默挂住——「能连上但永远没响应」比明确拒绝难排查得多。
+        self._websocket = websocket
 
     # ----------------------------------------------------------------- ASGI
     async def __call__(
         self, scope: dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]
     ) -> None:
-        if scope.get("type") != "http":
-            raise RuntimeError(f"只处理 http，收到 {scope.get('type')!r}")
+        scope_type = scope.get("type")
+        if scope_type == "websocket":
+            if self._websocket is None:
+                raise RuntimeError("只处理 http，收到 'websocket'（需要 websocket= 参数）")
+            await self._websocket(scope, receive, send)
+            return
+        if scope_type != "http":
+            raise RuntimeError(f"只处理 http，收到 {scope_type!r}")
 
         request_id = uuid.uuid4().hex[:_REQUEST_ID_LEN]
         method = str(scope.get("method", "GET")).upper()
@@ -190,6 +210,10 @@ def map_error(exc: BaseException) -> Response:
             str(exc),
             headers={"retry-after": f"{exc.retry_after:.2f}"},
         )
+    if isinstance(exc, TenantError):
+        return Response.error(exc.status, exc.code, str(exc))
+    if isinstance(exc, OpenAPIError):
+        return Response.error(400, exc.code, str(exc))
     if isinstance(exc, ModelRouteNotFoundError):
         return Response.error(404, "model_not_found", str(exc))
     if isinstance(exc, ModelScopeForbiddenError):

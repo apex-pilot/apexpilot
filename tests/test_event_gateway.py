@@ -83,8 +83,7 @@ def _request(
         "path": path,
         "query_string": query.encode("latin-1"),
         "headers": [
-            (k.lower().encode("latin-1"), v.encode("latin-1"))
-            for k, v in (headers or {}).items()
+            (k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or {}).items()
         ],
     }
     sent: list[dict[str, Any]] = []
@@ -102,9 +101,7 @@ def _request(
     except (TimeoutError, asyncio.TimeoutError):
         pass
     start = next(m for m in sent if m["type"] == "http.response.start")
-    response_headers = {
-        k.decode("latin-1"): v.decode("latin-1") for k, v in start["headers"]
-    }
+    response_headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in start["headers"]}
     return start["status"], response_headers, sent
 
 

@@ -290,9 +290,7 @@ def test_timeout_has_its_own_prefix() -> None:
 
 
 def test_network_error_has_its_own_prefix() -> None:
-    bridge = make_bridge(
-        FakeTransport(BridgeNetworkError("连不上")), policy=policy(max_retries=0)
-    )
+    bridge = make_bridge(FakeTransport(BridgeNetworkError("连不上")), policy=policy(max_retries=0))
     bridge.register(customer_spec())
 
     with pytest.raises(BridgeNetworkError, match="network:"):

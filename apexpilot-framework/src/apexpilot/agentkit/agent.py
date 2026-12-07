@@ -26,8 +26,10 @@ from types import MappingProxyType
 from typing import Any, AsyncIterator, Iterable, Mapping, Optional, Sequence
 
 from .compress import SummaryCache, compress_history
+from .memory import trim_history
 from .message import Message, Role, ToolCall
 from .model import ModelCapabilityError, ModelProvider, Usage
+from .prompt import system_message
 from .sandbox import Sandbox, SandboxError
 from .tool import ToolResult, ToolSpec
 
@@ -152,23 +154,12 @@ def _text_of(value: Any) -> str:
 
 
 def _trim(history: list[Message], limit: Optional[int]) -> tuple[Message, ...]:
-    """按窗口截断历史，且**绝不留下孤立的 tool 消息**。
+    """按窗口截断历史（规则见 :mod:`apexpilot.agentkit.memory`）。
 
-    截断后第一条若是 ``role=tool``，它对应的 assistant 工具调用已不在窗口里：多数
-    模型的 API 会直接拒绝（``tool_call_id`` 找不到调用），或者把结果误读成新输入。
+    实现已下沉到 ``memory`` 子包：截断规则与「绝不留下孤立 tool 消息」这条约束
+    是对话记忆的核心语义，不该只活在 Agent 的私有函数里。
     """
-    if limit is None or limit <= 0 or len(history) <= limit:
-        return tuple(history)
-    window = list(history[-limit:])
-    while window and window[0].role is Role.TOOL:
-        window.pop(0)
-    if window:
-        return tuple(window)
-    # 窗口小到只剩工具结果：退化为最后一条非 tool 消息，至少让模型有话可接
-    for message in reversed(history):
-        if message.role is not Role.TOOL:
-            return (message,)
-    return ()
+    return trim_history(history, limit)
 
 
 # ------------------------------------------------------------------------ 主体
@@ -393,7 +384,7 @@ class Agent:
         return _trim(list(messages), self.memory.max_history_messages)
 
     def _system_message(self) -> Message:
-        return Message.system(self.instructions, name=self.name)
+        return system_message(self.instructions, name=self.name)
 
     def _normalize_input(self, messages: Iterable[Any]) -> tuple[Message, ...]:
         items: list[Message] = []

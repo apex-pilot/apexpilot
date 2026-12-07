@@ -294,9 +294,7 @@ def test_not_yet_expired_stays_pending() -> None:
     open_interrupt(ips)
     service.open("ap_1", ApprovalPolicy(timeout_seconds=60), now=BASE)
 
-    assert service.get("ap_1", now=BASE + timedelta(seconds=30)).status is (
-        InterruptStatus.PENDING
-    )
+    assert service.get("ap_1", now=BASE + timedelta(seconds=30)).status is (InterruptStatus.PENDING)
     assert service.sweep_expired(now=BASE + timedelta(seconds=30)) == ()
 
 

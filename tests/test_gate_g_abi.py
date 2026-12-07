@@ -108,9 +108,7 @@ def test_abi_rejection_leaves_no_trace() -> None:
     assert loader.loaded_ids == ()
 
 
-def test_fixing_only_the_plugin_abi_makes_it_load(
-    tmp_path: Any, monkeypatch: Any
-) -> None:
+def test_fixing_only_the_plugin_abi_makes_it_load(tmp_path: Any, monkeypatch: Any) -> None:
     """从红到绿：同一个插件只改 abi，宿主一行不动。
 
     这是 G-ABI 的合格线——如果修好插件还得改宿主，那这条门禁等于没通过。

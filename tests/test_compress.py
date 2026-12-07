@@ -252,9 +252,7 @@ async def test_agent_puts_summary_into_context() -> None:
     assert model.calls == 2, "一次摘要 + 一次主调用"
     main_prompt = model.received[1]
     assert any(
-        SUMMARY_PREFIX in (block.text or "")
-        for message in main_prompt
-        for block in message.content
+        SUMMARY_PREFIX in (block.text or "") for message in main_prompt for block in message.content
     ), "摘要没有进到模型上下文里"
     assert main_prompt[0].role is Role.SYSTEM
 

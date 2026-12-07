@@ -127,6 +127,15 @@ class PendingInterrupt:
     resolved_at: str | None = None
     resolved_by: str | None = None
     reason: str = ""
+    resumed_at: str | None = None
+    """
+    这条审批被**消费**的时间。
+
+    与 ``resolved_at`` 是两件事：``resolved_at`` 是「人做了决定」，``resumed_at``
+    是「这个决定被执行了」。批准不等于执行——同一个批准只能执行一次，
+    否则副作用会重复。设置它也叫「认领」，用条件更新完成，两个执行者抢同一条
+    审批时只有一个能成功。
+    """
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "approval_id", _require_text(self.approval_id, "approval_id"))
@@ -145,6 +154,17 @@ class PendingInterrupt:
     @property
     def is_terminal(self) -> bool:
         return self.status.is_terminal
+
+    @property
+    def is_consumed(self) -> bool:
+        """审批是否已被某个执行者消费。"""
+        return self.resumed_at is not None
+
+    def consumed(self, *, at: str | None = None) -> PendingInterrupt:
+        """返回「已消费」后的新记录（不改自身，便于存储层原子替换）。"""
+        if self.is_consumed:
+            raise ValueError(f"审批 {self.approval_id!r} 已在 {self.resumed_at} 被消费")
+        return replace(self, resumed_at=at or utc_now())
 
     def resolved(self, status: InterruptStatus, *, by: str, reason: str = "") -> PendingInterrupt:
         """返回状态跃迁后的新记录（不改自身，便于存储层原子替换）。"""

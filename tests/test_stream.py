@@ -91,9 +91,7 @@ def collect(handle) -> list[StreamEvent]:  # noqa: ANN001 - 测试辅助
 
 # ------------------------------------------------------------------ 1 事件顺序
 def test_linear_run_emits_paired_events() -> None:
-    engine, store, _cps, _ips = make(
-        {"a": lambda cfg, st: {"x": 1}, "b": lambda cfg, st: {"y": 2}}
-    )
+    engine, store, _cps, _ips = make({"a": lambda cfg, st: {"x": 1}, "b": lambda cfg, st: {"y": 2}})
     events = collect(start(engine, {}, store=store))
 
     assert [e.type for e in events] == [
@@ -167,9 +165,7 @@ def test_node_error_event_keeps_original_semantics() -> None:
 
 # ------------------------------------------------------------------ 5 续推不重复
 def test_resume_from_last_event_id_does_not_repeat() -> None:
-    engine, store, _cps, _ips = make(
-        {"a": lambda cfg, st: {"x": 1}, "b": lambda cfg, st: {"y": 2}}
-    )
+    engine, store, _cps, _ips = make({"a": lambda cfg, st: {"x": 1}, "b": lambda cfg, st: {"y": 2}})
     handle = start(engine, {}, store=store)
     handle.result(5)
 
@@ -209,9 +205,7 @@ def test_events_produced_while_disconnected_are_not_lost() -> None:
 
 # ------------------------------------------------------------------ 7 一致性对账
 def test_node_start_version_is_persisted_with_matching_offset() -> None:
-    engine, store, cps, _ips = make(
-        {"a": lambda cfg, st: {"x": 1}, "b": lambda cfg, st: {"y": 2}}
-    )
+    engine, store, cps, _ips = make({"a": lambda cfg, st: {"x": 1}, "b": lambda cfg, st: {"y": 2}})
     handle = start(engine, {}, store=store)
     handle.result(5)
 

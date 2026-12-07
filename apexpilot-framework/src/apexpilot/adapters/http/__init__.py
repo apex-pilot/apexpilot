@@ -42,9 +42,35 @@ from .middleware import (
 )
 from .router import Route, Router
 from .types import Request, Response
+from .websocket import (
+    CLOSE_INTERNAL_ERROR,
+    CLOSE_MESSAGE_TOO_BIG,
+    CLOSE_NORMAL,
+    CLOSE_POLICY_VIOLATION,
+    FrameReader,
+    WebSocket,
+    WebSocketApp,
+    WebSocketDisconnected,
+    WebSocketError,
+    WebSocketRouter,
+    accept_key,
+    decode_frame,
+    encode_frame,
+)
 
 __all__ = (
+    "CLOSE_INTERNAL_ERROR",
+    "CLOSE_MESSAGE_TOO_BIG",
+    "CLOSE_NORMAL",
+    "CLOSE_POLICY_VIOLATION",
     "LAYER_ORDER",
+    "FrameReader",
+    "WebSocket",
+    "WebSocketApp",
+    "WebSocketDisconnected",
+    "WebSocketError",
+    "WebSocketRouter",
+    "accept_key",
     "ApexHttpApp",
     "AuditMiddleware",
     "CORSMiddleware",
@@ -64,6 +90,8 @@ __all__ = (
     "UnifiedResponseMiddleware",
     "build_default_chain",
     "create_asgi_app",
+    "decode_frame",
+    "encode_frame",
     "execution_order",
     "map_error",
 )

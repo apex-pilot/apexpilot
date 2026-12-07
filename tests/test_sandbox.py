@@ -317,16 +317,12 @@ async def test_agent_uses_injected_sandbox() -> None:
 
 async def test_agent_defaults_to_no_sandbox() -> None:
     """不传 sandbox = 旧行为。假装默认有隔离比没有隔离更危险。"""
-    agent = Agent(
-        name="plain", instructions="你是助手", model=_Script(), tools=(TOOLS["add"],)
-    )
+    agent = Agent(name="plain", instructions="你是助手", model=_Script(), tools=(TOOLS["add"],))
     assert agent.sandbox is None
 
 
 async def test_mcp_tools_call_uses_injected_sandbox() -> None:
-    ctx = AppContext(
-        app_id="sandbox-test", settings=Settings(app_name="sandbox").validate()
-    )
+    ctx = AppContext(app_id="sandbox-test", settings=Settings(app_name="sandbox").validate())
     register_tools(ctx.tool_registry, (TOOLS["add"],))
     ctx.modules.register(
         ModuleManifest(
@@ -364,9 +360,7 @@ async def test_mcp_surfaces_sandbox_refusal_as_is_error() -> None:
         """闭包。"""
         return {"ok": True}
 
-    ctx = AppContext(
-        app_id="sandbox-test", settings=Settings(app_name="sandbox").validate()
-    )
+    ctx = AppContext(app_id="sandbox-test", settings=Settings(app_name="sandbox").validate())
     register_tools(ctx.tool_registry, (closure,))
     ctx.modules.register(
         ModuleManifest(

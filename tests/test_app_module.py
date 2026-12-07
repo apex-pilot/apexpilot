@@ -230,10 +230,16 @@ def test_router_decides_the_branch() -> None:
         id="g",
         nodes=(
             node("start", "short", output_key="seed"),
-            NodeSpec(id="short_path", type=AGENT_NODE_TYPE,
-                     config={"agent": "short", "input_key": "in", "output_key": "out"}),
-            NodeSpec(id="long_path", type=AGENT_NODE_TYPE,
-                     config={"agent": "long", "input_key": "in", "output_key": "out"}),
+            NodeSpec(
+                id="short_path",
+                type=AGENT_NODE_TYPE,
+                config={"agent": "short", "input_key": "in", "output_key": "out"},
+            ),
+            NodeSpec(
+                id="long_path",
+                type=AGENT_NODE_TYPE,
+                config={"agent": "long", "input_key": "in", "output_key": "out"},
+            ),
         ),
         edges=(
             EdgeSpec(source="start", target="short_path", router="pick_short"),

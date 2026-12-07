@@ -565,18 +565,14 @@ async def test_rate_limit_rejects_with_retry_metadata() -> None:
 # ================================================================== QuotaMeter
 async def test_quota_meter_blocks_after_quota_exhausted() -> None:
     meter = Meter(max_events=10)
-    chain = MiddlewareChain(
-        _json_app(), [QuotaMeterMiddleware(meter, Quota(max_calls=2))]
-    )
+    chain = MiddlewareChain(_json_app(), [QuotaMeterMiddleware(meter, Quota(max_calls=2))])
     statuses = [(await _call(chain)).status for _ in range(3)]
     assert statuses == [200, 200, 429]
 
 
 async def test_quota_meter_records_one_call_per_request() -> None:
     meter = Meter(max_events=10)
-    chain = MiddlewareChain(
-        _json_app(), [QuotaMeterMiddleware(meter, Quota(max_calls=10))]
-    )
+    chain = MiddlewareChain(_json_app(), [QuotaMeterMiddleware(meter, Quota(max_calls=10))])
     await _call(chain)
     await _call(chain)
     assert len(meter.history()) == 2
@@ -719,9 +715,7 @@ async def test_unified_leaves_204_alone() -> None:
 
 async def test_unified_respects_path_scope() -> None:
     """统一响应是对外契约：只包被显式点名的路径。"""
-    chain = MiddlewareChain(
-        _json_app({"a": 1}), [UnifiedResponseMiddleware(paths={"/wrapped"})]
-    )
+    chain = MiddlewareChain(_json_app({"a": 1}), [UnifiedResponseMiddleware(paths={"/wrapped"})])
     wrapped = await _call(chain, path="/wrapped")
     untouched = await _call(chain, path="/legacy")
     assert wrapped.json()["code"] == 0
@@ -905,9 +899,7 @@ async def test_build_default_chain_wires_requested_layers() -> None:
 async def test_build_default_chain_can_omit_optional_layers() -> None:
     from apexpilot.adapters.http import build_default_chain
 
-    chain = build_default_chain(
-        _json_app(), idempotency=False, unified=False, audit=False
-    )
+    chain = build_default_chain(_json_app(), idempotency=False, unified=False, audit=False)
     assert chain.layers() == (Layer.TRACE_CONTEXT, Layer.TENANT_CONTEXT)
 
 

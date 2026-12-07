@@ -160,9 +160,7 @@ def test_rolled_back_plugin_does_not_leave_hidden_tools() -> None:
     app = _app()
     app.ctx.tool_registry.register("module:fixture_good.echo", lambda **_: "内置")
     snapshot = app.ctx.tool_registry.snapshot()
-    app.ctx.tool_registry.register(
-        "module:fixture_good.echo", lambda **_: "插件", override=True
-    )
+    app.ctx.tool_registry.register("module:fixture_good.echo", lambda **_: "插件", override=True)
     assert app.ctx.tool_registry.hidden("module:fixture_good.echo") is not None
 
     app.ctx.tool_registry.restore(snapshot)

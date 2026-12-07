@@ -13,6 +13,12 @@ sdk/
 │       ├── gateway/         #    接入层
 │       ├── adapters/        #    可替换实现
 │       └── modules/         #    能力模块
+├── docs/                    # ④ SDK 文档：quickstart + tutorial 01-17 + 生成物
+│   ├── README.md            #    能力总览（生成）
+│   ├── 能力清单.md          #    能力矩阵（生成，coverage.mjs）
+│   ├── api/                 #    每模块一页（生成，gen-docs.mjs）
+│   ├── tutorial/            #    17 章系统主线（手写）
+│   └── quickstart.md        #    上手路径（手写）
 ├── tests/                   # ② 全部测试（22 文件 / 5232 行）
 ├── scripts/                 # ② 门禁：ci.sh + smoke_install.py
 ├── archive/                 # ③ 可移除区，整体删除无影响
@@ -30,6 +36,7 @@ sdk/
 | `apexpilot-framework/` | 唯一的发布物：`uv build` 的输入，pip 安装的对象 | 整个项目没了。`src/` 里是全部产品代码 |
 | `tests/` | `ci.sh` 第 2 步。22 个文件 5232 行回归保护，覆盖 kernel 的隔离/ABI/事件语义、agentkit 的 checkpoint fencing、engine 的并发与审批三道校验 | `ci.sh` 第 2 步直接失败退出（pytest 空收集返回码 5）。**更危险的是**：如果有人为了"先通过"把 `testpaths` 改空，那 wheel 构建和第 4 步冒烟**仍然会全绿** —— 门禁看起来过了，实际所有行为验证都消失了。这种"静默变弱"比直接报错难发现得多 |
 | `scripts/` | `ci.sh` 是四步门禁的唯一入口；`smoke_install.py` 是 G-SDK-3 的唯一执行体（洁净环境装 wheel → 建应用 → 一次对话 → 一次工具调用） | 门禁入口消失。wheel 还能构建出来，但**"装出来的包到底能不能用"没有任何人验证** —— 打包漏子包、漏 `py.typed`、依赖漏声明这类问题会一路带到用户手里 |
+| `docs/` | SDK 使用者的全部文档。`api/`、`README.md`、`能力清单.md` 由 `workbench/scripts/` 从 manifest 生成，改 manifest 后重跑 `npm run docs:gen`；`quickstart.md` 与 `tutorial/` 手写，由 `tests/test_docs_snippets.py` 守门 | 生成物仍在别处有一份残留副本，会被 `docs.contract.test.ts` 判为漂移；文档入口从根 README 直接断链 |
 | `archive/` | 一次性验证、选型对比、旧实现留档。当前只有 `spike-t15/` | **无影响**。不进门禁、不进 wheel、无人 import，删完仍是完整可交付状态 |
 | `pyproject.toml` | ruff / pytest 配置锚点（没有 `[project]` 段，不是包） | 工具会从文件所在目录一路向上找配置，落到仓库根 —— 根的 `addopts` 带 `--cov=server.* --cov-fail-under=70`，会误伤；ruff 也会用错规则集 |
 
@@ -75,7 +82,10 @@ lefthook 未装时那个钩子只打印提示并 `exit 0` —— 不跑门禁也
 - `kernel`：`app`、`context`、`settings`、`logging`、`errors`、`module`、`event`、`trace`、`policy`、`graph`、`storage`、`abi`、`scheduler`、`metering`
 - `agentkit`：`message`（多模态消息与带版本序列化）、`tool`（Schema 生成 + 参数校验 + 调用封装）、`model`（适配抽象，流式与非流式一套实现）、`agent`（单 agent 定义 + ReAct 循环 + 预算 + 历史窗口）、`engine`（图执行器 + 事件埋点）、`checkpoint`（检查点持久化 + 审批中断 + fencing token）、`stream`（后台执行体 + 断线续推 + 节点级检查点原子提交）、`approval`（多签策略 + 超时结算 + 驳回回退）
 
-未开始：`agentkit/{prompt,state,graph,memory}` / `gateway` 其余 8 个接入包 / `adapters`。
+未开始：`agentkit/{prompt,state,graph,memory}` 独立包（`engine` 内已有轻量图执行）、`gateway/{ws,permission,tenant,ratelimit,openapi}`、`modules/{plugin,workflow,creative,generation}`。
+
+已落地的 `gateway` 子包：`a2a`、`auth`、`event`、`mcp`、`model`、`tool_bridge`、`jsonrpc`（`auth` 内含限流基础件，独立 `ratelimit` 接入层未做）。
+已落地的 `adapters`：`embedding`、`http`、`memory`、`vector`、`session`、`sqlite`。
 
 `modules`：`schedule`（定时任务管理：任务定义持久化 + 执行记录 + 重启恢复）；`app`（多 agent 编排：`app.agent` 图节点 + `app.supervisor` 动态调度 + `app.planner`/`app.aggregate` 任务分解与汇总 + `app.group` 角色协作，四种编排共用 engine 的检查点/流式/审批）。
 
@@ -101,9 +111,9 @@ lefthook 未装时那个钩子只打印提示并 `exit 0` —— 不跑门禁也
 
 ## 文档
 
-- 上手：`docs/sdk/quickstart.md`
+- 上手：`sdk/docs/quickstart.md`
 - 插件作者自查：`apex contract <插件目录>`（十二项契约检查，全绿才算合规）
-- API 参考：`docs/sdk/api/`，**由 `workbench/features/**/*.yaml` 生成**，不再手写第二份：
+- API 参考：`sdk/docs/api/`，**由 `workbench/features/**/*.yaml` 生成**，不再手写第二份：
 
   ```bash
   cd workbench

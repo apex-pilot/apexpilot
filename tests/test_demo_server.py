@@ -124,9 +124,7 @@ def test_dev_token_carries_tenant_and_scopes() -> None:
         "POST", "/auth/dev-token", body={"sub": "bob", "tenant": "acme", "scopes": ["chat", "read"]}
     )
     token = payload["access_token"]
-    _, _, who = client.request(
-        "GET", "/auth/whoami", headers={"authorization": f"Bearer {token}"}
-    )
+    _, _, who = client.request("GET", "/auth/whoami", headers={"authorization": f"Bearer {token}"})
 
     assert status == 200
     assert who["tenant"] == "acme"
@@ -550,6 +548,7 @@ def test_connector_stats_shape() -> None:
 
 # ---------------------------------------------------------------- 真流式（SSE）
 
+
 def _collect_messages(
     app: Any,
     method: str,
@@ -570,8 +569,7 @@ def _collect_messages(
         "path": path,
         "query_string": b"",
         "headers": [
-            (k.lower().encode("latin-1"), v.encode("latin-1"))
-            for k, v in (headers or {}).items()
+            (k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or {}).items()
         ],
     }
     sent: list[dict[str, Any]] = []
@@ -729,8 +727,7 @@ def _sse_request(
         "path": path,
         "query_string": query.encode("latin-1"),
         "headers": [
-            (k.lower().encode("latin-1"), v.encode("latin-1"))
-            for k, v in (headers or {}).items()
+            (k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or {}).items()
         ],
     }
     sent: list[dict[str, Any]] = []
@@ -749,12 +746,8 @@ def _sse_request(
 
     asyncio.run(run())
     start = next(m for m in sent if m["type"] == "http.response.start")
-    response_headers = {
-        k.decode("latin-1"): v.decode("latin-1") for k, v in start["headers"]
-    }
-    payload = b"".join(
-        m.get("body", b"") for m in sent if m["type"] == "http.response.body"
-    )
+    response_headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in start["headers"]}
+    payload = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
     return start["status"], response_headers, payload
 
 
@@ -1362,9 +1355,7 @@ def test_a2a_needs_chat_scope() -> None:
     client, _ = make_client()
     token = login(client, scopes=["admin"])
 
-    status, _, _ = client.request(
-        "GET", "/a2a/card", headers={"authorization": f"Bearer {token}"}
-    )
+    status, _, _ = client.request("GET", "/a2a/card", headers={"authorization": f"Bearer {token}"})
 
     assert status == 403
 
@@ -1510,9 +1501,7 @@ def test_chat_turn_appends_user_then_assistant() -> None:
 def test_chat_pagination_uses_seq_cursor() -> None:
     client, _ = make_client()
     token = login(client)
-    _, _, created = client.request(
-        "POST", "/chat/conversations", headers=_auth(token), body={}
-    )
+    _, _, created = client.request("POST", "/chat/conversations", headers=_auth(token), body={})
     conversation_id = created["id"]
     for index in range(12):  # 每轮 2 条 → 24 条
         client.request(
@@ -1545,9 +1534,7 @@ def test_chat_foreign_conversation_is_404_not_403() -> None:
     client, _ = make_client()
     alice = login(client, sub="alice")
     bob = login(client, sub="bob")
-    _, _, created = client.request(
-        "POST", "/chat/conversations", headers=_auth(alice), body={}
-    )
+    _, _, created = client.request("POST", "/chat/conversations", headers=_auth(alice), body={})
     conversation_id = created["id"]
 
     status, _, _ = client.request(
@@ -1567,9 +1554,7 @@ def test_chat_foreign_conversation_is_404_not_403() -> None:
 def test_chat_rejects_bad_limit_and_missing_conversation() -> None:
     client, _ = make_client()
     token = login(client)
-    _, _, created = client.request(
-        "POST", "/chat/conversations", headers=_auth(token), body={}
-    )
+    _, _, created = client.request("POST", "/chat/conversations", headers=_auth(token), body={})
     conversation_id = created["id"]
 
     status, _, _ = client.request(
@@ -1740,3 +1725,247 @@ def test_agent_tool_schema_uses_given_inputs() -> None:
     assert status == 200, payload
     assert payload["accepted"] == {"text": "你好", "times": 3}
     assert "times" in payload["rejected"]
+
+
+# ---------------------------------------------------------------- 审批中断：批准只算一次
+def test_agent_resume_runs_approval_once_and_proves_it() -> None:
+    """中断 → 等批 → 恢复 → 再恢复被拒，副作用只发生一次。
+
+    这个端点证明的是三件事，缺一件都等于没验证：
+      ① 没批之前真的没执行
+      ② 批了之后真的执行了（批准人透传）
+      ③ 同一个批准恢复第二次真的被拒（不是「大概率」）
+    """
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/agent/resume",
+        headers={"authorization": f"Bearer {token}"},
+        body={"approver": "alice", "target": "prod.yaml"},
+    )
+
+    assert status == 200
+    assert payload["interrupted"]["status"] == "interrupted"
+    assert payload["interrupted"]["node"] == "gate"
+    assert [item["node_id"] for item in payload["waiting"]] == ["gate"]
+    assert payload["waiting"][0]["status"] == "pending"
+
+    assert payload["resumed"]["status"] == "done"
+    assert payload["resumed"]["committed"] is True
+    assert payload["resumed"]["committed_by"] == "alice"
+
+    assert payload["resume_again"]["rejected"] is True
+    assert payload["resume_again"]["type"] == "AlreadyResumedError"
+    assert payload["side_effects"]["commit_executions"] == 1
+    assert [item["step"] for item in payload["timeline"]] == ["draft", "gate", "commit"]
+
+
+def test_agent_resume_needs_credential() -> None:
+    client, _ = make_client()
+    status, _, _ = client.request("POST", "/agent/resume", body={})
+    assert status in {401, 403}
+
+
+# ---------------------------------------------------------------- 角色协作编排
+def test_app_orchestrate_group_turns_roles_alternate() -> None:
+    """max_turns 是发言次数上限，角色按顺序轮流，且不共享 messages。"""
+    client, _ = make_client()
+    token = login(client)
+
+    status, _, payload = client.request(
+        "POST",
+        "/app/orchestrate",
+        headers={"authorization": f"Bearer {token}"},
+        body={"topic": "把可观测性补齐", "max_turns": 4},
+    )
+
+    assert status == 200
+    assert payload["mode"] == "group"
+    assert payload["participants"] == ["产品", "架构"]
+    assert len(payload["transcript"]) == 4
+    assert payload["transcript"][0].startswith("[产品]")
+    assert payload["transcript"][1].startswith("[架构]")
+    assert payload["transcript"][2].startswith("[产品]")
+    assert "【已有发言】" in payload["transcript"][1]
+
+
+def test_app_orchestrate_rejects_empty_topic() -> None:
+    client, _ = make_client()
+    token = login(client)
+    status, _, payload = client.request(
+        "POST",
+        "/app/orchestrate",
+        headers={"authorization": f"Bearer {token}"},
+        body={"topic": "   "},
+    )
+    assert status == 400
+    assert "topic" in payload["error"]["message"]
+
+
+# -------------------------------------------------- 模型网关 × Agent（provider_for）
+def test_governed_agent_bills_and_hides_vendor_name() -> None:
+    """``/model/governed`` 的证据链：对外报路由名、供应商名不外泄、账本真的涨了。
+
+    只断言「返回了一段文本」证明不了任何事——那和直接调 provider 长得一模一样。
+    真正要看见的是 **账本前后差**：它才是「agent 的模型调用也进了网关」的唯一证据。
+    """
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    _, _, quota = client.request("GET", "/model/quota", headers=headers)
+    before = {item["name"]: item["used"] for item in quota["limits"]}
+
+    status, _, payload = client.request(
+        "POST", "/model/governed", headers=headers, body={"model": "smart", "message": "你好"}
+    )
+
+    assert status == 200, payload
+    assert payload["model"] == "smart"  # 路由名：调用方看到的名字
+    assert payload["vendor_model"] == "demo/smart"  # 供应商名只在装配侧可见
+    assert payload["text"]
+    assert payload["usage"]["total_tokens"] > 0
+
+    daily = next(item for item in payload["ledger"] if item["name"] == "daily")
+    assert daily["delta"] == payload["usage"]["total_tokens"]
+    assert daily["after"] == before["daily"] + daily["delta"]
+
+
+def test_governed_agent_rejects_premium_without_scope() -> None:
+    """缺 scope 时 403 原样回到调用方——不被 agent 当成工具失败吞掉后继续跑。"""
+    client, _ = make_client()
+    token = login(client)  # 默认 scopes 只有 chat，没有 model:premium
+    status, _, _ = client.request(
+        "POST",
+        "/model/governed",
+        headers={"authorization": f"Bearer {token}"},
+        body={"model": "premium", "message": "你好"},
+    )
+    assert status == 403
+
+
+def test_governed_agent_rejects_unknown_route_and_empty_message() -> None:
+    """两条装配期就该拒绝的路径：路由名拼错、消息为空。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, _ = client.request(
+        "POST", "/model/governed", headers=headers, body={"model": "nope", "message": "你好"}
+    )
+    assert status == 404
+
+    status, _, _ = client.request(
+        "POST", "/model/governed", headers=headers, body={"model": "smart", "message": "  "}
+    )
+    assert status == 400
+
+
+# ------------------------------------------- 内置 OpenAI 协议适配器（装配自检）
+def test_openai_compat_probe_reports_assembly_without_network() -> None:
+    """协议适配器的自检端点：验证装配与归属，且**如实说明没发真实请求**。"""
+    client, _ = make_client()
+    token = login(client)
+    status, _, payload = client.request(
+        "POST",
+        "/model/openai-compat/probe",
+        headers={"authorization": f"Bearer {token}"},
+        body={
+            "model": "deepseek-chat",
+            "base_url": "https://api.deepseek.com",
+            "vendor": "deepseek",
+        },
+    )
+
+    assert status == 200, payload
+    assert payload["model_id"] == "deepseek:deepseek-chat"  # vendor 参与计量归属
+    assert payload["capabilities"]["supports_tools"] is True
+    # 不假装多模态：适配器会丢弃图片块，声明 True 会让上层误以为传过去了
+    assert payload["capabilities"]["supports_vision"] is False
+    assert payload["configured"] is False  # demo 环境没有 OPENAI_API_KEY
+    assert "未发真实请求" in payload["note"]
+
+
+def test_openai_compat_probe_rejects_bad_input() -> None:
+    """两条装配期就该拒绝的路径：空 model、没有 scheme 的 base_url。"""
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, _ = client.request(
+        "POST", "/model/openai-compat/probe", headers=headers, body={"model": "  "}
+    )
+    assert status == 400
+
+    status, _, _ = client.request(
+        "POST",
+        "/model/openai-compat/probe",
+        headers=headers,
+        body={"base_url": "api.deepseek.com"},
+    )
+    assert status == 400
+
+
+# ------------------------------------------ 内置 Anthropic 协议适配器（装配自检）
+def test_anthropic_probe_echoes_required_max_tokens() -> None:
+    """max_tokens 是这个协议的必填字段：面板必须看到它真的被带上了。"""
+    client, _ = make_client()
+    token = login(client)
+    status, _, payload = client.request(
+        "POST",
+        "/model/anthropic/probe",
+        headers={"authorization": f"Bearer {token}"},
+        body={"model": "claude-3-5-sonnet-latest", "vendor": "acme", "max_tokens": 1024},
+    )
+
+    assert status == 200, payload
+    assert payload["model_id"] == "acme:claude-3-5-sonnet-latest"
+    assert payload["max_tokens"] == 1024
+    assert payload["capabilities"]["supports_tools"] is True
+    assert payload["capabilities"]["supports_vision"] is False
+    assert payload["configured"] is False  # demo 环境没有 ANTHROPIC_API_KEY
+    assert "未发真实请求" in payload["note"]
+
+
+def test_anthropic_probe_rejects_bad_input() -> None:
+    client, _ = make_client()
+    token = login(client)
+    headers = {"authorization": f"Bearer {token}"}
+
+    status, _, _ = client.request(
+        "POST", "/model/anthropic/probe", headers=headers, body={"model": "  "}
+    )
+    assert status == 400
+
+    status, _, _ = client.request(
+        "POST", "/model/anthropic/probe", headers=headers, body={"max_tokens": 0}
+    )
+    assert status == 400
+
+
+# ------------------------------------------------- MCP 客户端（真跑，不是自检）
+def test_mcp_client_probe_really_calls_stdio_server() -> None:
+    """MCP 客户端探针**真的**起了进程、走完握手与一次 tools/call。
+
+    和两个模型探针的区别值得钉住：``output`` 必须是内联 server 真返回的那句话。
+    如果端点改回「返回固定字符串」也能过，那它就悄悄退化成自检了。
+    """
+    client, _ = make_client()
+    token = login(client)
+    status, _, payload = client.request(
+        "POST",
+        "/mcp/client/probe",
+        headers={"authorization": f"Bearer {token}"},
+        body={"text": "你好 MCP"},
+    )
+
+    assert status == 200, payload
+    assert payload["transport"] == "stdio"
+    assert payload["server"] == "inline-echo"
+    assert payload["tools"] == ["echo"]
+    assert payload["input"] == "你好 MCP"
+    # 真往返的产物：写死字符串给不出这个值
+    assert payload["output"] == "echo: 你好 MCP"
+    assert "真跑" in payload["note"]

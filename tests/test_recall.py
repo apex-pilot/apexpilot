@@ -75,9 +75,9 @@ def test_more_relevant_takes_the_first_slot() -> None:
 
     assert result.hits
     assert result.hits[0].index == 0
-    assert all(
-        result.hits[0].score >= other.score for other in result.hits
-    ), "命中的第一条必须是分最高的"
+    assert all(result.hits[0].score >= other.score for other in result.hits), (
+        "命中的第一条必须是分最高的"
+    )
 
 
 def test_top_k_limits_injections() -> None:

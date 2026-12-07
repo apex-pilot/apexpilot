@@ -230,18 +230,14 @@ def test_shared_requires_declaration() -> None:
 
 def test_shared_with_declaration_ok() -> None:
     """#24"""
-    settings = Settings(
-        app_name="x", isolation="shared", tenant_isolation="app_managed"
-    ).validate()
+    settings = Settings(app_name="x", isolation="shared", tenant_isolation="app_managed").validate()
     assert settings.isolation == "shared"
 
 
 def test_isolated_with_declaration_rejected() -> None:
     """#25：isolated 下租户即 app 本身，声明 tenant_isolation 是矛盾配置。"""
     with pytest.raises(SettingsError) as excinfo:
-        Settings(
-            app_name="x", isolation="isolated", tenant_isolation="app_managed"
-        ).validate()
+        Settings(app_name="x", isolation="isolated", tenant_isolation="app_managed").validate()
     assert "isolated" in str(excinfo.value)
 
 
@@ -344,7 +340,6 @@ def test_no_bare_storage_in_shared_bound_code() -> None:
             for lineno in _storage_attr_accesses(path):
                 offenders.append(f"{relative}:{lineno}")
 
-    assert offenders == [], (
-        "以下位置直接访问了 .storage，绕过了租户隔离封装："
-        + "、".join(offenders)
+    assert offenders == [], "以下位置直接访问了 .storage，绕过了租户隔离封装：" + "、".join(
+        offenders
     )

@@ -12,6 +12,7 @@
 
 from .errors import (
     AlreadyResolvedError,
+    AlreadyResumedError,
     CannotResumeError,
     CheckpointError,
     MissingCheckpointError,
@@ -62,6 +63,7 @@ __all__ = (
     "UnknownApprovalError",
     "UnknownThreadError",
     "AlreadyResolvedError",
+    "AlreadyResumedError",
     "StaleInterruptError",
     "MissingCheckpointError",
     "CannotResumeError",

@@ -100,7 +100,7 @@ def test_second_delivery_is_duplicate_with_first_seen_at() -> None:
 
 def test_same_id_on_another_channel_is_not_duplicate() -> None:
     """#3 键含通道：两家通道各自生成的 id 很可能撞车，不能互相吞掉。"""
-    service = ConnectorService( )
+    service = ConnectorService()
 
     first = service.receive(_inbound(channel="echo"))
     second = service.receive(_inbound(channel="im.feishu"))

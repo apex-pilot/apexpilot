@@ -88,8 +88,7 @@ async def _call(
         "path": path,
         "query_string": b"",
         "headers": [
-            (k.lower().encode("latin-1"), v.encode("latin-1"))
-            for k, v in (headers or {}).items()
+            (k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or {}).items()
         ],
     }
     pending = [{"type": "http.request", "body": body, "more_body": False}]
@@ -114,9 +113,7 @@ def _build(counter: list[int]) -> Any:
                 yield f"data: {index}\n\n".encode()
                 await asyncio.sleep(0.03)
 
-        return Response.stream_response(
-            generate(), headers={"content-type": "text/event-stream"}
-        )
+        return Response.stream_response(generate(), headers={"content-type": "text/event-stream"})
 
     async def order(request):
         counter.append(1)

@@ -15,6 +15,7 @@ import pytest
 
 from apexpilot.agentkit.checkpoint import (
     AlreadyResolvedError,
+    AlreadyResumedError,
     CannotResumeError,
     Checkpoint,
     CheckpointError,
@@ -353,3 +354,48 @@ def test_engine_resume_without_stores_is_rejected() -> None:
 
     with pytest.raises(EngineError, match="没有配置"):
         engine.resume("ap_whatever")
+
+
+# ---------------------------------------------------------------- 审批只能消费一次
+# fencing 挡不住「同一个最新检查点被执行两遍」：那种情况版本号完全合法，
+# 副作用却会发生两遍。下面三条分别锁住存储层、恢复编排层、引擎层。
+
+
+def test_mark_resumed_is_idempotent_only_once() -> None:
+    ips = MemoryInterruptStore()
+    record = PendingInterrupt(approval_id="ap_1", thread_id="t1", checkpoint_version=1, node_id="n")
+    ips.create(record)
+
+    claimed = ips.mark_resumed("ap_1")
+
+    assert claimed.is_consumed
+    assert ips.get("ap_1").resumed_at == claimed.resumed_at
+    # 第二次认领必须失败，否则两个执行者会各跑一遍
+    with pytest.raises(AlreadyResumedError):
+        ips.mark_resumed("ap_1")
+
+
+def test_plan_resume_rejects_consumed_approval() -> None:
+    cps, ips = MemoryCheckpointStore(), MemoryInterruptStore()
+    cps.save(checkpoint())
+    record = PendingInterrupt(approval_id="ap_1", thread_id="t1", checkpoint_version=1, node_id="n")
+    ips.create(record)
+    ips.resolve("ap_1", InterruptStatus.APPROVED, by="alice")
+    ips.mark_resumed("ap_1")
+
+    # 状态是 approved、检查点也是最新——前三条校验全过，只有「已消费」这条能挡住
+    with pytest.raises(AlreadyResumedError):
+        plan_resume(cps, ips, "ap_1")
+
+
+def test_engine_resume_runs_side_effect_only_once() -> None:
+    """同一审批恢复两次：第二次被拒，副作用计数仍是 1。"""
+    cps, ips = MemoryCheckpointStore(), MemoryInterruptStore()
+    engine = _engine(cps, ips)
+    first = engine.run()
+    ips.resolve(first.approval_id, InterruptStatus.APPROVED, by="alice")
+
+    engine.resume(first.approval_id)
+
+    with pytest.raises(AlreadyResumedError):
+        engine.resume(first.approval_id)

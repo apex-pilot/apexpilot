@@ -1,0 +1,310 @@
+"""OpenAI 兼容协议的适配器 —— **零第三方依赖**。
+
+它适配的是**协议**，不是某一家供应商：``POST {base_url}/chat/completions``、SSE 分帧、
+``tool_calls`` 按 index 分片累积、``stream_options.include_usage``。DeepSeek / 通义 /
+月之暗面 / vLLM / Ollama / one-api 对外都是这套，所以一份实现覆盖一片。
+
+这也解释了它为什么能进核心包而不违背 ``agentkit/agent-run`` 的 notDoing
+（「不内置任何具体供应商」）：**供应商由宿主的 ``base_url`` + ``model`` + ``api_key``
+决定**，本模块只认协议。核心 ``dependencies = []`` 也不动 —— HTTP 用标准库
+``urllib``，阻塞读取放在线程里通过队列桥接回事件循环。
+
+三条硬约束写死在这里，各对应一类线上事故：
+
+1. **这一层不做重试**：重试归上层（engine 决定退避与放弃）。适配器自己重试会让一次
+   用户请求在账本上变成多次消耗，还把供应商的真实失败率藏起来 —— 抖动要能被观测到。
+2. **``stream_options={"include_usage": True}``**：不传这个，流里的 usage 恒为 0，
+   配额统计就成了摆设（OpenAI 兼容端点默认不报用量）。
+3. **收尾片合成**：文本片即时下发；``tool_calls`` 的参数是**逐字符** push 的，必须按
+   index 拼完再合成一片发出。上层不该实现第二套拼接逻辑，否则「流式与非流式结果
+   不同」会变成长期难查的问题。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import urllib.request
+from typing import Any, AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+
+from ..agentkit.message import BlockKind, Message, Role, ToolCall
+from ..agentkit.model import BaseModelProvider, ModelCapabilities, ModelChunk, Usage
+
+__all__ = ("OpenAICompatibleProvider",)
+
+#: 传输层：接收请求体，返回 SSE 原始行（``bytes`` 或 ``str``）。
+#: 默认走标准库 urllib；测试与自建连接池可以注入自己的实现。
+Transport = Callable[[Mapping[str, Any]], Iterable[Any]]
+
+_DONE = object()
+
+
+class OpenAICompatibleProvider(BaseModelProvider):
+    """OpenAI 兼容端点（``/chat/completions``）的流式适配。
+
+    ``model_id`` 的形状是 ``<vendor>:<model>``。``vendor`` 默认 ``openai-compat`` ——
+    这个默认值是刻意的：适配器**不知道**对面是谁，就如实这么报。宿主接 DeepSeek 时
+    传 ``vendor="deepseek"``，计量与日志里才会显示 ``deepseek:deepseek-chat``。
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "gpt-4o-mini",
+        base_url: str = "https://api.openai.com/v1",
+        vendor: str = "openai-compat",
+        timeout: float = 180.0,
+        capabilities: ModelCapabilities | None = None,
+        transport: Transport | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        if not api_key or not str(api_key).strip():
+            raise ValueError(
+                "api_key 不能为空：OpenAI 兼容端点都要凭证（测试请注入 transport= 而不是空 key）"
+            )
+        if not model or not str(model).strip():
+            raise ValueError("model 不能为空：它就是发给端点的 model 字段")
+        self._api_key = str(api_key).strip()
+        self._model = str(model).strip()
+        self._base_url = base_url.rstrip("/")
+        self._vendor = vendor or "openai-compat"
+        self._timeout = timeout
+        # 保守之外再保守：这个协议默认不保证视觉/音频块能被接受，
+        # 声明支持却把块丢掉，会让上层以为多模态真的传过去了
+        self._capabilities = capabilities or ModelCapabilities(
+            supports_tools=True,
+            supports_streaming=True,
+        )
+        self._transport = transport
+        # 追加（同名覆盖）到默认头之上。Azure 这类端点用 ``api-key`` 而不是
+        # ``Authorization: Bearer``，且不接受两者同时出现 —— 见 ``_headers()``
+        self._headers = dict(headers or {})
+
+    # ------------------------------------------------------------------ 属性
+    @property
+    def model_id(self) -> str:
+        return f"{self._vendor}:{self._model}"
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return self._capabilities
+
+    # ------------------------------------------------------------------ 流式
+    async def _astream(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Any] = (),
+        **options: Any,
+    ) -> AsyncIterator[ModelChunk]:
+        body = self._payload(messages, tools, options)
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+
+        def pump() -> None:
+            # 阻塞式读取整段放线程：urllib 没有异步接口，而一次请求本来只有一个读者，
+            # 没必要为此引入异步 HTTP 依赖。异常原样转交给消费方判断。
+            try:
+                for chunk in self._blocking_sse(body):
+                    loop.call_soon_threadsafe(queue.put_nowait, chunk)
+            except BaseException as exc:  # noqa: BLE001 - 原样转交消费方判断
+                loop.call_soon_threadsafe(queue.put_nowait, exc)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, _DONE)
+
+        threading.Thread(target=pump, name="openai-compat-sse", daemon=True).start()
+        while True:
+            item = await queue.get()
+            if item is _DONE:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    # ------------------------------------------------------------------ 协议
+    def _payload(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[Any],
+        options: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "messages": [_to_openai(message) for message in messages],
+            "stream": True,
+            # 见模块 docstring 第 2 条
+            "stream_options": {"include_usage": True},
+        }
+        if tools:
+            payload["tools"] = [
+                {"type": "function", "function": _schema_of(spec)} for spec in tools
+            ]
+        for key in ("temperature", "max_tokens", "top_p"):
+            if options.get(key) is not None:
+                payload[key] = options[key]
+        return payload
+
+    def _blocking_sse(self, body: Mapping[str, Any]) -> Iterator[ModelChunk]:
+        calls: dict[int, dict[str, str]] = {}
+        usage: Usage | None = None
+        finish: str | None = None
+
+        for raw in self._lines(body):
+            line = (
+                raw.decode("utf-8", "replace").strip()
+                if isinstance(raw, bytes)
+                else str(raw).strip()
+            )
+            if not line.startswith("data:"):
+                continue
+            payload = line[len("data:") :].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                event = json.loads(payload)
+            except ValueError:
+                # 半行 / 心跳注释都不是错误：跳过继续读
+                continue
+            if event.get("usage"):
+                usage = _usage_of(event["usage"])
+
+            for choice in event.get("choices") or ():
+                delta = choice.get("delta") or {}
+                text = delta.get("content")
+                if text:
+                    yield ModelChunk(delta_text=text)
+                for part in delta.get("tool_calls") or ():
+                    _accumulate(calls, part)
+                if choice.get("finish_reason"):
+                    finish = choice["finish_reason"]
+
+        # 收尾片：完整调用 + usage + 结束原因合成一片，减少上层要处理形状的数量
+        tail = ModelChunk(
+            delta_tool_calls=tuple(_completed(calls)) if calls else (),
+            usage=usage,
+            finish_reason=finish,
+        )
+        if tail.delta_tool_calls or tail.usage is not None or tail.finish_reason:
+            yield tail
+
+    def _lines(self, body: Mapping[str, Any]) -> Iterable[Any]:
+        """SSE 原始行。注入 ``transport`` 时完全由它决定，不碰网络。"""
+        if self._transport is not None:
+            # 必须 yield from：本函数因为下面有 yield 已经是生成器函数，
+            # `return self._transport(body)` 只会设置 StopIteration.value，
+            # 一行都产不出来 —— 表现为「模型沉默」，而不是报错。
+            yield from self._transport(body)
+            return
+
+        request = urllib.request.Request(
+            f"{self._base_url}/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers=self._headers_of(),
+            method="POST",
+        )
+        response = urllib.request.urlopen(request, timeout=self._timeout)
+        try:
+            yield from response
+        finally:
+            response.close()
+
+    def _headers_of(self) -> dict[str, str]:
+        """默认头 + 宿主附加头。
+
+        Azure OpenAI 是一个真实的例外：它要 ``api-key`` 头，并且**不接受**
+        ``Authorization: Bearer``（两者同时给会 401）。所以一旦宿主提供了 ``api-key``，
+        就把默认的 Bearer 拿掉 —— 而不是“两个都发，让它自己挑”。
+        """
+        merged: dict[str, str] = {
+            "content-type": "application/json",
+            "accept": "text/event-stream",
+            "authorization": f"Bearer {self._api_key}",
+        }
+        if "api-key" in self._headers:
+            merged.pop("authorization", None)
+        merged.update(self._headers)
+        return merged
+
+
+# ---------------------------------------------------------------------- 转换
+def _to_openai(message: Message) -> dict[str, Any]:
+    """``Message`` → OpenAI 兼容消息。
+
+    只映射文本块：图片 / 音频块在这里被**显式丢掉**，不假装支持多模态 —— 真要支持，
+    得按供应商的 ``image_url`` 形状逐块转换，而不是把 url 塞进 ``content``。
+    """
+    text = "".join(block.text or "" for block in message.content if block.kind is BlockKind.TEXT)
+    if message.role is Role.TOOL:
+        return {"role": "tool", "tool_call_id": message.tool_call_id, "content": text}
+    if message.tool_calls:
+        return {
+            "role": "assistant",
+            "content": text or None,
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": json.dumps(dict(call.arguments), ensure_ascii=False),
+                    },
+                }
+                for call in message.tool_calls
+            ],
+        }
+    return {"role": message.role.value, "content": text}
+
+
+def _schema_of(spec: Any) -> dict[str, Any]:
+    return spec.schema() if hasattr(spec, "schema") else dict(spec)
+
+
+def _accumulate(calls: dict[int, dict[str, str]], part: Mapping[str, Any]) -> None:
+    """把一片 tool_call delta 并入累积槽。
+
+    ``id`` / ``name`` 只在首片出现，``arguments`` 逐字符追加 —— 三者都要按 index
+    归位，不能「第一次见到就新建然后忽略后续」。
+    """
+    index = int(part.get("index", 0) or 0)
+    slot = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+    if part.get("id"):
+        slot["id"] = str(part["id"])
+    function = part.get("function") or {}
+    if function.get("name"):
+        slot["name"] = str(function["name"])
+    if function.get("arguments"):
+        slot["arguments"] += str(function["arguments"])
+
+
+def _completed(calls: dict[int, dict[str, str]]) -> list[ToolCall]:
+    out: list[ToolCall] = []
+    for index in sorted(calls):
+        slot = calls[index]
+        if not slot["name"]:
+            continue
+        raw = slot["arguments"].strip() or "{}"
+        try:
+            arguments = json.loads(raw)
+        except ValueError:
+            # 参数不是合法 JSON：交给 tool 层的参数校验去判失败（返回 ok=False），
+            # 在这里抛掉会让本轮已经发生的调用全部白做
+            arguments = {"__raw_arguments__": raw}
+        out.append(
+            ToolCall(
+                id=slot["id"] or f"call_{index}",
+                name=slot["name"],
+                arguments=arguments,
+            )
+        )
+    return out
+
+
+def _usage_of(raw: Mapping[str, Any]) -> Usage:
+    # 供应商口径是 prompt/completion，SDK 口径是 input/output：在这里翻译，
+    # 不要指望上层记住两套名字
+    return Usage(
+        input_tokens=int(raw.get("prompt_tokens") or 0),
+        output_tokens=int(raw.get("completion_tokens") or 0),
+    )

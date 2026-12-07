@@ -28,9 +28,7 @@ def test_event_rejects_a_plain_string_kind() -> None:
 def test_policy_for_reports_its_basis() -> None:
     fanout = EventFanout()
 
-    by_kind = fanout.policy_for(
-        Event(type="domain.order", payload={}, kind=EventKind.TELEMETRY)
-    )
+    by_kind = fanout.policy_for(Event(type="domain.order", payload={}, kind=EventKind.TELEMETRY))
     by_topic = fanout.policy_for(Event(type="domain.order", payload={}))
 
     assert by_kind == (DeliveryPolicy.AT_MOST_ONCE, "kind")

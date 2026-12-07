@@ -385,8 +385,8 @@ async def test_llm_reranker_orders_by_model_score_22() -> None:
     ranked = await reranker.arerank("查询", hits, top_k=2)
 
     assert provider.calls == 1
-    assert ranked[0].chunk.text == "最相关内容"      # 向量分低但模型给分高
-    assert ranked[0].score == pytest.approx(0.9)     # 9/10
+    assert ranked[0].chunk.text == "最相关内容"  # 向量分低但模型给分高
+    assert ranked[0].score == pytest.approx(0.9)  # 9/10
 
 
 async def test_llm_reranker_survives_bad_output_22b() -> None:

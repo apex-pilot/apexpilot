@@ -79,7 +79,7 @@ def test_threads_are_independent(stores) -> None:
 
     removed = checkpoints.prune(keep_per_thread=5)
 
-    assert removed == 7          # 只有 a 超了
+    assert removed == 7  # 只有 a 超了
     assert len(checkpoints.history("a")) == 5
     assert len(checkpoints.history("b")) == 2
 
@@ -94,7 +94,7 @@ def test_protected_versions_survive(stores) -> None:
 
     removed = checkpoints.prune(keep_per_thread=10, protected=protected)
 
-    assert removed == 4                              # 原本要删 1..5，2 被保下来
+    assert removed == 4  # 原本要删 1..5，2 被保下来
     kept = [item.version for item in checkpoints.history("t1")]
     assert 2 in kept
     assert 1 not in kept
@@ -138,9 +138,7 @@ def test_prune_with_interrupts_ignores_resolved(stores) -> None:
     checkpoints, interrupts = stores
     fill(checkpoints, "t1", 15)
     interrupts.create(
-        PendingInterrupt(
-            approval_id="a-1", thread_id="t1", checkpoint_version=2, node_id="review"
-        )
+        PendingInterrupt(approval_id="a-1", thread_id="t1", checkpoint_version=2, node_id="review")
     )
     interrupts.resolve("a-1", InterruptStatus.APPROVED, by="alice")
 
@@ -163,7 +161,7 @@ def test_prune_with_interrupts_keeps_multiple_pending(stores) -> None:
 
     removed = prune_with_interrupts(checkpoints, interrupts, keep_per_thread=10)
 
-    assert removed == 8                       # 每个线程 5 个，各保 1 个
+    assert removed == 8  # 每个线程 5 个，各保 1 个
     assert 1 in [item.version for item in checkpoints.history("t1")]
     assert 3 in [item.version for item in checkpoints.history("t2")]
 

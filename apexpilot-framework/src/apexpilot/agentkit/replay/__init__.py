@@ -12,6 +12,14 @@
 
 from __future__ import annotations
 
+from .consistency import (
+    DEFAULT_MAX_MISMATCHES,
+    ConsistencyReport,
+    DeterminismPolicy,
+    StateMismatch,
+    diff_states,
+    verify_replay,
+)
 from .errors import TapeError, TapeMissError
 from .models import TAPE_SCHEMA_VERSION, TapeEntry
 from .provider import TapeMode, TapeProvider, tape_key
@@ -30,6 +38,12 @@ from .sequence import (
 from .store import FileTapeStore, MemoryTapeStore, TapeStore
 
 __all__ = (
+    "DEFAULT_MAX_MISMATCHES",
+    "ConsistencyReport",
+    "DeterminismPolicy",
+    "StateMismatch",
+    "diff_states",
+    "verify_replay",
     "TAPE_SCHEMA_VERSION",
     "ArgumentChange",
     "ArgumentDiff",

@@ -14,6 +14,7 @@ import itertools
 import json
 import os
 import secrets
+import sys
 import tempfile
 import threading
 import time
@@ -42,7 +43,15 @@ from apexpilot.adapters.memory import InMemoryStore
 from apexpilot.adapters.session import PooledSessionProvider, SessionPoolError
 from apexpilot.adapters.vector import MemoryVectorStore
 from apexpilot.agentkit import Agent, AgentBudgetExceededError, AgentInputError, AgentLimits
+from apexpilot.agentkit.checkpoint import (
+    AlreadyResumedError,
+    InterruptStatus,
+    MemoryCheckpointStore,
+    MemoryInterruptStore,
+)
 from apexpilot.agentkit.compress import SUMMARY_PREFIX, SummaryCache, compress_history
+from apexpilot.agentkit.engine import Engine, NodeInterrupt, NodeRegistry, RouterRegistry
+from apexpilot.agentkit.mcp import MCPClient, StdioTransport
 from apexpilot.agentkit.message import Message, Role, ToolCall
 from apexpilot.agentkit.model import BaseModelProvider, ModelCapabilities, ModelChunk, Usage
 from apexpilot.agentkit.recall import recall_relevant
@@ -104,12 +113,16 @@ from apexpilot.kernel import (
     ChatInvalidError,
     ChatScope,
     ConversationNotFoundError,
+    EdgeSpec,
+    GraphSpec,
     InMemoryChatStore,
     McpExposure,
     MemoryError,
     MemoryScope,
     Meter,
     ModuleManifest,
+    NodeDecl,
+    NodeSpec,
     PluginLoader,
     PolicyEngine,
     Principal,
@@ -118,6 +131,7 @@ from apexpilot.kernel import (
 )
 from apexpilot.kernel.event import Event, EventBus, EventKind
 from apexpilot.kernel.policy_rules import DenyAnonymous, RequireScope, TenantMatch
+from apexpilot.modules.app import GROUP_NODE_TYPE, App, AppAgent
 from apexpilot.modules.chat import ChatService
 from apexpilot.modules.connector import (
     CircuitBreaker,
@@ -137,11 +151,55 @@ from apexpilot.modules.knowledge import (
     reranker_by_name,
 )
 from apexpilot.modules.memory import MemoryService
+from apexpilot.providers import AnthropicProvider, OpenAICompatibleProvider
 
 __all__ = ("DemoBundle", "build", "seed_demo")
 
 #: 默认速率：突发 20 次，稳态 5 次/秒。小到能演示 429，大到不阻碍手工调试。
 DEFAULT_RATE_LIMIT = RateLimit(capacity=20, refill_per_second=5.0)
+
+#: 内联的 MCP server 源码，用 ``python -c`` 起起来当客户端探针的对端。
+#: 只实现三个方法：够完成一次握手 + 列出工具 + 调一次，不碰网络、不要凭证。
+_INLINE_MCP_SERVER = """
+import json
+import sys
+
+
+def send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "inline-echo", "version": "1"}}})
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"tools": [{
+            "name": "echo",
+            "description": "Echo the given text back.",
+            "inputSchema": {"type": "object",
+                            "properties": {"text": {"type": "string"}},
+                            "required": ["text"]}}]}})
+    elif method == "tools/call":
+        arguments = (message.get("params") or {}).get("arguments") or {}
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "content": [{"type": "text",
+                         "text": "echo: " + str(arguments.get("text", ""))}]}})
+    elif request_id is not None:
+        send({"jsonrpc": "2.0", "id": request_id,
+              "error": {"code": -32601, "message": "unknown method"}})
+"""
 
 
 @tool(id="module:demo.echo", description="原样回显输入文本，用来验证 MCP 全链路")
@@ -473,9 +531,7 @@ class _SummaryProvider(BaseModelProvider):
     def model_id(self) -> str:
         return "demo/summarizer"
 
-    async def _astream(
-        self, messages, *, tools=(), **options: Any
-    ) -> Any:
+    async def _astream(self, messages, *, tools=(), **options: Any) -> Any:
         self.calls += 1
         if self.delay:
             await asyncio.sleep(self.delay)
@@ -593,9 +649,7 @@ def build(
     sandboxes = SandboxRegistry()
     plugins = PluginLoader(_Assembly(app_ctx))
     # A2A：服务端侧。executor 真调一次模型，所以面板上的 artifact 是模型真产出的
-    a2a = A2AServer(
-        card=DEMO_AGENT_CARD, executor=_A2ATaskExecutor(_EchoProvider("demo/a2a"))
-    )
+    a2a = A2AServer(card=DEMO_AGENT_CARD, executor=_A2ATaskExecutor(_EchoProvider("demo/a2a")))
     # 单 Agent。模型是假的（发起一次工具调用就够），但执行链是真的：
     # 工具由 Agent 自己解析、执行、把结果回灌给模型，再拿最终答复。
     agent_demo = Agent(
@@ -724,9 +778,7 @@ def build(
         orders = request.app_state.setdefault("mw_orders", [])
         orders.append(getattr(request.principal, "subject_id", ""))
         _record(meter, request, ok=True)
-        return Response.json(
-            {"serial": len(orders), "executed": True}, status=201
-        )
+        return Response.json({"serial": len(orders), "executed": True}, status=201)
 
     def mw_chain(request: Request) -> Response:
         """链的实际装配情况。
@@ -881,9 +933,7 @@ def build(
             usage: Usage | None = None
             ok = True
             try:
-                async for chunk in models.astream(
-                    request.principal, name, [Message.user(text)]
-                ):
+                async for chunk in models.astream(request.principal, name, [Message.user(text)]):
                     if chunk.delta_text:
                         pieces.append(chunk.delta_text)
                         yield _sse_event(
@@ -942,6 +992,183 @@ def build(
                     }
                     for snap in snapshots
                 ],
+            }
+        )
+
+    async def model_governed(request: Request) -> Response:
+        """经网关跑一次**真 Agent**：证明 ``provider_for`` 把 agent 纳入了准入与记账。
+
+        每次请求现建 Agent —— principal 每请求不同，provider 必须现绑。把 provider
+        固化在应用启动时会让所有用户记到同一个身份上（反例见
+        ``examples/providers/gateway_provider.py`` 的 ``_dont_do_this``）。
+
+        ``vendor_model`` 单独给出，是为了让面板能对照「调用方看到的名字（路由）」与
+        「底层供应商 model_id」确实是两个东西 —— 前者经网关，后者只在装配时可见。
+        """
+        payload = _as_object(request.json())
+        name = str(payload.get("model") or "smart")
+        text = str(payload.get("message") or "").strip()
+        if not text:
+            raise _BadRequest("message 不能为空")
+
+        route = models.route(name)  # 路由名写错在这里就报错，而不是空跑一轮
+        before = {snap.name: snap.used for snap in models.quota_state(request.principal)}
+        agent = Agent(
+            name="governed-demo",
+            instructions="你是 demo：用一句话回答用户。",
+            model=models.provider_for(request.principal, name),
+            limits=AgentLimits(max_steps=2),
+        )
+        result = await agent.run([Message.user(text)])
+        after = {snap.name: snap.used for snap in models.quota_state(request.principal)}
+        _record(meter, request, ok=True)
+
+        capabilities = agent.model.capabilities
+        return Response.json(
+            {
+                "subject": request.principal.subject_id,
+                "model": agent.model.model_id,
+                "vendor_model": route.provider.model_id,
+                "capabilities": {
+                    "supports_tools": capabilities.supports_tools,
+                    "supports_streaming": capabilities.supports_streaming,
+                    "supports_vision": capabilities.supports_vision,
+                },
+                "text": result.message.text,
+                "usage": _usage_dict(result.usage),
+                "steps": result.steps,
+                "ledger": [
+                    {
+                        "name": key,
+                        "before": before.get(key, 0),
+                        "after": after[key],
+                        "delta": after[key] - before.get(key, 0),
+                    }
+                    for key in sorted(after)
+                ],
+            }
+        )
+
+    async def mcp_client_probe(request: Request) -> Response:
+        """MCP **客户端**的真跑探针：起一个内联 stdio server，走完握手 + 调用。
+
+        和两个模型探针不一样，这里**真的完成了一次往返**——server 是我们自己用
+        ``-c`` 起的进程，不碰网络、不要凭证。所以「面板能点」就等于「客户端真能用」，
+        没有「装配通了但对面没通」的模糊地带。
+        """
+        payload = _as_object(request.json())
+        text = str(payload.get("text") or "hello").strip() or "hello"
+
+        transport = StdioTransport([sys.executable, "-c", _INLINE_MCP_SERVER])
+        async with MCPClient(transport, name="inline", timeout=10.0) as client:
+            tools = await client.list_tools()
+            output = await client.call_tool("echo", {"text": text})
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "transport": "stdio",
+                "server": client.server_info.get("name"),
+                "protocol_version": client.protocol_version,
+                "tools": [tool["name"] for tool in tools],
+                "input": text,
+                "output": output,
+                "note": "真跑：内联 stdio server 已完成 initialize + tools/list + tools/call",
+            }
+        )
+
+    async def model_openai_compat_probe(request: Request) -> Response:
+        """内置协议适配器的**装配自检**：不发真实请求。
+
+        demo 没有供应商凭证，也不该在面板点击时打外网。所以这里只验证「参数合法 +
+        能立起来 + 能力声明 + model_id 归属」，并如实报告环境里配没配 key。
+
+        真实调用要宿主给 ``api_key`` 与可达端点 —— 这一步刻意不做，因为「面板能点」
+        与「供应商真的通了」是两件事，混在一起会让前者冒充后者。
+        """
+        payload = _as_object(request.json())
+        model = str(payload.get("model") or "gpt-4o-mini").strip()
+        base_url = str(payload.get("base_url") or "https://api.openai.com/v1").strip()
+        vendor = str(payload.get("vendor") or "openai-compat").strip()
+        if not model:
+            raise _BadRequest("model 不能为空")
+        if not base_url.startswith(("http://", "https://")):
+            raise _BadRequest("base_url 必须带 http:// 或 https:// 前缀")
+
+        configured = bool(os.environ.get("OPENAI_API_KEY"))
+        provider = OpenAICompatibleProvider(
+            # 自检不需要真凭证；注入空 transport 保证这一层不碰网络
+            api_key=os.environ.get("OPENAI_API_KEY") or "probe-unconfigured",
+            model=model,
+            base_url=base_url,
+            vendor=vendor,
+            transport=lambda _body: (),
+        )
+        capabilities = provider.capabilities
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "model_id": provider.model_id,
+                "vendor": vendor,
+                "model": model,
+                "base_url": base_url,
+                "capabilities": {
+                    "supports_tools": capabilities.supports_tools,
+                    "supports_streaming": capabilities.supports_streaming,
+                    "supports_vision": capabilities.supports_vision,
+                },
+                "configured": configured,
+                "note": "装配自检：未发真实请求（demo 没有供应商凭证）",
+            }
+        )
+
+    async def model_anthropic_probe(request: Request) -> Response:
+        """Anthropic Messages 协议的装配自检：同样**不发真实请求**。
+
+        与 ``/model/openai-compat/probe`` 分开而不是合并成一个「protocol=」参数：两者的
+        必填字段不一样（这个协议 ``max_tokens`` 必填、``system`` 是顶层字段），合成一个
+        端点会逼面板向两边都传用不上的参数。
+        """
+        payload = _as_object(request.json())
+        model = str(payload.get("model") or "claude-3-5-sonnet-latest").strip()
+        base_url = str(payload.get("base_url") or "https://api.anthropic.com").strip()
+        vendor = str(payload.get("vendor") or "anthropic").strip()
+        # 不能写 `payload.get("max_tokens") or 4096`：0 是 falsy，会被静默改成 4096，
+        # 调用方以为限制了 0，实际拿到 4096 —— 测试就是靠这条抓到的
+        raw_max = payload.get("max_tokens")
+        max_tokens = 4096 if raw_max is None or raw_max == "" else int(raw_max)
+        if not model:
+            raise _BadRequest("model 不能为空")
+        if not base_url.startswith(("http://", "https://")):
+            raise _BadRequest("base_url 必须带 http:// 或 https:// 前缀")
+        if max_tokens < 1:
+            raise _BadRequest("max_tokens 必须是正整数")
+
+        configured = bool(os.environ.get("ANTHROPIC_API_KEY"))
+        provider = AnthropicProvider(
+            api_key=os.environ.get("ANTHROPIC_API_KEY") or "probe-unconfigured",
+            model=model,
+            base_url=base_url,
+            vendor=vendor,
+            max_tokens=max_tokens,
+            transport=lambda *_args: (),
+        )
+        capabilities = provider.capabilities
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "model_id": provider.model_id,
+                "vendor": vendor,
+                "model": model,
+                "base_url": base_url,
+                "max_tokens": max_tokens,
+                "capabilities": {
+                    "supports_tools": capabilities.supports_tools,
+                    "supports_streaming": capabilities.supports_streaming,
+                    "supports_vision": capabilities.supports_vision,
+                },
+                "configured": configured,
+                "note": "装配自检：未发真实请求（demo 没有供应商凭证）",
             }
         )
 
@@ -1578,9 +1805,7 @@ def build(
         payload = _as_object(request.json())
         turns = _integer_in_range(payload.get("turns"), "turns", 2, 40, default=8)
         threshold = _integer_in_range(payload.get("threshold"), "threshold", 2, 100, default=6)
-        keep_recent = _integer_in_range(
-            payload.get("keep_recent"), "keep_recent", 1, 50, default=2
-        )
+        keep_recent = _integer_in_range(payload.get("keep_recent"), "keep_recent", 1, 50, default=2)
         if keep_recent >= threshold:
             raise _BadRequest(
                 f"keep_recent({keep_recent}) 必须小于 threshold({threshold})，否则永远不会触发压缩"
@@ -1638,12 +1863,8 @@ def build(
             raise _BadRequest("query 不能为空")
         turns = _integer_in_range(payload.get("turns"), "turns", 1, 6, default=6)
         top_k = _integer_in_range(payload.get("top_k"), "top_k", 1, 10, default=3)
-        keep_recent = _integer_in_range(
-            payload.get("keep_recent"), "keep_recent", 0, 20, default=2
-        )
-        max_chars = _integer_in_range(
-            payload.get("max_chars"), "max_chars", 20, 4000, default=600
-        )
+        keep_recent = _integer_in_range(payload.get("keep_recent"), "keep_recent", 0, 20, default=2)
+        max_chars = _integer_in_range(payload.get("max_chars"), "max_chars", 20, 4000, default=600)
         raw_min = payload.get("min_score")
         try:
             min_score = 0.2 if raw_min is None else float(raw_min)
@@ -1941,6 +2162,196 @@ def build(
             metadata={"interactive": True} if interactive else {},
         ).to_dict()
 
+    async def agent_resume(request: Request) -> Response:
+        """审批中断全流程：落检查点 → 等批 → 按审批 ID 恢复 → 同一条审批不许二次执行。
+
+        为什么值得一个端点：这是整条工具链里唯一「不批准就不该发生」的一环，
+        而它最容易在演示里被跳过——大家通常只验证「工具能调」，不验证
+        「没批的时候真的没执行」「批了之后真的只执行一次」。
+        """
+        gateway.require_scope(request.principal, "chat")
+        payload = _as_object(request.json())
+        approver = str(payload.get("approver") or "alice").strip() or "alice"
+        target = str(payload.get("target") or "prod.yaml").strip() or "prod.yaml"
+
+        checkpoints, interrupts = MemoryCheckpointStore(), MemoryInterruptStore()
+        thread_id = f"approval-{uuid.uuid4().hex[:8]}"
+        # 副作用计数：它是「只执行了一次」的证据，不是装饰
+        commits: list[str] = []
+        timeline: list[dict[str, Any]] = []
+
+        def _draft(config: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any]:
+            note = f"准备变更 {state['target']}（这一步无副作用）"
+            timeline.append({"step": "draft", "note": note})
+            return {**state, "draft": f"写入 {state['target']}"}
+
+        def _gate(config: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any]:
+            # 恢复时节点**从头重跑**（引擎的范式约束），所以必须靠注入的
+            # __approval__ 判断「已经批过了」，否则会再次中断、永远走不到下一步。
+            approval = state.get("__approval__") or {}
+            if approval.get("status") == InterruptStatus.APPROVED.value:
+                return {**state, "approved": True}
+            timeline.append({"step": "gate", "note": "遇到中断点：落检查点，等人批"})
+            raise NodeInterrupt(
+                f"要向 {state['target']} 写入，需要人工批准",
+                {"target": state["target"]},
+            )
+
+        def _commit(config: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any]:
+            # 真实系统里这里就是写配置/转账/发消息。计数只为证明它跑了几次。
+            commits.append("commit")
+            approval = state.get("__approval__") or {}
+            timeline.append({"step": "commit", "note": f"执行写入（批准人 {approval.get('by')}）"})
+            return {**state, "committed": True, "committed_by": approval.get("by")}
+
+        nodes = NodeRegistry(app_id=thread_id)
+        for node_type, fn in (
+            ("recipe.draft", _draft),
+            ("recipe.gate", _gate),
+            ("recipe.commit", _commit),
+        ):
+            nodes.register(NodeDecl(type=node_type, versions=(1,)), fn)
+        graph = GraphSpec(
+            id=f"{thread_id}-graph",
+            entry="draft",
+            nodes=(
+                NodeSpec(id="draft", type="recipe.draft"),
+                NodeSpec(id="gate", type="recipe.gate"),
+                NodeSpec(id="commit", type="recipe.commit"),
+            ),
+            edges=(
+                EdgeSpec(source="draft", target="gate"),
+                EdgeSpec(source="gate", target="commit"),
+            ),
+        )
+        engine = Engine(
+            graph,
+            nodes,
+            RouterRegistry(),
+            checkpoints=checkpoints,
+            interrupts=interrupts,
+            thread_id=thread_id,
+        )
+
+        first = engine.run({"target": target})
+        approval_id = first.approval_id or ""
+        waiting = interrupts.pending(thread_id)
+        interrupts.resolve(
+            approval_id, InterruptStatus.APPROVED, by=approver, reason="demo 面板批准"
+        )
+        resumed = engine.resume(approval_id)
+
+        # 同一条审批再恢复一次：应当被拒绝。这不是防御性代码，是演示的一部分——
+        # 没有这一条，谁都不知道「批准只算一次」到底是不是真的。
+        again: dict[str, Any]
+        try:
+            engine.resume(approval_id)
+            again = {"rejected": False, "type": "", "error": ""}
+        except AlreadyResumedError as exc:
+            again = {"rejected": True, "type": type(exc).__name__, "error": str(exc)}
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "thread_id": thread_id,
+                "target": target,
+                "approval_id": approval_id,
+                "interrupted": {
+                    "status": first.status,
+                    "node": first.interrupt.node_id if first.interrupt else None,
+                    "request": first.interrupt.request if first.interrupt else "",
+                },
+                "waiting": [
+                    {
+                        "approval_id": record.approval_id,
+                        "status": record.status.value,
+                        "request": record.request,
+                        "node_id": record.node_id,
+                    }
+                    for record in waiting
+                ],
+                "approved_by": approver,
+                "resumed": {
+                    "status": resumed.status,
+                    "committed": bool(resumed.state.get("committed")),
+                    "committed_by": resumed.state.get("committed_by"),
+                },
+                "resume_again": again,
+                # 证据：副作用只发生了一次。两次恢复都成功的话这里会是 2
+                "side_effects": {"commit_executions": len(commits)},
+                "timeline": timeline,
+            }
+        )
+
+    async def app_orchestrate(request: Request) -> Response:
+        """四种编排里的 D（角色协作）：每轮重建上下文，发言人始终以正确角色回应。"""
+        gateway.require_scope(request.principal, "chat")
+        payload = _as_object(request.json())
+        topic = str(payload.get("topic") or "把 SDK 的可观测性补齐").strip()
+        if not topic:
+            raise _BadRequest("topic 不能为空：没有主题，两个角色只会互相打招呼")
+        max_turns = _integer_in_range(payload.get("max_turns"), "max_turns", 2, 8, default=4)
+
+        roles = (
+            ("产品", "你从用户价值出发，用一句话提出一个必须满足的要求。"),
+            ("架构", "你从实现成本出发，用一句话指出这个要求最大的风险。"),
+        )
+        agents = [
+            AppAgent(
+                name=name,
+                agent=Agent(
+                    name=name,
+                    instructions=instructions,
+                    # 回显供应商：编排、状态流转、轮次收敛都是真的，只有「思考」是假的
+                    model=_EchoProvider(f"demo/{name}"),
+                    tools=(),
+                    limits=AgentLimits(max_steps=1),
+                ),
+            )
+            for name, instructions in roles
+        ]
+        graph = GraphSpec(
+            id=f"recipe-team-{uuid.uuid4().hex[:8]}",
+            entry="discuss",
+            nodes=(
+                NodeSpec(
+                    id="discuss",
+                    type=GROUP_NODE_TYPE,
+                    config={
+                        "participants": tuple(name for name, _ in roles),
+                        "input_key": "input",
+                        "output_key": "output",
+                        "transcript_key": "transcript",
+                        "max_turns": max_turns,
+                        # 关掉收敛词：回显供应商会把 prompt 原样吐回来，而 prompt 里
+                        # 恰好写着「请包含 [DONE]」——不关的话第一句就收敛，只跑 1 条
+                        "stop_token": "",
+                    },
+                ),
+            ),
+            edges=(),
+        )
+        team = App(name="recipe-team", graph=graph, agents=agents)
+        result = await team.arun({"input": topic})
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "mode": "group",
+                "topic": topic,
+                "max_turns": max_turns,
+                "participants": [name for name, _ in roles],
+                "transcript": list(result.state.get("transcript") or ()),
+                "output": result.state.get("output"),
+                "steps": result.steps,
+                "path": list(result.path),
+                "note": (
+                    "每轮把已有发言拼成一段 user 输入再发给下一位，不共享 messages 列表——"
+                    "共享会让 B 看到「自己说过的话」，角色彻底错乱"
+                ),
+            }
+        )
+
     def a2a_card(request: Request) -> Response:
         """能力声明。生产里应挂在 ``/.well-known/agent-card.json``。"""
         gateway.require_scope(request.principal, "chat")
@@ -1961,9 +2372,7 @@ def build(
         """列出本进程里见过的任务（面板观测用；生产里这是平台侧的事）。"""
         gateway.require_scope(request.principal, "chat")
         context_id = str(request.query.get("context") or "")
-        tasks = (
-            a2a.store.list_by_context(context_id) if context_id else a2a.store.list_all()
-        )
+        tasks = a2a.store.list_by_context(context_id) if context_id else a2a.store.list_all()
         _record(meter, request, ok=True)
         return Response.json(
             {
@@ -2138,9 +2547,7 @@ def build(
     def chat_create(request: Request) -> Response:
         gateway.require_scope(request.principal, "chat")
         payload = _as_object(request.json())
-        conversation = chat.create(
-            _chat_scope(request), title=str(payload.get("title") or "")
-        )
+        conversation = chat.create(_chat_scope(request), title=str(payload.get("title") or ""))
         _record(meter, request, ok=True)
         return Response.json(conversation.to_dict())
 
@@ -2280,6 +2687,10 @@ def build(
     router.post("/echo", echo)
     router.get("/usage", usage)
     router.post("/model/invoke", model_invoke)
+    router.post("/model/governed", model_governed)
+    router.post("/model/openai-compat/probe", model_openai_compat_probe)
+    router.post("/model/anthropic/probe", model_anthropic_probe)
+    router.post("/mcp/client/probe", mcp_client_probe)
     router.post("/model/stream", model_stream)
     router.post("/model/stream/sse", model_stream_sse)
     router.get("/model/quota", model_quota)
@@ -2322,6 +2733,10 @@ def build(
     router.get("/agent/replay/tapes", agent_replay_tapes)
     # A 层：工具调用序列对比（四种分歧各一个场景）
     router.post("/agent/replay/sequence", agent_replay_sequence)
+    # 审批中断全流程：真落检查点、真等批、真恢复，并证明同一批准只能执行一次
+    router.post("/agent/resume", agent_resume)
+    # 角色协作编排：真跑 App + app.group 节点（回显供应商）
+    router.post("/app/orchestrate", app_orchestrate)
     # A2A：能力声明 + 标准 JSON-RPC 入口 + 场景化演示（四场景）
     router.get("/a2a/card", a2a_card)
     router.post("/a2a/rpc", a2a_rpc)
@@ -2455,14 +2870,10 @@ async def seed_demo(bundle: DemoBundle) -> int:
     """
     total = 0
     for doc_id, title, text in SEED_DOCUMENTS:
-        result = await bundle.knowledge.ingest(
-            Document(doc_id=doc_id, title=title, text=text)
-        )
+        result = await bundle.knowledge.ingest(Document(doc_id=doc_id, title=title, text=text))
         total += result.chunks
     for scope_type, scope_id, kind, key, value, text in SEED_MEMORIES:
-        await bundle.memory.put(
-            MemoryScope(scope_type, scope_id), kind, key, value, text=text
-        )
+        await bundle.memory.put(MemoryScope(scope_type, scope_id), kind, key, value, text=text)
     return total
 
 
@@ -2532,8 +2943,7 @@ def _recall_history(turns: int) -> list[Message]:
     """把 ``_RECALL_SEED`` 的前 ``turns`` 轮（每轮 user + assistant）拼成历史。"""
     picked = _RECALL_SEED[: max(turns * 2, 2)]
     return [
-        Message.user(text) if role == "user" else Message.assistant(text)
-        for role, text in picked
+        Message.user(text) if role == "user" else Message.assistant(text) for role, text in picked
     ]
 
 

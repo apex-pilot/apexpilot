@@ -24,6 +24,7 @@ from ...agentkit.model import ModelChunk, ModelProvider, ModelResponse, Usage
 from ...kernel.metering import Meter
 from ...kernel.policy import Principal
 from .errors import ModelRouteNotFoundError, ModelScopeForbiddenError, QuotaExceededError
+from .provider import GatewayProvider
 from .quota import MemoryQuotaLedger, QuotaGrant, QuotaLedger, QuotaPolicy
 
 __all__ = ("ModelGateway", "ModelRoute", "QuotaSnapshot")
@@ -127,6 +128,20 @@ class ModelGateway:
             )
             for limit in grant.limits
         )
+
+    # ------------------------------------------------------------------ 视图
+    def provider_for(self, principal: Principal, model: str) -> ModelProvider:
+        """把「某主体 × 某路由」绑成一个 ``ModelProvider``，交给 ``Agent(model=...)``。
+
+        没有它就只剩两条路：要么让 agent 直接打裸 provider（scope / 配额 / 记账
+        全失效），要么每个宿主把同一段绑定代码重写一遍——而「怎么绑」不该是
+        各宿主自己的判断。
+
+        **故意不缓存**这个视图：它持有 principal，一旦按 ``(principal, route)``
+        缓存，缓存键就成了「谁在用」，而主体数量没有上界。对象本身只有四个字段，
+        每请求造一个比管理生命期便宜。
+        """
+        return GatewayProvider(self, principal, model)
 
     # ------------------------------------------------------------------ 主入口
     async def ainvoke(

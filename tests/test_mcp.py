@@ -67,9 +67,7 @@ def build_server(*, policy: Any = None) -> MCPServer:
     return MCPServer(specs=specs, modules=modules, registry=registry, policy=policy)
 
 
-def rpc(
-    method: str, params: Mapping[str, Any] | None = None, *, id: Any = 1
-) -> dict[str, Any]:
+def rpc(method: str, params: Mapping[str, Any] | None = None, *, id: Any = 1) -> dict[str, Any]:
     message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
     if id is not None:
         message["id"] = id
@@ -94,9 +92,7 @@ def request(method: str, path: str, **kwargs: Any) -> Request:
 async def test_initialize_returns_version_and_capabilities() -> None:
     """#1"""
     server = build_server()
-    result = await call(
-        server, rpc("initialize", {"protocolVersion": LATEST_PROTOCOL_VERSION})
-    )
+    result = await call(server, rpc("initialize", {"protocolVersion": LATEST_PROTOCOL_VERSION}))
     body = result["result"]
     assert body["protocolVersion"] in PROTOCOL_VERSIONS
     assert body["capabilities"]["tools"]["listChanged"] is False
@@ -164,9 +160,7 @@ async def test_tool_without_description_still_valid() -> None:
 
     modules = ModuleRegistry()
     modules.register(
-        ModuleManifest(
-            id="demo", version="0.1.0", abi="1.0", mcp=McpExposure(tools=("nodesc",))
-        )
+        ModuleManifest(id="demo", version="0.1.0", abi="1.0", mcp=McpExposure(tools=("nodesc",)))
     )
     registry = ToolRegistry("t")
     register_tools(registry, (nodesc,))
@@ -220,9 +214,7 @@ async def test_tools_call_bad_arguments() -> None:
 async def test_tool_exception_becomes_is_error() -> None:
     """#11：工具内部抛异常 → isError=true，不是 JSON-RPC error。"""
     server = build_server()
-    result = await call(
-        server, rpc("tools/call", {"name": "module_demo__boom", "arguments": {}})
-    )
+    result = await call(server, rpc("tools/call", {"name": "module_demo__boom", "arguments": {}}))
     assert "error" not in result, "工具失败不该走 JSON-RPC 错误通道"
     assert result["result"]["isError"] is True
     assert "炸" in result["result"]["content"][0]["text"]
@@ -373,9 +365,7 @@ async def test_streamable_post_notification() -> None:
     router = _streamable_router(build_server())
     route, _, _ = router.match("POST", "/mcp")
     body = json.dumps(rpc("notifications/initialized", id=None)).encode()
-    response = await route.handler(
-        request("POST", "/mcp", body=body, headers=_accept())
-    )
+    response = await route.handler(request("POST", "/mcp", body=body, headers=_accept()))
     assert response.status == 202
     assert response.body == b""
 
@@ -586,12 +576,7 @@ async def test_three_abi_minor_tracked_together() -> None:
     """#35：R4/R6/R9 三条 ABI minor 在台账里必须同批。"""
     from pathlib import Path
 
-    ledger = (
-        Path(__file__).resolve().parent.parent.parent
-        / "docs"
-        / "实施"
-        / "裁决-Q10-Q14.md"
-    )
+    ledger = Path(__file__).resolve().parent.parent.parent / "docs" / "实施" / "裁决-Q10-Q14.md"
     text = ledger.read_text(encoding="utf-8")
     assert "R4" in text and "R6" in text and "R9" in text
     assert "同批" in text or "同一次发版" in text

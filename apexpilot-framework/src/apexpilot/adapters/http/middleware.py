@@ -42,6 +42,8 @@ from typing import TYPE_CHECKING, Any
 
 from ...gateway.auth.errors import AuthError
 from ...gateway.auth.ratelimit import RateLimitedError
+from ...gateway.tenant.errors import TenantError
+from ...gateway.tenant.models import TENANT_KEY
 from .types import Response
 
 if TYPE_CHECKING:  # 只用于类型标注：避免 adapters 在 import 期把 kernel 拉进来
@@ -82,8 +84,9 @@ _STATE = "state"
 TRACE_ID_KEY = "apexpilot.trace_id"
 #: 已认证身份（``kernel.policy.Principal``）。
 PRINCIPAL_KEY = "apexpilot.principal"
-#: 当前租户。Q-12 的 ``isolated`` / ``shared`` 两种拓扑都在这里收敛成一个值。
-TENANT_KEY = "apexpilot.tenant_id"
+# 当前租户的键名来自 ``gateway.tenant.models.TENANT_KEY``（文件顶部导入）：
+# 网关与适配层必须用同一个字符串，各写一份的话，写错的那一边只会表现为
+# 「租户上下文为空」，不会报错。
 
 _TRACE_HEADER = "x-trace-id"
 _TRACE_HEADER_FALLBACK = "x-request-id"
@@ -637,16 +640,29 @@ class TenantContextMiddleware(LayerMiddleware):
     """
 
     layer = Layer.TENANT_CONTEXT
-    __slots__ = ("_default", "_required")
+    __slots__ = ("_default", "_required", "_service")
 
-    def __init__(self, *, default_tenant: str | None = None, required: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        default_tenant: str | None = None,
+        required: bool = False,
+        service: Any = None,
+    ) -> None:
         self._default = default_tenant
         self._required = required
+        #: 传了 ``TenantService`` 就走完整的「解析 + 目录校验 + 状态校验」；
+        #: 不传则沿用旧行为（只信上游已写好的值）。两条路都留着，是因为
+        #: 只做透传的部署（网关已解析完）不该被迫再查一次库。
+        self._service = service
 
     async def handle(
         self, scope: Scope, receive: Receive, send: Send, call_next: CallNext
     ) -> None:
         state = _state(scope)
+        if self._service is not None:
+            await self._handle_with_service(scope, state, receive, send, call_next)
+            return
         tenant = state.get(TENANT_KEY) or self._default
         if tenant:
             state[TENANT_KEY] = tenant
@@ -659,6 +675,28 @@ class TenantContextMiddleware(LayerMiddleware):
                     "该接口必须携带租户身份，当前凭证里没有 tenant_id",
                 ),
             )
+            return
+        await call_next(scope, receive, send)
+
+    async def _handle_with_service(
+        self,
+        scope: Scope,
+        state: dict[str, Any],
+        receive: Receive,
+        send: Send,
+        call_next: CallNext,
+    ) -> None:
+        header = _header(scope, self._service.header_name) or ""
+        try:
+            self._service.attach(
+                state,
+                principal=state.get(PRINCIPAL_KEY),
+                headers={self._service.header_name: header} if header else {},
+                host=_header(scope, "host") or "",
+            )
+        except TenantError as exc:
+            # 租户错误一律当业务分支：回 403 + 具体代号，不打堆栈。
+            await _emit(send, Response.error(exc.status, exc.code, str(exc)))
             return
         await call_next(scope, receive, send)
 

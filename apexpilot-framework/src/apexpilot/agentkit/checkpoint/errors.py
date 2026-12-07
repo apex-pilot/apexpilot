@@ -47,6 +47,24 @@ class AlreadyResolvedError(CheckpointError):
         self.status = status
 
 
+class AlreadyResumedError(CheckpointError):
+    """审批已被消费：同一个批准只能执行一次。
+
+    为什么不复用 :class:`AlreadyResolvedError`：那是「人做了两次决定」——
+    冲突在审批侧，业务方只需要看到结论。这里是「同一个决定被执行了两次」——
+    冲突在执行侧，后果是**副作用重复**（转了两笔账、发了两封邮件），
+    调用方必须能分辨这两种情况才能决定是忽略还是告警。
+    """
+
+    def __init__(self, approval_id: str, resumed_at: str) -> None:
+        self.approval_id = approval_id
+        self.resumed_at = resumed_at
+        super().__init__(
+            f"审批 {approval_id!r} 已在 {resumed_at} 被消费，不能重复恢复执行"
+            "——同一个批准只允许执行一次，重复执行会让副作用发生两遍"
+        )
+
+
 class StaleInterruptError(CheckpointError):
     """fencing 校验失败：审批指向的检查点已经不是最新版本。
 

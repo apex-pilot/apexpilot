@@ -15,6 +15,7 @@ from typing import Any, Callable, Protocol, runtime_checkable
 from ...kernel import RelationalStore
 from .errors import (
     AlreadyResolvedError,
+    AlreadyResumedError,
     CannotResumeError,
     CheckpointError,
     MissingCheckpointError,
@@ -91,6 +92,17 @@ class InterruptStore(Protocol):
         reason: str = "",
     ) -> PendingInterrupt:
         """把 ``pending`` 迁到终态。**已被处理时抛 AlreadyResolvedError**。"""
+
+    def mark_resumed(self, approval_id: str, *, at: str | None = None) -> PendingInterrupt:
+        """**原子认领**：把审批标记为「已被某个执行者消费」。
+
+        必须是条件更新（未消费才写得进去）：两个执行者同时拿同一个批准恢复，
+        只有一个能成功，另一个收到 :class:`AlreadyResumedError`。先查再写不行——
+        默认隔离级别下两边都能读到「未消费」。
+
+        为什么消费在执行**开始**而不是结束：审批授权的是一次副作用，执行失败
+        也不该让同一个批准再去执行第二次。要重试就重新走审批。
+        """
 
     def pending(self, thread_id: str | None = None) -> tuple[PendingInterrupt, ...]:
         """跨线程列出待处理——这就是「独立表」换来的那个视图。"""
@@ -209,6 +221,17 @@ class MemoryInterruptStore:
             if current.is_terminal:
                 raise AlreadyResolvedError(approval_id, current.status, current.resolved_by)
             updated = current.resolved(status, by=by, reason=reason)
+            self._records[approval_id] = updated
+        return updated
+
+    def mark_resumed(self, approval_id: str, *, at: str | None = None) -> PendingInterrupt:
+        with self._lock:
+            current = self._records.get(approval_id)
+            if current is None:
+                raise UnknownApprovalError(approval_id)
+            if current.is_consumed:
+                raise AlreadyResumedError(approval_id, current.resumed_at or "")
+            updated = current.consumed(at=at)
             self._records[approval_id] = updated
         return updated
 
@@ -427,7 +450,8 @@ class SqlInterruptStore:
             " assigned_to TEXT,"
             " resolved_at TEXT,"
             " resolved_by TEXT,"
-            " reason TEXT NOT NULL DEFAULT ''"
+            " reason TEXT NOT NULL DEFAULT '',"
+            " resumed_at TEXT"
             ")"
         )
 
@@ -435,8 +459,8 @@ class SqlInterruptStore:
         affected = self._store.execute(
             f"INSERT INTO {self._table}"
             " (approval_id, thread_id, checkpoint_version, node_id, request, payload,"
-            "  status, deadline, assigned_to, resolved_at, resolved_by, reason)"
-            " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+            "  status, deadline, assigned_to, resolved_at, resolved_by, reason, resumed_at)"
+            " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
             f" WHERE NOT EXISTS (SELECT 1 FROM {self._table} WHERE approval_id = ?)",
             (
                 record.approval_id,
@@ -451,6 +475,7 @@ class SqlInterruptStore:
                 record.resolved_at,
                 record.resolved_by,
                 record.reason,
+                record.resumed_at,
                 record.approval_id,
             ),
         )
@@ -490,6 +515,22 @@ class SqlInterruptStore:
             raise AlreadyResolvedError(approval_id, latest.status, latest.resolved_by)
         return self.get(approval_id)
 
+    def mark_resumed(self, approval_id: str, *, at: str | None = None) -> PendingInterrupt:
+        current = self.get(approval_id)
+        if current.is_consumed:
+            raise AlreadyResumedError(approval_id, current.resumed_at or "")
+        resumed_at = at or utc_now()
+        affected = self._store.execute(
+            f"UPDATE {self._table} SET resumed_at = ?"
+            " WHERE approval_id = ? AND resumed_at IS NULL",
+            (resumed_at, approval_id),
+        )
+        if affected == 0:
+            # 读完到写之间被人抢先认领了：如实报冲突，而不是两个都执行
+            latest = self.get(approval_id)
+            raise AlreadyResumedError(approval_id, latest.resumed_at or "")
+        return self.get(approval_id)
+
     def pending(self, thread_id: str | None = None) -> tuple[PendingInterrupt, ...]:
         if thread_id is None:
             rows = self._store.query(
@@ -513,6 +554,18 @@ class SqlInterruptStore:
         self._store.execute(f"DELETE FROM {self._table}")
 
 
+def _column(row: Any, name: str) -> str | None:
+    """安全读一列：老表没有该列时返回 ``None`` 而不是 KeyError。"""
+    try:
+        keys = row.keys()
+    except AttributeError:
+        return None
+    if name not in keys:
+        return None
+    value = row[name]
+    return None if value is None else str(value)
+
+
 def _row_to_interrupt(row: Any) -> PendingInterrupt:
     return PendingInterrupt(
         approval_id=str(row["approval_id"]),
@@ -527,6 +580,8 @@ def _row_to_interrupt(row: Any) -> PendingInterrupt:
         resolved_at=(str(row["resolved_at"]) if row["resolved_at"] is not None else None),
         resolved_by=(str(row["resolved_by"]) if row["resolved_by"] is not None else None),
         reason=str(row["reason"] or ""),
+        # 老库可能没有这一列：读不到就当「未消费」，不让升级把已有审批全废掉
+        resumed_at=(_column(row, "resumed_at") if _column(row, "resumed_at") is not None else None),
     )
 
 
@@ -591,6 +646,11 @@ def plan_resume(
     record = interrupts.get(approval_id)
     if record.status not in allowed:
         raise CannotResumeError(approval_id, record.status)
+    # 第四道：同一条审批只能执行一次。
+    # fencing 只看「检查点是不是最新」，挡不住「同一个最新检查点被执行两遍」——
+    # 那种情况下版本号完全合法，副作用却会发生两遍。
+    if record.is_consumed:
+        raise AlreadyResumedError(approval_id, record.resumed_at or "")
 
     checkpoint = checkpoints.load(record.thread_id, record.checkpoint_version)
     latest = checkpoints.latest(record.thread_id)

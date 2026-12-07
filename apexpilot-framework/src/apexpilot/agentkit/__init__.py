@@ -24,12 +24,14 @@ from .agent import (
     MemoryPolicy,
 )
 from .compress import SUMMARY_PREFIX, CompressionResult, SummaryCache, compress_history
+from .graph import Graph, GraphError, chain
 from .idempotency import (
     DEFAULT_TTL_SECONDS,
     IdempotencyStore,
     MemoryIdempotencyStore,
     idempotent,
 )
+from .memory import HistoryWindow, trim_history
 from .message import (
     MESSAGE_SCHEMA_VERSION,
     BlockKind,
@@ -53,6 +55,7 @@ from .model import (
     ModelTimeoutError,
     Usage,
 )
+from .prompt import FewShot, PromptError, PromptTemplate, system_message
 from .recall import (
     RECALL_PREFIX,
     RecallHit,
@@ -63,12 +66,15 @@ from .recall import (
 from .replay import (
     ArgumentChange,
     ArgumentDiff,
+    ConsistencyReport,
+    DeterminismPolicy,
     DiffKind,
     FileTapeStore,
     MemoryTapeStore,
     SequenceDiff,
     SequenceError,
     SequenceReport,
+    StateMismatch,
     TapeEntry,
     TapeError,
     TapeMissError,
@@ -76,9 +82,11 @@ from .replay import (
     TapeProvider,
     ToolStep,
     compare_sequences,
+    diff_states,
     tape_key,
     tool_sequence,
     tool_sequence_from_chunks,
+    verify_replay,
 )
 from .sandbox import (
     Enforced,
@@ -90,6 +98,7 @@ from .sandbox import (
     SandboxRegistry,
     SubprocessSandbox,
 )
+from .state import State, apply_reducers, fingerprint, merge_value
 from .tool import (
     ToolArgumentError,
     ToolError,
@@ -103,6 +112,24 @@ from .tool import (
 )
 
 __all__ = (
+    "ConsistencyReport",
+    "DeterminismPolicy",
+    "StateMismatch",
+    "diff_states",
+    "verify_replay",
+    "FewShot",
+    "Graph",
+    "GraphError",
+    "HistoryWindow",
+    "PromptError",
+    "PromptTemplate",
+    "State",
+    "apply_reducers",
+    "chain",
+    "fingerprint",
+    "merge_value",
+    "system_message",
+    "trim_history",
     # 单 agent
     "Agent",
     "AgentLimits",

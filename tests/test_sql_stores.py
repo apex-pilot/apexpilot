@@ -375,9 +375,7 @@ def test_sql_and_memory_approval_stores_agree(db: SqliteRelationalStore) -> None
         store.attach(ApprovalRequest(approval_id="ap_1", policy=policy))
         for approver in ("bob", "alice"):
             store.record(
-                ApprovalDecision(
-                    approval_id="ap_1", approver=approver, decision=Decision.APPROVE
-                )
+                ApprovalDecision(approval_id="ap_1", approver=approver, decision=Decision.APPROVE)
             )
 
         assert store.has_request("ap_1") is True
@@ -385,9 +383,7 @@ def test_sql_and_memory_approval_stores_agree(db: SqliteRelationalStore) -> None
         assert [vote.approver for vote in store.decisions_of("ap_1")] == ["bob", "alice"]
         with pytest.raises(DuplicateDecisionError):
             store.record(
-                ApprovalDecision(
-                    approval_id="ap_1", approver="alice", decision=Decision.REJECT
-                )
+                ApprovalDecision(approval_id="ap_1", approver="alice", decision=Decision.REJECT)
             )
 
 
