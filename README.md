@@ -86,7 +86,7 @@ apex contract ./user_profile  # 插件契约检查，全绿才算合规
 
 ## 在线试用
 
-[sdk.itstudy.vip](https://sdk.itstudy.vip) —— 每个能力都能点开真跑一次，看到真实返回，不是录屏也不是 mock。
+[http://sdk.itstudy.vip/](https://sdk.itstudy.vip) —— 每个能力都能点开真跑一次，看到真实返回，不是录屏也不是 mock。
 
 有副作用的端点（插件安装、子进程探测、模型配置写入）在演示站上被禁用，那里会明确告诉你原因。
 

@@ -33,9 +33,8 @@ dependencies = []
 [project.urls]
 Homepage = "https://sdk.itstudy.vip"
 Documentation = "https://sdk.itstudy.vip/docs/"
-# 仓库地址：建好 GitHub 仓库后把 owner 换成实际的
-Repository = "https://github.com/zhengzhengli/apexpilot"
-Issues = "https://github.com/zhengzhengli/apexpilot/issues"
+Repository = "https://github.com/Kelley-Li/apexpilot"
+Issues = "https://github.com/Kelley-Li/apexpilot/issues"
 
 # CLI 只用标准库实现，装完包即可用 `apex`
 [project.scripts]
