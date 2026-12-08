@@ -189,8 +189,16 @@ async def test_invalid_value_rejected(store: Any) -> None:
 
 
 async def test_scope_and_key_validation() -> None:
-    with pytest.raises(MemoryInvalidError):
-        MemoryScope("galaxy", "x")
+    # 契约（2026-12-07 起）：scope.type 不限定具体取值，只校验命名格式。
+    # 分域粒度是业务概念，框架不该枚举——宿主需要 project / binding / agent /
+    # user_agent / session 这类更细的层级，硬编码白名单会让框架绑死宿主的业务模型。
+    assert MemoryScope("project", "x").type == "project"
+    assert MemoryScope("user_agent", "x").type == "user_agent"
+    assert MemoryScope("session", "x").type == "session"
+    # 但格式必须站得住：大写、空格、空串、连字符、数字开头都拒
+    for bad in ("Galaxy", "my scope", "", "user-agent", "1user"):
+        with pytest.raises(MemoryInvalidError):
+            MemoryScope(bad, "x")
     with pytest.raises(MemoryInvalidError):
         MemoryScope("user", "  ")
     with pytest.raises(MemoryInvalidError):

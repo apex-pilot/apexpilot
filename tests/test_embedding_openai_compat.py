@@ -62,6 +62,32 @@ def test_known_model_dim_is_inferred() -> None:
     assert emb2.dim == 3072
 
 
+def test_model_name_with_tag_resolves_dim() -> None:
+    """ollama 拉下来的模型名带 ``:latest``，不该因此要求显式传 dim。
+
+    这是实际踩到的：宿主库里配的 ``bge-m3:latest``，维度表里是 ``bge-m3``，
+    精确匹配失败会抛「未知模型」——但调用方并不知道 SDK 有这么一张维度表，
+    更不知道问题出在一个 tag 后缀上。
+    """
+    emb = OpenAICompatEmbedding(api_key="k", model="bge-m3:latest")
+    assert emb.dim == 1024
+    # model_id 必须保留**原始**名字（带 tag）：排查「换了模型没重入库」时，
+    # 去掉 tag 反而丢掉了区分度
+    assert "bge-m3:latest" in emb.model_id
+
+
+def test_tag_stripping_does_not_mask_real_unknown_model() -> None:
+    """去 tag 只对已知模型生效，不能把真正的未知模型蒙混过关。"""
+    with pytest.raises(EmbeddingError, match="未知模型"):
+        OpenAICompatEmbedding(api_key="k", model="mystery-model:v2")
+
+
+def test_explicit_dim_wins_over_table() -> None:
+    """显式 dim 优先级最高——换维度是要换模型的人才会做的事，得允许。"""
+    emb = OpenAICompatEmbedding(api_key="k", model="bge-m3:latest", dim=768)
+    assert emb.dim == 768
+
+
 def test_rejects_bad_params() -> None:
     with pytest.raises(EmbeddingError):
         OpenAICompatEmbedding(api_key="k", dim=0)

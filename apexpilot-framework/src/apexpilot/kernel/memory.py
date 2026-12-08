@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping, Protocol, Tuple, runtime_checkable
 
 __all__ = (
+    "AsyncMemoryStore",
     "MemoryEntry",
     "MemoryError",
     "MemoryHit",
@@ -33,13 +35,23 @@ __all__ = (
 )
 
 SCOPE_TYPES: Tuple[str, ...] = ("app", "tenant", "user", "thread")
-"""合法的分域类型。
+"""内置的常用分域类型。**不是白名单**，宿主可以自定义。
 
 ``tenant`` 与 ``user`` 并列而不是做成独立字段：两者是同一件事（按主体隔离）的
 不同取值。抽象成 scope 之后，Q-12 的 ``isolated`` / ``shared`` 两种拓扑共用同
 一套代码；若把 ``tenant_id`` 做成独立维度，``isolated`` 拓扑会永远传一个恒定的
 假租户，那个字段迟早变成无意义的仪式。
+
+**为什么改成开放取值**（2026-12-07，替换 ApexPilot server 时暴露）：分域粒度是
+**业务概念**，框架无从枚举。宿主需要 ``project`` / ``binding`` / ``agent`` /
+``user_agent`` / ``session`` 这类更细的层级，把它们硬塞进默认元组会让框架绑死
+某个宿主的业务模型——这正是「SDK 不绑宿主」要避免的。所以校验从「属于白名单」
+改为「符合命名格式」：拼错仍有保护（``prject`` 会被拒），新增分域无需改框架。
 """
+
+#: scope.type 的命名格式：小写字母开头，允许小写字母 / 数字 / 下划线。
+#: 只挡明显的拼写错误（大写、空格、连字符），不限定具体业务取值。
+_SCOPE_TYPE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 class MemoryError(Exception):
@@ -92,9 +104,14 @@ class MemoryScope:
     id: str
 
     def __post_init__(self) -> None:
-        if self.type not in SCOPE_TYPES:
+        if not isinstance(self.type, str) or not self.type:
             raise MemoryInvalidError(
-                f"未知的 scope 类型 {self.type!r}，合法值：{', '.join(SCOPE_TYPES)}"
+                f"scope.type 不能为空（内置常用值：{', '.join(SCOPE_TYPES)}）"
+            )
+        if not _SCOPE_TYPE_PATTERN.match(self.type):
+            raise MemoryInvalidError(
+                f"scope.type 格式非法 {self.type!r}：需小写字母开头，"
+                f"只含小写字母 / 数字 / 下划线（内置常用值：{', '.join(SCOPE_TYPES)}）"
             )
         if not self.id or not str(self.id).strip():
             raise MemoryInvalidError(f"scope.id 不能为空（type={self.type!r}）")
@@ -219,3 +236,42 @@ class MemoryStore(Protocol):
 
     def delete(self, scope: MemoryScope, kind: str, key: str) -> bool:
         """删除，返回是否真的删掉了（不存在的 key 返回 ``False``，不抛错）。"""
+
+
+@runtime_checkable
+class AsyncMemoryStore(Protocol):
+    """异步版记忆存储：语义与 :class:`MemoryStore` **完全一致**，只是每个方法要 ``await``。
+
+    **为什么需要两个协议而不是一个**：宿主的持久化几乎都是 async 的（MySQL /
+    Postgres / Redis 客户端都以 async 为主）。如果只给同步协议，宿主只有两条路——
+    在同步方法里 ``asyncio.run()``（运行中的事件循环会直接拒绝），或另起线程跑
+    独立 loop（把并发模型搞乱，异常传播也变得难追溯）。两条都不该逼使用者走。
+
+    **不需要显式声明继承**：:class:`~apexpilot.modules.memory.MemoryService` 用
+    ``inspect.isawaitable`` 探测返回值，只要方法返回可等待对象就会被正确 await。
+    保留这个 Protocol 是为了让类型检查器和 IDE 知道“存在这种实现形态”。
+
+    ``put`` 的 ``expected_version`` 语义与同步版一致：不符抛
+    :class:`StaleMemoryError`。
+    """
+
+    async def put(
+        self, entry: MemoryEntry, *, expected_version: int | None = None
+    ) -> MemoryEntry:
+        """写入或覆盖，返回落库后的条目（``version`` 已递增）。"""
+
+    async def get(self, scope: MemoryScope, kind: str, key: str) -> MemoryEntry | None:
+        """取一条，不存在返回 ``None``。"""
+
+    async def list(
+        self,
+        scope: MemoryScope,
+        *,
+        kind: str | None = None,
+        limit: int = 100,
+        prefix: str | None = None,
+    ) -> Tuple[MemoryEntry, ...]:
+        """列出某个 scope 下的记忆，按 ``updated_at`` 降序。"""
+
+    async def delete(self, scope: MemoryScope, kind: str, key: str) -> bool:
+        """删除，返回是否真的删掉了。"""

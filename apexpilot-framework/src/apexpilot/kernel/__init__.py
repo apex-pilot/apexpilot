@@ -102,6 +102,7 @@ from .graph import (
 from .logging import get_logger
 from .memory import (
     SCOPE_TYPES,
+    AsyncMemoryStore,
     MemoryEntry,
     MemoryError,
     MemoryHit,
@@ -332,6 +333,7 @@ __all__ = (
     "cosine_similarity",
     # 长期记忆（SPI）
     "MemoryStore",
+    "AsyncMemoryStore",
     "MemoryEntry",
     "MemoryScope",
     "MemoryHit",

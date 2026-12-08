@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence, Tuple
@@ -66,6 +67,28 @@ class MemoryService:
         """是否开启语义召回（注入了嵌入与向量库）。关掉不是错误配置，是降级。"""
         return self._embeddings is not None and self._vectors is not None
 
+    # ------------------------------------------------------------------ 内部
+    async def _call(self, name: str, /, *args: Any, **kwargs: Any) -> Any:
+        """调用 store 上的一个方法，**自动 await 异步实现**。
+
+        用 ``inspect.isawaitable`` 探测返回值，而不是 ``isinstance(store,
+        AsyncMemoryStore)``：宿主常把存储写成“同步方法内部返回 coroutine”的混合
+        形态，类型检查会漏掉；而探测返回值对两种写法都成立。
+
+        这也是为什么宿主**不需要**显式声明继承 ``AsyncMemoryStore``——只要能
+        await 就能用。
+        """
+        try:
+            fn = getattr(self._store, name)
+        except AttributeError as exc:  # pragma: no cover - 实现方契约错误
+            raise MemoryError(
+                f"store 缺少 {name}() 方法：实现 MemoryStore 或 AsyncMemoryStore 的四个方法"
+            ) from exc
+        result = fn(*args, **kwargs)
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
     # ------------------------------------------------------------------ 写入
     async def put(
         self,
@@ -99,21 +122,48 @@ class MemoryService:
             meta=dict(meta or {}),
             expires_at=expires_at,
         )
-        stored = self._store.put(entry, expected_version=expected_version)
+        stored = await self._call("put", entry, expected_version=expected_version)
         await self._sync_index(stored)
         return stored
 
     async def forget(self, scope: MemoryScope, kind: str, key: str) -> bool:
         """删除一条记忆及其语义索引。"""
-        removed = self._store.delete(scope, kind, key)
+        removed = await self._call("delete", scope, kind, key)
         if self._vectors is not None:
             self._vectors.delete([_vector_id(self._namespace, scope, kind, key)])
         return removed
 
+    async def delete(self, scope: MemoryScope, kind: str, key: str) -> bool:
+        """``forget`` 的别名，与 :meth:`MemoryStore.delete` 同名。
+
+        两套名字并存是因为它们描述的层次不同：``forget`` 是记忆语义（用户让系统
+        “忘掉这件事”），``delete`` 是存储语义（删一条记录）。但调用方不该为了记住
+        “到底哪个叫哪个”去翻文档，所以两个都给，行为完全一致。
+        """
+        return await self.forget(scope, kind, key)
+
     # ------------------------------------------------------------------ 查询
     def get(self, scope: MemoryScope, kind: str, key: str) -> MemoryEntry | None:
-        """取一条。已过期视为不存在（返回 ``None``）。"""
+        """取一条。已过期视为不存在（返回 ``None``）。
+
+        存储是**异步实现**时请改用 ``await service.aget(...)``：同步方法里不能等待
+        协程，这里 fail-fast 而不是把一个 coroutine 当值返回——否则调用方写
+        ``if entry:`` 会恒为真，问题要到很后面才暴露。
+        """
         entry = self._store.get(scope, kind, key)
+        if inspect.isawaitable(entry):
+            entry.close()  # 避免 "coroutine was never awaited" 警告
+            raise MemoryError(
+                "store 是异步实现，请改用 `await service.aget(...)`："
+                "同步的 get() 无法在事件循环里等待它"
+            )
+        if entry is not None and entry.is_expired():
+            return None
+        return entry
+
+    async def aget(self, scope: MemoryScope, kind: str, key: str) -> MemoryEntry | None:
+        """``get`` 的异步版：同步 / 异步 store 都能用。"""
+        entry = await self._call("get", scope, kind, key)
         if entry is not None and entry.is_expired():
             return None
         return entry
@@ -126,12 +176,72 @@ class MemoryService:
         limit: int = 100,
         prefix: str | None = None,
     ) -> Tuple[MemoryEntry, ...]:
-        """列一批。已过期的不返回（因此结果可能少于 ``limit``）。"""
-        return tuple(
-            entry
-            for entry in self._store.list(scope, kind=kind, limit=limit, prefix=prefix)
-            if not entry.is_expired()
-        )
+        """列一批。已过期的不返回（因此结果可能少于 ``limit``）。
+
+        异步 store 请用 ``await service.aitems(...)``。
+        """
+        listed = self._store.list(scope, kind=kind, limit=limit, prefix=prefix)
+        if inspect.isawaitable(listed):
+            listed.close()
+            raise MemoryError("store 是异步实现，请改用 `await service.aitems(...)`")
+        return tuple(entry for entry in listed if not entry.is_expired())
+
+    def list(
+        self,
+        scope: MemoryScope,
+        *,
+        kind: str | None = None,
+        limit: int = 100,
+        prefix: str | None = None,
+    ) -> Tuple[MemoryEntry, ...]:
+        """``items`` 的别名，与 :meth:`MemoryStore.list` 同名。
+
+        两套名字并存是因为语义层次不同：``items`` 强调「一堆记忆条目」，
+        ``list`` 强调「列一批」这个动作。但调用方不该为了记住哪个叫哪个去翻
+        文档，所以两个都给，行为完全一致。
+        """
+        return self.items(scope, kind=kind, limit=limit, prefix=prefix)
+
+    async def aitems(
+        self,
+        scope: MemoryScope,
+        *,
+        kind: str | None = None,
+        limit: int = 100,
+        prefix: str | None = None,
+    ) -> Tuple[MemoryEntry, ...]:
+        """``items`` 的异步版：同步 / 异步 store 都能用。"""
+        listed = await self._call("list", scope, kind=kind, limit=limit, prefix=prefix)
+        return tuple(entry for entry in listed if not entry.is_expired())
+
+    def digest(
+        self,
+        scope: MemoryScope | Sequence[MemoryScope],
+        *,
+        max_per_kind: int = 10,
+    ) -> dict[str, list[MemoryEntry]]:
+        """按 ``kind`` 分组并截断，供宿主拼 prompt 用。
+
+        **只分组、不渲染文本**：模板（``"## 事实\\n- xxx"``）是宿主的文案风格，
+        框架定不了也不该定。收上来的只有两件所有宿主都会重复写的逻辑：
+
+        1. 按 ``kind`` 分组
+        2. 每组截断到 ``max_per_kind`` 条——防止记忆淹没 prompt。各自实现的
+           差异只会让行为难以预测，而每一家的默认值几乎都是“10 条”左右。
+
+        给一组 scope 时按传入顺序合并：``user`` 层的偏好与 ``thread`` 层的上下文
+        分层注入就靠这个。
+        """
+        if max_per_kind <= 0:
+            raise MemoryError(f"max_per_kind 必须为正数，当前为 {max_per_kind!r}")
+        grouped: dict[str, list[MemoryEntry]] = {}
+        for one in _scope_list(scope):
+            # 多取一批再截断：某类条目占比很高时，只取 max_per_kind 条会漏掉其它类
+            for entry in self.items(one, limit=max_per_kind * 20):
+                bucket = grouped.setdefault(entry.kind, [])
+                if len(bucket) < max_per_kind:
+                    bucket.append(entry)
+        return grouped
 
     def purge_expired(self, scope: MemoryScope | Sequence[MemoryScope]) -> int:
         """物理删除已过期的记忆（连同语义索引）。返回删除条数。
@@ -145,10 +255,35 @@ class MemoryService:
         removed = 0
         for one in _scope_list(scope):
             # 多取一批：过期的可能夹在当中，只取 limit 条会漏
-            for entry in self._store.list(one, limit=1000):
+            listed = self._store.list(one, limit=1000)
+            if inspect.isawaitable(listed):
+                listed.close()
+                raise MemoryError(
+                    "store 是异步实现，请改用 `await service.apurge_expired(...)`"
+                )
+            for entry in listed:
                 if not entry.is_expired():
                     continue
-                if self._store.delete(one, entry.kind, entry.key):
+                deleted = self._store.delete(one, entry.kind, entry.key)
+                if inspect.isawaitable(deleted):
+                    deleted.close()
+                    raise MemoryError(
+                        "store 是异步实现，请改用 `await service.apurge_expired(...)`"
+                    )
+                if deleted:
+                    removed += 1
+                    if self._vectors is not None:
+                        self._vectors.delete([entry.vector_id(self._namespace)])
+        return removed
+
+    async def apurge_expired(self, scope: MemoryScope | Sequence[MemoryScope]) -> int:
+        """``purge_expired`` 的异步版：同步 / 异步 store 都能用。"""
+        removed = 0
+        for one in _scope_list(scope):
+            for entry in await self._call("list", one, limit=1000):
+                if not entry.is_expired():
+                    continue
+                if await self._call("delete", one, entry.kind, entry.key):
                     removed += 1
                     if self._vectors is not None:
                         self._vectors.delete([entry.vector_id(self._namespace)])

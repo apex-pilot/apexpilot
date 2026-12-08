@@ -47,6 +47,24 @@ _KNOWN_DIMS: Mapping[str, int] = {
 _DEFAULT_BATCH = 64
 
 
+def _resolve_dim(model: str) -> int | None:
+    """按模型名查维度。先精确匹配，再去掉 ``:tag`` 后缀匹配。
+
+    后者是刚需：从 ollama 拉下来的模型名天然带 tag（``bge-m3:latest``），
+    而维度表里存的是不带 tag 的名字。要求调用方因为这个后缀额外传 ``dim``，
+    等于把供应商的命名习惯变成使用负担。
+
+    只去掉**第一个**冒号及其后内容：模型名里带冒号的真实情况极少，
+    而 ``bge-m3:latest`` / ``qwen2:7b`` 这种 tag 形式是常态。
+    """
+    if model in _KNOWN_DIMS:
+        return _KNOWN_DIMS[model]
+    base, sep, _tag = model.partition(":")
+    if sep and base in _KNOWN_DIMS:
+        return _KNOWN_DIMS[base]
+    return None
+
+
 class OpenAICompatEmbedding:
     """走 ``POST {base_url}/embeddings`` 的嵌入实现。
 
@@ -93,11 +111,12 @@ class OpenAICompatEmbedding:
             raise EmbeddingError("OpenAICompatEmbedding 需要 base_url")
         if not model or not model.strip():
             raise EmbeddingError("OpenAICompatEmbedding 需要 model")
-        resolved_dim = dim if dim is not None else _KNOWN_DIMS.get(model)
+        resolved_dim = dim if dim is not None else _resolve_dim(model)
         if resolved_dim is None:
             raise EmbeddingError(
                 f"未知模型 {model!r} 的维度，请显式传 dim=；"
                 f"已知模型：{', '.join(sorted(_KNOWN_DIMS))}"
+                f"（带 :tag 后缀的名字会先去掉后缀再查）"
             )
         if resolved_dim <= 0:
             raise EmbeddingError(f"dim 必须为正数，当前 {resolved_dim!r}")
