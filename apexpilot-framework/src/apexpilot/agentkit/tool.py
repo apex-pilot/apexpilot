@@ -348,6 +348,11 @@ class ToolResult:
     tool_call_id: Optional[str] = None
 
 
+#: ``@tool`` 之后还要能读到的原函数元信息。
+#: ``frozen=True`` 不能赋值，只能用 ``__getattr__`` 代理。
+_PROXIED_ATTRS = frozenset({"__name__", "__qualname__", "__module__", "__doc__", "__wrapped__"})
+
+
 # ------------------------------------------------------------------------ 工具定义
 @dataclass(frozen=True)
 class ToolSpec:
@@ -367,6 +372,13 @@ class ToolSpec:
         if not callable(self.fn):
             raise ToolError(f"工具 {self.id} 的 fn 必须可调用")
         object.__setattr__(self, "_name", self._name or flatten_tool_name(self.id))
+
+        # ``__doc__`` 必须直接写到实例上：类上的 ``ToolSpec.__doc__`` 会先被查到，
+        # ``__getattr__`` 根本不会触发。不修的话 ``@tool`` 之后 ``fn.__doc__``
+        # 返回的是「一个可供模型调用的工具……」这句类文档，而不是使用者写的说明。
+        target = inspect.unwrap(self.fn)
+        if "__doc__" not in self.__dict__:
+            object.__setattr__(self, "__doc__", getattr(target, "__doc__", None))
 
     @property
     def name(self) -> str:
@@ -396,6 +408,38 @@ class ToolSpec:
             strict=strict,
             timeout=timeout,
         )
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """直接调用底层函数，**不做参数校验**。
+
+        为什么需要：``@tool`` 之后这个函数还得能在测试、内部编排里当普通函数用。
+        否则被装饰一次就失去「函数」身份，只能写 ``await spec.ainvoke({"x": 1})``
+        自己拼 dict——既不自然，也让调用方被迫知道 ToolSpec 的存在。
+
+        需要按 Schema 校验参数时用 :meth:`ainvoke`：那是给模型准备的入口，
+        它同时负责把异常转成 ``ToolResult(ok=False)``，不让错误穿透执行链。
+
+        注意：本方法**不校验也不捕获**，参数错了就让 Python 自己报 TypeError，
+        工具内部抛的异常也原样上浮——这两件事都是调用方（不是模型）自己写错的，
+        包成 ``ok=False`` 反而掩盖问题。
+        """
+        return self.fn(*args, **kwargs)
+
+    def __getattr__(self, item: str) -> Any:
+        """把元信息代理到原函数。
+
+        ``frozen=True`` 不能直接赋值，但装饰器不该让函数丢掉身份：``@tool`` 之后
+        ``fn.__name__`` / ``fn.__doc__`` 仍要能读，否则日志里、测试失败信息里、
+        ``functools.wraps`` 链里全是 ``ToolSpec``，根本看不出是哪个工具。
+
+        只代理白名单里的几个名字，其余属性缺失照常抛 ``AttributeError``——
+        不能让 ``hasattr(spec, "任何东西")`` 都返回 True。
+        """
+        if item in _PROXIED_ATTRS:
+            # 用 object.__getattribute__ 避开自递归（若 fn 尚未赋值，__getattr__ 会重入）
+            fn = object.__getattribute__(self, "fn")
+            return getattr(inspect.unwrap(fn), item, None)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {item!r}")
 
     def schema(self) -> dict[str, Any]:
         """给模型看的工具描述（扁平名 + 说明 + 参数 Schema）。"""
