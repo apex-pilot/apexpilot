@@ -1,21 +1,36 @@
-"""重排策略：三套实现，可选。
+"""重排策略：四套实现，可选。
 
 向量检索负责「从全库里捞出可能相关的 N 条」，重排负责「把这 N 条排对」。两者是
 不同的活：粗召回要宽，重排要准。
 
-三套实现各有代价，没有免费的：
+四套实现各有代价，没有免费的：
 
 - :class:`KeywordReranker`（默认）——零依赖、微秒级，靠字面重叠补向量的盲区；
 - :class:`NoReranker`——不排，直接截断。确定、可预测，适合「向量已经很准」的场景；
-- :class:`LLMReranker`——效果最好，但每次检索多一次模型调用，成本与延迟乘以候选数。
+- :class:`LLMReranker`——用模型打分，效果好但每次检索多一次模型调用；
+- :class:`HttpReranker`——调专用的交叉编码器服务（Cohere / BGE / SiliconFlow 形状），
+  比 LLM 打分更准也更便宜，是检索链路的常规配置。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import re
+import urllib.error
+import urllib.request
 from dataclasses import replace
-from typing import TYPE_CHECKING, Protocol, Sequence, Tuple, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Mapping,
+    Protocol,
+    Sequence,
+    Tuple,
+    runtime_checkable,
+)
 
 from ...agentkit.message import Message
 
@@ -25,6 +40,7 @@ if TYPE_CHECKING:  # 仅为类型检查：运行时不需要 import 模型层
 from .models import SearchHit
 
 __all__ = (
+    "HttpReranker",
     "KeywordReranker",
     "LLMReranker",
     "NoReranker",
@@ -112,6 +128,145 @@ class KeywordReranker:
         # 同分按 chunk_id 升序：结果必须确定，否则同样查询两次可能不同
         scored.sort(key=lambda item: (-item.score, item.chunk.chunk_id))
         return tuple(scored[:top_k])
+
+
+def _sigmoid(value: float) -> float:
+    """把任意实数压到 (0, 1)。
+
+    很多 rerank 服务返回未归一化的 logit（如 ``-3.2``），跨查询不可比，也不能
+    直接和向量分混算。溢出时按符号取边界值，不抛异常。
+    """
+    try:
+        return 1.0 / (1.0 + math.exp(-value))
+    except OverflowError:
+        return 0.0 if value < 0 else 1.0
+
+
+def _urllib_transport(
+    url: str, headers: Mapping[str, str], body: bytes, timeout: float
+) -> Mapping[str, Any]:
+    """默认发送函数：零依赖 urllib。"""
+    request = urllib.request.Request(
+        url, data=body, headers=dict(headers), method="POST"
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+class HttpReranker:
+    """调专用 rerank 服务重新排序（Cohere / BGE / SiliconFlow 兼容形状）。
+
+    请求：``POST {base_url}``，body ``{"model", "query", "documents": [...]}``
+    响应：``{"results": [{"index": 0, "relevance_score": 0.93}, ...]}``
+
+    **为什么不复用 :class:`LLMReranker`**：专用 reranker 是交叉编码器，对
+    ``(query, doc)`` 成对打分，比让 LLM 读一遍更准、更便宜、也更稳定。这是检索
+    链路的常规配置，不该让每个宿主自己写一遍 HTTP。
+
+    **失败保留原序**：重排是增强，服务挂了不该让检索不可用，更不该把分数覆盖成
+    0——那会把原本正确的顺序打乱。出错时原样返回前 ``top_k`` 条。
+
+    :param base_url: 重排接口地址（**完整 URL**，不是前缀）
+    :param model: 模型名。多数网关要求带上，但不一定校验
+    :param api_key: 密钥；空串时不发 Authorization 头
+    :param normalize: 对分数做 sigmoid。未经归一化的 logit 跨查询不可比；
+        归一化后落在 (0, 1)，便于与向量分混合排序
+    :param timeout: 单次请求超时（秒）
+    :param transport: 可注入的发送函数，签名
+        ``(url, headers, body, timeout) -> dict``。默认用 urllib；
+        测试与自建连接池都从这里接
+    """
+
+    __slots__ = ("_url", "_model", "_api_key", "_normalize", "_timeout", "_transport")
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str = "",
+        api_key: str = "",
+        normalize: bool = True,
+        timeout: float = 30.0,
+        transport: (
+            Callable[[str, Mapping[str, str], bytes, float], Mapping[str, Any]] | None
+        ) = None,
+    ) -> None:
+        if not base_url or not base_url.strip():
+            raise ValueError("HttpReranker 需要 base_url（完整接口地址）")
+        if timeout <= 0:
+            raise ValueError(f"timeout 必须为正数，当前 {timeout!r}")
+        self._url = base_url.strip()
+        self._model = model.strip()
+        self._api_key = api_key
+        self._normalize = normalize
+        self._timeout = timeout
+        self._transport = transport or _urllib_transport
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    @staticmethod
+    def _scores(payload: Mapping[str, Any], count: int) -> list[float] | None:
+        """按 ``index`` 把分数填回原顺序。格式不对返回 ``None``（调用方保留原序）。"""
+        results = payload.get("results")
+        if not isinstance(results, list) or not results:
+            return None
+        scores = [0.0] * count
+        for item in results:
+            if not isinstance(item, Mapping):
+                continue
+            try:
+                index = int(item.get("index", -1))
+            except (TypeError, ValueError):
+                continue
+            if not 0 <= index < count:
+                continue
+            try:
+                scores[index] = float(item.get("relevance_score", 0.0))
+            except (TypeError, ValueError):
+                scores[index] = 0.0
+        return scores
+
+    async def arerank(
+        self, query: str, hits: Sequence[SearchHit], *, top_k: int
+    ) -> Tuple[SearchHit, ...]:
+        if not hits or top_k <= 0:
+            return ()
+        text = (query or "").strip()
+        if not text:
+            return tuple(hits[:top_k])
+
+        body: dict[str, Any] = {
+            "query": text,
+            "documents": [hit.chunk.text for hit in hits],
+        }
+        if self._model:
+            body["model"] = self._model
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+        try:
+            payload = await asyncio.to_thread(
+                self._transport, self._url, self._headers(), raw, self._timeout
+            )
+            scores = self._scores(payload, len(hits))
+        except Exception:  # noqa: BLE001 - 服务不可用不该拖垮检索
+            return tuple(hits[:top_k])
+
+        if scores is None:
+            return tuple(hits[:top_k])
+        if self._normalize:
+            scores = [_sigmoid(value) for value in scores]
+
+        ranked = sorted(
+            zip(hits, scores), key=lambda pair: (-pair[1], pair[0].chunk.chunk_id)
+        )
+        return tuple(
+            replace(hit, score=score, rerank_score=score)
+            for hit, score in ranked[:top_k]
+        )
 
 
 class LLMReranker:
@@ -211,4 +366,10 @@ def reranker_by_name(name: str, *, provider: "ModelProvider | None" = None) -> R
         if provider is None:
             raise ValueError("llm 重排需要一个 ModelProvider；请显式传入")
         return LLMReranker(provider)
-    raise ValueError(f"未知重排策略 {name!r}；可选：keyword, none, llm")
+    if name == "http":
+        # 不是遗漏：http 重排必须知道服务地址，光靠一个名字构造不出来
+        raise ValueError(
+            "http 重排需要服务地址，请显式构造 "
+            "HttpReranker(base_url=..., model=..., api_key=...)"
+        )
+    raise ValueError(f"未知重排策略 {name!r}；可选：keyword, none, llm, http")

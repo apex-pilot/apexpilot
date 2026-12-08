@@ -46,6 +46,7 @@ from .parsers import (
     default_registry,
 )
 from .rerank import (
+    HttpReranker,
     KeywordReranker,
     LLMReranker,
     NoReranker,
@@ -77,6 +78,7 @@ __all__ = (
     "EmptyQueryError",
     "FixedWindowChunker",
     "HtmlParser",
+    "HttpReranker",
     "IngestResult",
     "KeywordReranker",
     "KnowledgeBase",
