@@ -48,6 +48,9 @@ sqlite = []
 # 本地持久化向量库（桌面客户端 / 单机部署）。chromadb 会带进来 numpy / onnxruntime
 # 等重依赖（上百 MB），所以只能放在 extras 里——核心包必须保持零依赖
 chroma = ["chromadb>=0.5"]
+# 服务端 / 大库向量库（需独立 Milvus 服务）。**不是客户端默认**：完整版要起
+# etcd + minio，Lite 版不支持 Windows。客户端默认用 chroma
+milvus = ["pymilvus>=2.4"]
 # 多副本共享实现（Q-22）：限流桶 / 事件中继 / 幂等 / 取消信号 / 熔断
 redis = ["redis>=5,<7"]
 # 关系库实现（Q-22）：RelationalStore / CheckpointStore / ChatStore
