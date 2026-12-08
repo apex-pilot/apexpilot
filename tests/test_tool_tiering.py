@@ -1,9 +1,7 @@
 """工具分层下发。
 
-核心断言都对着「三条不可动摇的边界」写：
-1. 延迟工具不能从 tools 数组消失（只能是 schema 退化）
-2. 显式绑定的工具必须常驻
-3. 已激活工具永不降级
+覆盖三件事：延迟工具仍留在 tools 数组里（只换 schema，不移除）；显式绑定的工具
+保持完整 schema；已激活的工具不会被降级。
 """
 
 from __future__ import annotations
@@ -69,7 +67,7 @@ class TestTiering:
         assert item["_deferred"] is True
 
     def test_deferred_keeps_name(self):
-        """边界 1：延迟工具**不能消失**，否则 API 直接 400。"""
+        """延迟只换 schema，工具本身留在数组里——API 要求 tool_use.name 必须声明过。"""
         policy = AlwaysOnPolicy(always_on=frozenset({"builtin.read_file"}))
         tiered, _ = apply_tiers(SPECS, policy=policy)
         names = [t["name"] for t in tiered]
@@ -84,7 +82,7 @@ class TestTiering:
         assert not item["description"].endswith(DEFERRED_MARK)
 
     def test_always_include_forces_full(self):
-        """边界 2：agent 绑定的工具必须常驻，否则「绑了调不动」。"""
+        """always_include 里的工具保持完整 schema，否则绑了也调不动。"""
         policy = AlwaysOnPolicy(
             always_on=frozenset({"builtin.read_file"}),
             always_include=frozenset({"mcp:github.create_issue"}),
@@ -109,7 +107,7 @@ class TestTiering:
 
 class TestActivation:
     def test_activated_restores_full_schema(self):
-        """边界 3：激活后升级回完整 schema。"""
+        """激活后恢复完整 schema。"""
         policy = AlwaysOnPolicy(always_on=frozenset({"builtin.read_file"}))
         tiered, _ = apply_tiers(SPECS, policy=policy, activated={"builtin.search_web"})
         item = _by_name(tiered, "builtin__search_web")
@@ -117,7 +115,7 @@ class TestActivation:
         assert not item["description"].endswith(DEFERRED_MARK)
 
     def test_never_downgrades(self):
-        """边界 3 的另一面：激活态单调增，不能因为不在 always_on 就又降级。"""
+        """激活态单调增：已激活的工具不会因为不在 always_on 里又被降级。"""
         policy = AlwaysOnPolicy(always_on=frozenset({"builtin.read_file"}))
         tiered, deferred = apply_tiers(SPECS, policy=policy, activated={"mcp:github.create_issue"})
         assert "mcp_github__create_issue" not in deferred
