@@ -162,7 +162,7 @@ from .tool import (
 from .trace_sink import TracingSink
 
 __all__ = (
-    # 模型响应缓存（Q-21）
+    # 模型响应缓存
     "CachePolicy",
     "CacheEntry",
     "CacheStats",
@@ -170,7 +170,7 @@ __all__ = (
     "MemoryCacheStore",
     "CachingProvider",
     "cache_key",
-    # 结构化输出（Q-20）
+    # 结构化输出
     "ResponseFormat",
     "StructuredRunner",
     "StructuredResult",
@@ -290,7 +290,7 @@ __all__ = (
     "tool_sequence_from_chunks",
     "RECALL_PREFIX",
     "default_scorer",
-    # 沙箱（可替换的工具执行边界）
+    # 沙箱（工具执行环境，可替换）
     "Sandbox",
     "SandboxError",
     "SandboxRegistry",
@@ -301,7 +301,7 @@ __all__ = (
     "Limits",
     "Enforced",
     "IsolationLevel",
-    # 出口网关（§5-1：能出网，但只许出到白名单）
+    # 出口网关（能出网，但只许出到白名单）
     "EgressPolicy",
     "EgressEndpoint",
     "EgressDecision",
@@ -309,6 +309,6 @@ __all__ = (
     "EgressGateway",
     "EgressProxy",
     "EgressProxyConfig",
-    # 事件 → span 自动配对（§5-3）
+    # 事件自动配对成 span
     "TracingSink",
 )

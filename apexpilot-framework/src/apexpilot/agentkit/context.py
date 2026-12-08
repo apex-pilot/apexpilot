@@ -1,4 +1,4 @@
-"""上下文组装（Q-26）：预算、优先级、可解释的裁剪台账。
+"""上下文组装：预算、优先级、可解释的裁剪台账。
 
 三件事，缺一件就会在线上出问题：
 
@@ -65,7 +65,7 @@ MESSAGE_OVERHEAD = 4
 
 
 class ContextOverflowError(ApexPilotError):
-    """不可丢的段（P0）自己就超了预算。
+    """硬约束段自己就超了预算。
 
     这是**配置问题**，不是运行时问题：系统提示写太长、或预算设太小。继续跑只会让
     每一次调用都被供应商拒掉，所以在这里就失败并说清是哪个段超了多少。
@@ -186,7 +186,7 @@ class Layer:
     """一段待组装的上下文。一个 ``Layer`` 是「整条丢」的最小单位。
 
     ``score`` 只对 :attr:`Priority.P2` 有意义：分数低的先丢。同一层里要保持顺序的
-    （比如历史），用 ``score`` 升序表达不了——那类请拆成多个 Layer 或直接用 P3。
+    （比如历史），用 ``score`` 升序表达不了——那类请拆成多个 Layer 或直接用 ``Priority.P3``。
     """
 
     name: str
@@ -284,9 +284,9 @@ class ContextAssembler:
         return self._budget
 
     def build(self, layers: Sequence[Layer]) -> AssembledContext:
-        """按 P0 → P1 → P2 → P3 分配预算，再按输入顺序输出。
+        """按优先级分配预算，再按输入顺序输出。
 
-        分配与输出分成两轮是必须的：分配时要按优先级来（P2 内部还要按分数），
+        分配与输出分成两轮是必须的：分配时要按优先级来（召回层内部还要按分数），
         而输出必须按语义顺序——把两者合成一轮，就得在就地改写消息序列，
         那是"顺序"和"取舍"两件事互相污染。
         """
@@ -297,7 +297,7 @@ class ContextAssembler:
         chosen_tools: Dict[int, Tuple[Any, ...]] = {}
         notes: List[str] = []
 
-        # ---- P0：硬约束。先算它，算完再谈"还剩多少能花"。
+        # ---- 硬约束层先算，算完再谈"还剩多少能花"。
         p0_tokens = 0
         for index, layer in enumerate(items):
             if layer.priority is not Priority.P0:
@@ -315,7 +315,7 @@ class ContextAssembler:
             )
         remaining = available - p0_tokens
 
-        # ---- P1：工具。按 rank 从高到低保留，裁掉的是"最不常用"的那几个。
+        # ---- 工具层按 rank 从高到低保留，裁掉的是"最不常用"的那几个。
         for index, layer in enumerate(items):
             if layer.priority is not Priority.P1 or (not layer.tools and not layer.messages):
                 continue
@@ -347,7 +347,7 @@ class ContextAssembler:
                 f"丢掉最旧 {dropped} 条" if dropped else "",
             )
 
-        # ---- P2：召回。整条丢，不切半句——半句上下文比没有更糟。
+        # ---- 召回层整条丢，不切半句——半句上下文比没有更糟。
         p2_order = sorted(
             (
                 (index, layer)
@@ -374,7 +374,7 @@ class ContextAssembler:
                     "整条丢弃（不做半句裁剪）",
                 )
 
-        # ---- P3：历史。从最新往最旧装，装不下的停。
+        # ---- 历史层从最新往最旧装，装不下的停。
         for index, layer in enumerate(items):
             if layer.priority is not Priority.P3 or not layer.messages:
                 continue

@@ -3,13 +3,13 @@
 **为什么需要它**：`_trim` 的硬截断不报错，只表现为「模型突然不遵守一开始的约束」。
 这类故障最难排查——对话看起来正常，只是早期说过的话被悄悄忘掉了。
 
-四个判断点（见 ``docs/实施/P3-上下文压缩规格.md``）：
+四个判断点：
 
 1. 摘要失败**降级到截断**，绝不阻塞对话。摘要要多调一次模型，而模型会超时、限流、
    返回空；为此新增一个失败点，比原来的截断更糟。
 2. 只作用于发给模型的**副本**，不改调用方的 ``history``。摘要有损且不可逆，而同一份
    history 可能被多次使用（重试、换模型对比）。
-3. 切分点必须落在**安全边界**（一条 user 消息处），不能拆散 ``assistant(tool_calls)``
+3. 切分点必须落在安全位置（一条 user 消息处），不能拆散 ``assistant(tool_calls)``
    与其后的 ``tool`` 消息——拆了就是孤立 tool 结果，多数模型 API 直接拒绝。
 4. 摘要消息用 ``assistant`` + 固定前缀。不用 system：很多中转只允许第一条是 system，
    中途插会被拒或被静默忽略，后者更糟（你以为压了，其实摘要被丢了）。
@@ -132,7 +132,7 @@ def _split_index(messages: Sequence[Message], keep_recent: int) -> Optional[int]
     从「倒数第 ``keep_recent`` 条」往前找最近的一条 user 消息。用户消息天然是一轮
     对话的起点，切在这里不会拆散 ``assistant(tool_calls)`` 与随后的 ``tool``。
 
-    :return: ``None`` 表示找不到安全边界（整段都没有 user 消息），此时不压缩。
+    :return: ``None`` 表示找不到安全切分点（整段都没有 user 消息），此时不压缩。
     """
     start = max(1, len(messages) - keep_recent)
     for index in range(start, 0, -1):

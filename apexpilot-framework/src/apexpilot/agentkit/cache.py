@@ -1,4 +1,4 @@
-"""模型响应缓存（Q-21）。
+"""模型响应缓存。
 
 三层分开，别混：
 
@@ -40,7 +40,7 @@ __all__ = (
 
 @dataclass(frozen=True)
 class CachePolicy:
-    """缓存策略。默认**关闭**——上收能力默认关是硬规则（裁决原则 2）。"""
+    """缓存策略。默认关闭：缓存会改变可观测行为，默认开会让排查变难。"""
 
     enabled: bool = False
     ttl: float = 300.0
@@ -96,7 +96,7 @@ class CacheStats:
 
 
 class CacheStore(Protocol):
-    """缓存后端。内存实现内置；Redis 实现见 Q-22 的 extras。"""
+    """缓存后端。内存实现内置；Redis 实现走 extras。"""
 
     def get(self, key: str) -> Optional[CacheEntry]: ...
 
@@ -108,7 +108,7 @@ class CacheStore(Protocol):
 
 
 class MemoryCacheStore:
-    """进程内实现。**只适用于单实例**——多副本必须换共享后端（Q-22）。"""
+    """进程内实现。只适用于单实例：多副本各自缓存会读到不一致的旧值。"""
 
     __slots__ = ("_entries", "_max_entries", "_clock")
 

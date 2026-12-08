@@ -116,7 +116,7 @@ class ModelChunk:
     delta_tool_calls: tuple[ToolCall, ...] = ()
     usage: Optional[Usage] = None
     finish_reason: Optional[str] = None
-    #: 这一片来自缓存回放而不是真实调用。观测与计量据此区分（Q-21）。
+    #: 这一片来自缓存回放而不是真实调用。观测与计量据此区分。
     cache_hit: bool = False
 
 
