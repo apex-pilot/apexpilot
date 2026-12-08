@@ -5,9 +5,9 @@
 - :class:`MemoryVectorStore` —— 进程内暴力检索，零依赖；单机/测试/demo 适用，
   规模上限约「几万条 × 几百维」；
 - :class:`ChromaVectorStore` —— ChromaDB 嵌入式持久化，**需要 ``[chroma]`` extras**；
-  装完即用、不用起外部服务，适合桌面客户端与单机部署；
+  装完即用、不用起外部服务，适合单机部署与嵌入式形态；
 - :class:`MilvusVectorStore` —— Milvus 服务端，**需要 ``[milvus]`` extras**；
-  适合规模上去之后的部署，**不是客户端默认**（完整版要起 etcd+minio，
+  适合规模上去之后的部署，**不是默认选择**（完整版要起 etcd+minio，
   Lite 版不支持 Windows）。
 
 后两者的重依赖都在模块内部延迟导入，所以没装也不影响 ``import apexpilot``。

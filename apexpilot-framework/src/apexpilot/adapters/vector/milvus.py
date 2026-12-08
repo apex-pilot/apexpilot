@@ -2,11 +2,11 @@
 
 **定位与 Chroma 的区别**：
 
-- :class:`ChromaVectorStore` —— 嵌入式，装完即用，适合**客户端/单机**；
+- :class:`ChromaVectorStore` —— 嵌入式，装完即用，适合**单机/嵌入式**；
 - :class:`MilvusVectorStore` —— 需要独立的 Milvus 服务，适合**服务端/大库**。
 
-Milvus 做不到「客户端默认」：完整版要起 etcd + minio（或 standalone 容器），
-Lite 版不支持 Windows。所以它是「规模上去之后的选项」，不是开箱默认。
+Milvus 做不到「开箱即用」：完整版要起 etcd + minio（或 standalone 容器），
+Lite 版不支持 Windows。所以它是「规模上去之后的选项」，不是默认。
 
 **度量必须是 COSINE**：宿主项目里 Milvus 用 ``IP``（内积），因为嵌入模型大多已
 归一化、内积等价且更快。但本 SDK 的 ``VectorStore`` 协议约定「按余弦相似度降序」，
