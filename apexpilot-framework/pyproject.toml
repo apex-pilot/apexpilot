@@ -47,10 +47,15 @@ http = ["fastapi>=0.110", "uvicorn>=0.27"]
 sqlite = []
 # 本地持久化向量库（桌面客户端 / 单机部署）。chromadb 会带进来 numpy / onnxruntime
 # 等重依赖（上百 MB），所以只能放在 extras 里——核心包必须保持零依赖
-chroma = ["chromadb>=0.5"]
+# 本地持久化向量库（桌面客户端 / 单机部署）。chromadb 会带进来 numpy / onnxruntime
+# 等重依赖（上百 MB），所以只能放在 extras 里——核心包必须保持零依赖。
+# 上界是必要的：chromadb 跨大版本经常改 API，不封顶就等于承诺支持未来所有版本。
+# 也可以不用 extras，直接 pip install "chromadb>=0.5,<2"
+chroma = ["chromadb>=0.5,<2"]
 # 服务端 / 大库向量库（需独立 Milvus 服务）。**不是客户端默认**：完整版要起
 # etcd + minio，Lite 版不支持 Windows。客户端默认用 chroma
-milvus = ["pymilvus>=2.4"]
+# 同理封顶：pymilvus 3.x 会移除 ORM 接口，将来可能影响兼容
+milvus = ["pymilvus>=2.4,<3"]
 # 多副本共享实现（Q-22）：限流桶 / 事件中继 / 幂等 / 取消信号 / 熔断
 redis = ["redis>=5,<7"]
 # 关系库实现（Q-22）：RelationalStore / CheckpointStore / ChatStore

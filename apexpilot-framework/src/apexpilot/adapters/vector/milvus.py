@@ -41,8 +41,9 @@ def _require_pymilvus() -> Any:
         import pymilvus
     except ImportError as exc:  # pragma: no cover - 环境相关
         raise VectorError(
-            "MilvusVectorStore 需要 pymilvus。安装方式：\n"
-            "    pip install 'apexpilot-framework[milvus]'"
+            "MilvusVectorStore 需要 pymilvus。两种装法都行：\n"
+            "    pip install 'pymilvus>=2.4,<3'             # 直接用第三方包\n"
+            "    pip install 'apexpilot-framework[milvus]'  # 同一件事，带版本约束"
         ) from exc
     return pymilvus
 

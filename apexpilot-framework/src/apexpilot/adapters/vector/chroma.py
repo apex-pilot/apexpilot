@@ -7,8 +7,9 @@
 **为什么不在核心包**：``chromadb`` 会带进来 onnxruntime / numpy 等重依赖（几百 MB），
 而本 SDK 的 ``dependencies = []`` 是硬约束——嵌入式形态必须轻。所以：
 
-- 依赖走 extras：``pip install 'apexpilot-framework[chroma]'``
-- 模块**顶层不 import chromadb**，构造时才探；没装的人 ``import apexpilot`` 不受影响
+- 依赖走 extras 或直接装第三方包，两种都行（extras 只是附带版本约束）：
+  ``pip install 'chromadb>=0.5,<2'`` 或 ``pip install 'apexpilot-framework[chroma]'``
+- 本模块**顶层不 import chromadb**，构造时才探；没装的人 import apexpilot 不受影响
 
 **多进程并发**：Chroma 的 ``PersistentClient`` 底层是 sqlite，**写操作不是多进程安全的**。
 同一目录被两个进程同时写会出现锁等待甚至损坏索引。桌面客户端 + 后台服务同时跑时，
@@ -38,8 +39,9 @@ def _require_chromadb() -> Any:
         import chromadb
     except ImportError as exc:  # pragma: no cover - 环境相关
         raise VectorError(
-            "ChromaVectorStore 需要 chromadb。安装方式：\n"
-            "    pip install 'apexpilot-framework[chroma]'"
+            "ChromaVectorStore 需要 chromadb。两种装法都行：\n"
+            "    pip install 'chromadb>=0.5,<2'              # 直接用第三方包\n"
+            "    pip install 'apexpilot-framework[chroma]'   # 同一件事，带版本约束"
         ) from exc
     return chromadb
 
