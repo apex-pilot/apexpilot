@@ -141,6 +141,13 @@ from .structured import (
     StructuredRunner,
     validate_json,
 )
+from .tiering import (
+    AlwaysOnPolicy,
+    TierPolicy,
+    apply_tiers,
+    slim_description,
+    strip_internal,
+)
 from .tool import (
     ToolArgumentError,
     ToolError,
@@ -226,6 +233,12 @@ __all__ = (
     "ToolArgumentError",
     "UnsupportedTypeError",
     "tool",
+    # 工具分层下发：把 input_schema 从「必付税」变成「按需付费」
+    "AlwaysOnPolicy",
+    "TierPolicy",
+    "apply_tiers",
+    "slim_description",
+    "strip_internal",
     "register_tools",
     "build_schema",
     "validate_arguments",
