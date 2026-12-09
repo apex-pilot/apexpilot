@@ -40,6 +40,12 @@ Transport = Callable[[Mapping[str, Any]], Iterable[Any]]
 _DONE = object()
 
 
+#: 由 ``_payload`` 自己管理的请求体键。宿主传同名键会被忽略——这几个的形状
+#: 必须由适配器保证（``stream`` 恒为 True、``messages`` 已转成供应商格式），
+#: 让宿主覆盖只会造出无法解析的响应。
+_RESERVED_BODY_KEYS = frozenset({"model", "messages", "stream", "stream_options", "tools"})
+
+
 class OpenAICompatibleProvider(BaseModelProvider):
     """OpenAI 兼容端点（``/chat/completions``）的流式适配。
 
@@ -147,9 +153,14 @@ class OpenAICompatibleProvider(BaseModelProvider):
             payload["tools"] = [
                 {"type": "function", "function": _schema_of(spec)} for spec in tools
             ]
-        for key in ("temperature", "max_tokens", "top_p"):
-            if options.get(key) is not None:
-                payload[key] = options[key]
+        # 其余参数原样透传：temperature / max_tokens / top_p 这类通用参数，
+        # 以及 enable_thinking / thinking_budget / search_options 这类**供应商私有**
+        # 参数。后者没法在 SDK 里枚举——各家的名字和含义都不同，硬编码等于把 SDK
+        # 绑死在某几家的当前版本上。宿主要传什么就传什么。
+        for key, value in options.items():
+            if key in _RESERVED_BODY_KEYS or value is None:
+                continue
+            payload[key] = value
         return payload
 
     def _blocking_sse(self, body: Mapping[str, Any]) -> Iterator[ModelChunk]:
