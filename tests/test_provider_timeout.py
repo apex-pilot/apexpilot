@@ -124,3 +124,40 @@ class TestValidation:
         """总数小于空闲时，idle 配置形同虚设，构造期就拒绝。"""
         with pytest.raises(ValueError, match="小于 idle_timeout"):
             IdleTimeoutProvider(SlowProvider(), idle_timeout=10.0, total_timeout=5.0)
+
+
+class TestComposition:
+    """超时与回退怎么叠——顺序不同，语义完全不同。"""
+
+    @pytest.mark.asyncio
+    async def test_timeout_inside_fallback_switches_model(self):
+        """Timeout(每个候选) 套在 Fallback 里：A 卡住→掐断→换 B。
+
+        这是想要的：一个模型挂了不该拖死整个请求。
+        """
+        from apexpilot.providers.fallback import FallbackProvider
+
+        slow = SlowProvider("carded", texts=("x",), delay=0.5)
+        fast = SlowProvider("fast", texts=("来自B",), delay=0.001)
+        fp = FallbackProvider(
+            [
+                IdleTimeoutProvider(slow, idle_timeout=0.05),
+                IdleTimeoutProvider(fast, idle_timeout=1.0),
+            ],
+            should_fallback=lambda e: isinstance(e, ModelTimeoutError),
+        )
+        assert await _collect(fp) == "来自B"
+
+    @pytest.mark.asyncio
+    async def test_fallback_inside_timeout_kills_whole_thing(self):
+        """Fallback 套在 Timeout 里：整体有总时限，回退再多也超不出这个预算。"""
+        from apexpilot.providers.fallback import FallbackProvider
+
+        a = SlowProvider("a", texts=("a",), delay=0.2)
+        b = SlowProvider("b", texts=("b",), delay=0.2)
+        fp = IdleTimeoutProvider(
+            FallbackProvider([a, b], should_fallback=lambda e: True),
+            idle_timeout=0.05,
+        )
+        with pytest.raises(ModelTimeoutError):
+            await _collect(fp)
