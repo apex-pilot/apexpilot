@@ -55,6 +55,7 @@ from .events import (
     RUN_END,
     RUN_START,
     EventSink,
+    event_scope,
 )
 from .registry import NodeRegistry, RouterRegistry
 from .runcontrol import (
@@ -302,7 +303,28 @@ class Engine:
             **同一 thread 并发跑两次必须显式传不同的 run_id**，否则取消会串台。
         :param deadline: 软超时（秒）。到点后在**下一个节点边界**转成取消——不打断
             正在跑的节点，理由见 :mod:`apexpilot.agentkit.engine.runcontrol`。
+
+        执行期间 sink 放在上下文里：节点与工具用 :func:`~.events.emit` 就能发
+        业务事件，不必自己持有 sink。
         """
+        with event_scope(on_event):
+            return self._run(
+                state,
+                resume=resume,
+                on_event=on_event,
+                run_id=run_id,
+                deadline=deadline,
+            )
+
+    def _run(
+        self,
+        state: State | None = None,
+        *,
+        resume: Mapping[str, Any] | None = None,
+        on_event: EventSink | None = None,
+        run_id: str | None = None,
+        deadline: float | None = None,
+    ) -> RunResult:
         started = time.perf_counter()
         resolved_run_id = str(run_id or self._thread_id)
         deadline_at = time.perf_counter() + deadline if deadline is not None else None

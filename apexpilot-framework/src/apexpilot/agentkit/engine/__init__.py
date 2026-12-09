@@ -43,6 +43,9 @@ from .events import (
     RUN_END,
     RUN_START,
     EventSink,
+    current_event_sink,
+    emit,
+    event_scope,
 )
 from .registry import NodeFn, NodeRegistry, RouterFn, RouterRegistry
 from .runcontrol import (
@@ -97,6 +100,10 @@ __all__ = (
     "INTERRUPT",
     "RESUME",
     "RUN_END",
+    # 业务事件：节点与工具在 run() 期间用它发事件
+    "emit",
+    "current_event_sink",
+    "event_scope",
     # schema
     "config_schema",
     "validate_config",

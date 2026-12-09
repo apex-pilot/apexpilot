@@ -15,7 +15,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Protocol, runtime_checkable
+import contextvars
+import logging
+from contextlib import contextmanager
+from typing import Any, Iterator, Mapping, Protocol, runtime_checkable
 
 #: 一次执行开始
 RUN_START = "run_start"
@@ -38,6 +41,10 @@ RESUME = "resume"
 RUN_END = "run_end"
 
 #: 全部事件类型，消费方可按它做完整性校验
+#:
+#: 这是**引擎自己会发**的类型集合。业务方可以发自己的类型（``tool_started``、
+#: ``llm_call`` 之类），它们由宿主的 sink 决定怎么存、怎么推 —— 引擎不校验、
+#: 也不干预，见 :func:`emit`。
 EVENT_TYPES = (
     RUN_START,
     NODE_START,
@@ -78,3 +85,69 @@ class EventSink(Protocol):
             该事件在存储里的 offset；``-1`` 表示未存储。
         """
         ...  # pragma: no cover - 协议声明
+
+
+_log = logging.getLogger(__name__)
+
+#: 当前执行的事件出口。引擎在 ``run()`` 期间设置，节点与工具通过 :func:`emit`
+#: 向它发事件。用 ContextVar 而不是往下传参数：节点函数签名是业务定的，
+#: 「这次执行的事件往哪发」是执行环境事实，加参数要改所有节点与工具签名。
+_current_sink: contextvars.ContextVar[EventSink | None] = contextvars.ContextVar(
+    "apexpilot_event_sink", default=None
+)
+
+
+def current_event_sink() -> EventSink | None:
+    """当前执行的 sink；不在执行上下文中时返回 ``None``。
+
+    大多数调用方应该用 :func:`emit` —— 它已经处理好「没有 sink」与「sink 抛异常」。
+    需要拿原始 sink（例如要给别的库透传）时才用它。
+    """
+    return _current_sink.get()
+
+
+def emit(
+    event_type: str,
+    payload: Mapping[str, Any],
+    checkpoint: Mapping[str, Any] | None = None,
+) -> int:
+    """向当前执行的 sink 发一条事件，返回 offset；没有 sink 时返回 ``-1``。
+
+    节点与工具用它发**业务事件**（``tool_started`` / ``llm_call`` / ``view`` …）。
+    事件类型不限于 :data:`EVENT_TYPES` —— 那是引擎自身会发的类型，业务事件由宿主
+    的 sink 决定怎么处理。
+
+    与引擎内部的 ``_emit`` 同一条兜底规则：**sink 故障不影响业务执行**，
+    只记日志并返回 ``-1``。业务方调用它时不需要包 try。
+    """
+    sink = _current_sink.get()
+    if sink is None:
+        return -1
+    try:
+        return sink(event_type, payload, checkpoint)
+    except Exception:  # noqa: BLE001 - 事件通道故障不得影响业务执行
+        _log.warning("事件 sink 处理 %s 失败，已忽略", event_type, exc_info=True)
+        return -1
+
+
+def set_event_scope(sink: EventSink | None) -> contextvars.Token:
+    """把 sink 放进当前上下文（引擎内部用）。返回 token 供 reset。"""
+    return _current_sink.set(sink)
+
+
+def reset_event_scope(token: contextvars.Token) -> None:
+    _current_sink.reset(token)
+
+
+@contextmanager
+def event_scope(sink: EventSink | None) -> Iterator[None]:
+    """把一段执行包在 sink 作用域内。
+
+    引擎的 ``run()`` 用它；宿主自己跑循环（不经引擎）时也可以用它，
+    这样循环里的节点/工具同样能 ``emit``。
+    """
+    token = set_event_scope(sink)
+    try:
+        yield
+    finally:
+        reset_event_scope(token)
