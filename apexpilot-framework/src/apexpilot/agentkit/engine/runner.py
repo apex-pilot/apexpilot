@@ -526,6 +526,7 @@ class Engine:
                 delta, errors = self._run_parallel(
                     items, frame.graph, work, strategy, tuple(trace), on_event
                 )
+                # delta 是「已按 reducer 合并完全部并行分支」的结果，直接叠上
                 work.update(delta)
                 branch_errors.extend(errors)
                 nxt = self._route(frame.graph, spec, work, exclude=frozenset(t for t, _ in items))
@@ -533,6 +534,9 @@ class Engine:
                 work.update(out.update)
                 nxt = out.goto
             else:
+                # 串行节点整体覆盖；reducers 只作用于并行分支的归并（以及子图输出）。
+                # 需要「追加而不是覆盖」时由节点自己读旧值再拼——这让节点对
+                # 自己的状态形状负全责，也避免同一份值在两层被合并两次。
                 if isinstance(out, Mapping):
                     work.update(out)
                 nxt = self._route(frame.graph, spec, work)
