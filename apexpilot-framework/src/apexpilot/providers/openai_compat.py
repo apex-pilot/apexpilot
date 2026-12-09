@@ -306,13 +306,26 @@ def _to_openai(message: Message) -> dict[str, Any]:
     得按供应商的 ``image_url`` 形状逐块转换，而不是把 url 塞进 ``content``。
     """
     text = "".join(block.text or "" for block in message.content if block.kind is BlockKind.TEXT)
+    # 图片块走 image_url。不拼进来等于把宿主注入的图丢掉，而调用方看不出任何异常——
+    # 只会在「工具跑了、模型答非所问」这种症状上体现。
+    images = [block for block in message.content if block.kind is BlockKind.IMAGE and block.url]
+    if images:
+        parts: list[dict[str, Any]] = []
+        if text:
+            parts.append({"type": "text", "text": text})
+        for block in images:
+            parts.append({"type": "image_url", "image_url": {"url": block.url}})
+        content: Any = parts
+    else:
+        content = text
     if message.role is Role.TOOL:
+        # tool 角色只收字符串：把 content 改成块列表在部分供应商上直接 400
         return {"role": "tool", "tool_call_id": message.tool_call_id, "content": text}
     reasoning = (message.meta or {}).get("reasoning_content")
     if message.tool_calls:
         return {
             "role": "assistant",
-            "content": text or None,
+            "content": content or None,
             **({"reasoning_content": reasoning} if reasoning else {}),
             "tool_calls": [
                 {
@@ -326,7 +339,7 @@ def _to_openai(message: Message) -> dict[str, Any]:
                 for call in message.tool_calls
             ],
         }
-    out: dict[str, Any] = {"role": message.role.value, "content": text}
+    out: dict[str, Any] = {"role": message.role.value, "content": content}
     if reasoning and message.role is Role.ASSISTANT:
         out["reasoning_content"] = reasoning
     return out
