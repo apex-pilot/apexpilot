@@ -141,3 +141,24 @@ def test_end_to_end_stream_to_message():
     assert "".join(b.text or "" for b in msg.content) == "你好！"
     assert msg.meta["reasoning_content"] == "思考"
     assert acc.finish_reason == "stop"
+
+
+def test_can_aclose_while_suspended():
+    """在 __anext__ 挂起状态下中断（超时 / 用户点停止）不能报 already running。
+
+    如果 stream_chunks 自己写 ``async for ... yield``，它就是个包了一层的生成器，
+    aclose() 会试图在驱动内层的同时关闭它 —— 直接炸。直传 provider 的迭代器才安全。
+    """
+    class _Slow:
+        async def astream(self, messages, *, tools=(), **options):
+            yield ModelChunk(delta_text="a")
+            yield ModelChunk(delta_text="b")
+
+    async def go():
+        it = stream_chunks(_Slow(), [])
+        first = await it.__anext__()
+        assert first.delta_text == "a"
+        # 模拟「消费方拿到一片后决定不要了」
+        await it.aclose()
+
+    _run(go())

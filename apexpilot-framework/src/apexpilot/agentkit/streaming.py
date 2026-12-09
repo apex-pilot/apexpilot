@@ -37,21 +37,26 @@ from .model import ModelChunk, ModelProvider, Usage
 __all__ = ("ChunkAccumulator", "stream_chunks")
 
 
-async def stream_chunks(
+def stream_chunks(
     provider: ModelProvider,
     messages: Sequence[Message],
     *,
     tools: Sequence[Any] = (),
     options: Optional[dict[str, Any]] = None,
 ) -> AsyncIterator[ModelChunk]:
-    """原样转发 ``provider.astream()`` 的每一片。
+    """把 ``provider.astream()`` 交出去，一片不消费。
 
     参数与 ``stream_once`` 一致，区别只是**不消费**：拿到什么就给宿主什么。
-    超时由 provider 层负责（``IdleTimeoutProvider``），这里不重复计时——
-    两套阈值互相覆盖时，用户看到的报错类型会和实际生效的那个对不上。
+
+    这里**直接返回** provider 的异步迭代器，而不是自己写 ``async for ... yield``：
+    后者会多包一层生成器，宿主要在 ``__anext__()`` 挂起时中断（超时、用户点停止）
+    就会撞上 ``RuntimeError: aclose(): asynchronous generator is already running``
+    ——外层生成器无法在驱动内层的同时接收 close。直传则 ``aclose()`` 作用在
+    provider 自己的生成器上，语义正确。
+
+    超时由 provider 层负责（``IdleTimeoutProvider``），这里不重复计时。
     """
-    async for chunk in provider.astream(messages, tools=tools, **(options or {})):
-        yield chunk
+    return provider.astream(messages, tools=tools, **(options or {}))
 
 
 @dataclass
