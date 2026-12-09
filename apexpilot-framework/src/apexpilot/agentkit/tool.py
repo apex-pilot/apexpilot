@@ -365,6 +365,10 @@ class ToolSpec:
     strict: bool = True
     timeout: Optional[float] = None
     _name: Optional[str] = None
+    #: True 表示 ``fn`` 接收单个 dict（``fn(params)``）而不是展开的 kwargs。
+    #: 宿主常有一批「schema 手写在注册表、handler 只收一个 params」的工具，
+    #: 它们没法按签名推导 schema，靠这个标记把调用形态对齐。
+    _pass_params: bool = False
 
     def __post_init__(self) -> None:
         # 命名空间是硬要求：没有它，内置/模块/插件/MCP 工具会挤在一个平坦名字空间里
@@ -407,6 +411,49 @@ class ToolSpec:
             description=description if description is not None else _doc_summary(target.__doc__),
             strict=strict,
             timeout=timeout,
+        )
+
+    @classmethod
+    def from_schema(
+        cls,
+        fn: Callable[..., Any],
+        *,
+        id: str,
+        parameters: Mapping[str, Any],
+        description: str = "",
+        strict: bool = True,
+        timeout: Optional[float] = None,
+        pass_params: bool = True,
+    ) -> ToolSpec:
+        """用**已有的 JSON Schema** 构造工具，而不是从函数签名推导。
+
+        宿主常有一批工具：schema 手写在注册表里、handler 只收一个 params dict
+        （``async def handler(params: dict) -> dict``）。这类工具走不了
+        :meth:`from_function`——签名里没有参数信息，推导出来是个空对象，
+        模型看不到任何字段。
+
+        本方法让它们直接接进来，不必为了适配而改写签名。
+
+        参数:
+            fn: 工具实现。``pass_params=True`` 时按 ``fn(params)`` 调用。
+            id: 带命名空间的工具 id（例：``builtin.read_file``）。
+            parameters: 完整 JSON Schema，形如
+                ``{"type": "object", "properties": {...}, "required": [...]}``。
+            pass_params: True 表示 fn 接收单个 dict；False 表示按关键字参数展开。
+        """
+        if not isinstance(parameters, Mapping) or not parameters:
+            raise ToolError(
+                f"工具 {id} 的 parameters 必须是完整的 JSON Schema（含 type/properties），"
+                f"当前为 {parameters!r}"
+            )
+        return cls(
+            id=id,
+            fn=fn,
+            parameters=dict(parameters),
+            description=description,
+            strict=strict,
+            timeout=timeout,
+            _pass_params=pass_params,
         )
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -483,8 +530,18 @@ class ToolSpec:
         return ToolResult(ok=True, value=value, arguments=cleaned, tool_call_id=tool_call_id)
 
     async def _call(self, kwargs: Mapping[str, Any]) -> Any:
-        """同步函数在事件循环里直接调用，不自动丢线程池——是否阻塞由工具自己负责。"""
-        result = self.fn(**kwargs)
+        """调用底层函数。
+
+        默认把参数展开成关键字（``fn(**kwargs)``，与从签名推导的 schema 对应）；
+        ``_pass_params=True`` 时整包传一个 dict（``fn(params)``），用于 schema
+        由宿主手写、handler 只收一个 params 的工具。
+
+        同步函数在事件循环里直接调用，不自动丢线程池——是否阻塞由工具自己负责。
+        """
+        if self._pass_params:
+            result = self.fn(dict(kwargs))
+        else:
+            result = self.fn(**kwargs)
         if inspect.isawaitable(result):
             return await result
         return result
