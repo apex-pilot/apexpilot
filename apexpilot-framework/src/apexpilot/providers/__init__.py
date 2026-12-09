@@ -12,6 +12,7 @@
 **组合器**——把多个 provider 按规则组织起来，自身不碰网络：
 
 - :class:`FallbackProvider`：前一个失败换下一个，哪些错误可回退由宿主注入
+- :class:`IdleTimeoutProvider`：给流加空闲超时与总超时
 
 某家的私有行为（非标准分片、私有参数、多模态块形状）仍需宿主自己实现
 ``BaseModelProvider``，参考 ``sdk/examples/providers/``。
@@ -20,10 +21,12 @@
 from .anthropic import AnthropicProvider
 from .fallback import AllModelsFailedError, FallbackProvider
 from .openai_compat import OpenAICompatibleProvider
+from .timeout import IdleTimeoutProvider
 
 __all__ = (
     "AllModelsFailedError",
     "AnthropicProvider",
     "FallbackProvider",
+    "IdleTimeoutProvider",
     "OpenAICompatibleProvider",
 )
