@@ -29,8 +29,11 @@ __all__ = (
     "ResponseFormat",
     "StructuredResult",
     "StructuredRunner",
-    "validate_json",
+    "extract_json_for_schema",
+    "iter_json_candidates",
+    "parse_json_text",
     "to_instruction",
+    "validate_json",
 )
 
 #: 能力位取值（与 ``ModelCapabilities.structured_output`` 同一套字符串）。
@@ -175,8 +178,8 @@ def validate_json(value: Any, schema: Mapping[str, Any], *, path: str = "$") -> 
     return errors
 
 
-def parse_json_text(text: str) -> Any:
-    """解析模型返回的 JSON 文本（容忍 ```json 代码块包裹）。"""
+def _strip_fence(text: str) -> str:
+    """去掉 ```json ... ``` 包裹。"""
     stripped = text.strip()
     if stripped.startswith("```"):
         lines = stripped.splitlines()
@@ -184,8 +187,108 @@ def parse_json_text(text: str) -> Any:
             body = "\n".join(lines[1:])
             if body.rstrip().endswith("```"):
                 body = body.rstrip()[: -len("```")]
-            stripped = body.strip()
-    return json.loads(stripped)
+            return body.strip()
+    return stripped
+
+
+def _char_positions(text: str, ch: str) -> list[int]:
+    return [i for i, c in enumerate(text) if c == ch]
+
+
+def iter_json_candidates(text: str) -> list[Any]:
+    """按出现顺序列出文本里所有「能完整闭合」的 JSON 结构（外层优先）。
+
+    用 ``raw_decode`` 从每个 ``{`` / ``[`` 位置精确解析，而不是取「第一个 ``{``
+    到最后一个 ``}``」——后者遇到前后缀文字或内层截断会整段失败。因为按位置升序
+    扫描，位置在前的候选一定是更外层的结构（信封先于它的字段与元素）。
+
+    **信封被截断时不会命中外层，但仍可能命中完整的内层片段**（例如
+    ``{"scenes": [ {...`` 中的 ``scenes[0]``）。这是「解析出一个单元素而不是信封」
+    的根因，也是 :func:`extract_json_for_schema` 存在的理由。
+    """
+    if not text:
+        return []
+    body = _strip_fence(text)
+    decoder = json.JSONDecoder()
+    found: list[Any] = []
+    seen_starts: set[int] = set()
+    for start in sorted(_char_positions(body, "{") + _char_positions(body, "[")):
+        if start in seen_starts:
+            continue
+        seen_starts.add(start)
+        try:
+            obj, _end = decoder.raw_decode(body, start)
+        except json.JSONDecodeError:
+            continue
+        found.append(obj)
+    return found
+
+
+def parse_json_text(text: str) -> Any:
+    """解析模型返回的 JSON 文本（容忍 ```json 代码块包裹与前后缀解释）。
+
+    只保证「拿到了一个合法 JSON」，不保证它符合期望结构——输出被截断时它会返回
+    内层片段。带 schema 的场景请用 :func:`extract_json_for_schema`。
+    """
+    body = _strip_fence(text)
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        pass
+    candidates = iter_json_candidates(text)
+    if not candidates:
+        raise ValueError("未找到可解析的完整 JSON 结构（疑似输出被截断）")
+    return candidates[0]
+
+
+def extract_json_for_schema(
+    text: str, schema: Optional[Mapping[str, Any]]
+) -> tuple[Any, list[str]]:
+    """提取 JSON 并挑选「最符合 schema」的候选。
+
+    **不盲取第一个候选**：被截断的输出常能被解析出一个完整的内层片段（比如
+    ``scenes[0]`` 这个对象），盲取会让校验报「缺少必填字段 scenes」——既掩盖了真实
+    原因（截断），又让修复重试无法收敛（模型明明已经输出了 scenes，收到这个提示
+    只会困惑）。
+
+    择优顺序：
+
+    1. 逐个候选做 schema 校验，**第一个通过的直接返回**（合法结果优先，兼顾
+       「先解释后 JSON」「多个 JSON 块」等容忍场景）；
+    2. 全不通过时，返回位置最靠外的候选 + 校验错误，并补「共解析出 N 个结构、
+       最外层未通过」的诊断；
+    3. 一个候选都解析不出来时，明确提示疑似截断。
+
+    返回 ``(data, errors)``。``errors`` 为空表示解析 + 校验均通过。
+    """
+    if not text or not text.strip():
+        return None, ["输出为空"]
+
+    candidates = iter_json_candidates(text)
+    if not candidates:
+        return None, ["未找到可解析的完整 JSON 结构（疑似输出被截断）"]
+
+    if not schema:
+        return candidates[0], []
+
+    all_errors: list[list[str]] = []
+    for cand in candidates:
+        errors = validate_json(cand, schema)
+        if not errors:
+            return cand, []
+        all_errors.append(errors)
+
+    detail = list(all_errors[0]) if all_errors else ["未能通过 schema 校验"]
+    if len(candidates) > 1:
+        detail.append(
+            f"共解析出 {len(candidates)} 个 JSON 结构，最外层未通过校验"
+            f"（另有 {len(candidates) - 1} 个内层片段，疑似输出被截断后只剩局部结构）"
+        )
+    else:
+        # 只有一个候选且没通过：要么模型理解错了结构，要么信封被截断、只闭合了
+        # 内层。两种原因都指向同一件事，说清楚省一轮排查。
+        detail.append("只解析出 1 个 JSON 结构且未通过校验，疑似输出被截断后仅剩局部结构")
+    return candidates[0], detail
 
 
 def to_instruction(fmt: ResponseFormat) -> str:
@@ -259,13 +362,8 @@ class StructuredRunner:
         while True:
             response = await self._provider.ainvoke(request, **options)
             last_text = response.message.text or ""
-            try:
-                value = parse_json_text(last_text)
-            except (ValueError, TypeError) as exc:
-                last_errors = [f"JSON 解析失败：{exc}"]
-            else:
-                last_errors = validate_json(value, self._format.schema or {})
-                if not last_errors:
+            value, last_errors = extract_json_for_schema(last_text, self._format.schema)
+            if not last_errors:
                     return StructuredResult(
                         value=value,
                         response=response,
