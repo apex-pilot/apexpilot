@@ -68,7 +68,8 @@ class OpenAICompatibleProvider(BaseModelProvider):
             raise ValueError("model 不能为空：它就是发给端点的 model 字段")
         self._api_key = str(api_key).strip()
         self._model = str(model).strip()
-        self._base_url = base_url.rstrip("/")
+        # 构造期定型：之后每次请求直接用，不再判断格式
+        self._base_url = normalize_base_url(base_url)
         self._vendor = vendor or "openai-compat"
         self._timeout = timeout
         # 保守之外再保守：这个协议默认不保证视觉/音频块能被接受，
@@ -83,6 +84,11 @@ class OpenAICompatibleProvider(BaseModelProvider):
         self._headers = dict(headers or {})
 
     # ------------------------------------------------------------------ 属性
+    @property
+    def base_url(self) -> str:
+        """实际使用的 base（已剥掉误填的端点路径）。排查 404 时直接看这个。"""
+        return self._base_url
+
     @property
     def model_id(self) -> str:
         return f"{self._vendor}:{self._model}"
@@ -230,6 +236,31 @@ class OpenAICompatibleProvider(BaseModelProvider):
 
 
 # ---------------------------------------------------------------------- 转换
+def normalize_base_url(base_url: str) -> str:
+    """去掉用户误填的端点路径，只留 base。
+
+    本适配器会自己在 base 后面拼 ``/chat/completions``，而模型配置里常见把
+    ``base_url`` 直接写成**完整端点**（``https://openrouter.ai/api/v1/chat/completions``，
+    很多控制台就是这么展示的）。两者叠加变成 ``.../chat/completions/chat/completions``
+    → 供应商 404。
+
+    这个问题的表现特别容易误诊：**同一个 base_url 在宿主的「测试连接」里能通**，
+    因为那一侧自己判了一次 ``endswith("/chat/completions")``；真实调用走这里
+    没有判，于是「测试通过、一用就 404」。
+
+    只剥端点、保留 ``/v1`` 这类版本段：
+        https://x/api/v1/chat/completions -> https://x/api/v1
+        https://x/v1/                     -> https://x/v1
+    """
+    normalized = base_url.rstrip("/")
+    # 先匹配更长的 /chat/completions，避免被 /completions 提前截断
+    for suffix in ("/chat/completions", "/completions"):
+        if normalized.endswith(suffix):
+            normalized = normalized[: -len(suffix)]
+            break
+    return (normalized or base_url).rstrip("/")
+
+
 def _to_openai(message: Message) -> dict[str, Any]:
     """``Message`` → OpenAI 兼容消息。
 

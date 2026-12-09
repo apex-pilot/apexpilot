@@ -99,14 +99,37 @@ def split_tool_id(tool_id: str) -> tuple[str, str]:
     return matched.group("namespace"), matched.group("name")
 
 
-def flatten_tool_name(tool_id: str) -> str:
-    """把工具 id 压成模型 API 能接受的函数名（只含字母数字与下划线）。
+#: 函数名上限。OpenAI 规范是 ``^[a-zA-Z0-9_-]{1,64}$``，DeepSeek 等严格实现会 400。
+TOOL_NAME_MAX = 64
 
-    映射规则写死为 ``:`` → ``_``、``.`` → ``__``；该规则本身不可逆（名称里本来
-    就可以有下划线），所以反向还原必须靠 :meth:`ToolRegistry.alias_map` 的映射表，
-    不要用字符串替换反推。
+#: 除字母数字下划线连字符外一律替换掉。中文、空格、斜杠、emoji 都会让严格实现报错。
+_TOOL_NAME_ILLEGAL = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def flatten_tool_name(tool_id: str) -> str:
+    """把工具 id 压成模型 API 能接受的函数名。
+
+    先按约定映射 ``:`` → ``_``、``.`` → ``__``（便于人工辨认来源），再按供应商的
+    硬约束清洗：
+
+    - 非法字符（中文、空格、斜杠、emoji）→ ``_``
+    - 清完只剩下划线 → ``tool``
+    - 数字开头 → 补 ``tool_`` 前缀（OpenAI / DeepSeek 要求首字符是字母）
+    - 截断到 64 字符
+
+    **补前缀必须在截断之前**。反过来（先截断再补）会让 64 字符的数字开头名变成
+    69 字符，撞穿 ``{1,64}`` 硬校验，严格实现的供应商直接 400。
+
+    映射不可逆（名称里本来就可以有下划线），反向还原靠
+    :meth:`ToolRegistry.alias_map` 的映射表，不要用字符串替换反推。
     """
-    return _require_text(tool_id, "tool_id").replace(":", "_").replace(".", "__")
+    flat = _require_text(tool_id, "tool_id").replace(":", "_").replace(".", "__")
+    flat = _TOOL_NAME_ILLEGAL.sub("_", flat)
+    if not flat or not flat.strip("_"):
+        return "tool"
+    if flat[0].isdigit():
+        flat = "tool_" + flat
+    return flat[:TOOL_NAME_MAX]
 
 
 # -------------------------------------------------------------------- 工具注册表
