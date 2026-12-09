@@ -165,6 +165,10 @@ class OpenAICompatibleProvider(BaseModelProvider):
 
     def _blocking_sse(self, body: Mapping[str, Any]) -> Iterator[ModelChunk]:
         calls: dict[int, dict[str, str]] = {}
+        # 已经单独产出过完整参数的调用下标。工具参数一凑齐就立刻产出，调用方
+        # 可以马上执行，不必等整个响应写完 —— 对 write_file 这类大参数工具，
+        # 感知延迟差别在一秒以上。
+        emitted: set[int] = set()
         usage: Usage | None = None
         finish: str | None = None
 
@@ -195,12 +199,35 @@ class OpenAICompatibleProvider(BaseModelProvider):
                     yield ModelChunk(delta_text=text or "", delta_reasoning=thinking or "")
                 for part in delta.get("tool_calls") or ():
                     _accumulate(calls, part)
+                # 参数刚凑齐的调用立即产出。判据是真能 json.loads——分片拼接过程中
+                # `{"path": "a` 这类前缀会让解析失败，正好用来区分「还差一半」和
+                # 「完整了」，不需要额外的括号计数。
+                for index in sorted(calls):
+                    if index in emitted:
+                        continue
+                    slot = calls[index]
+                    if not slot["name"] or not slot["arguments"].strip():
+                        continue
+                    try:
+                        arguments = json.loads(slot["arguments"])
+                    except ValueError:
+                        continue
+                    if not isinstance(arguments, dict):
+                        continue
+                    emitted.add(index)
+                    yield ModelChunk(
+                        delta_tool_calls=(
+                            ToolCall(id=slot["id"], name=slot["name"], arguments=arguments),
+                        )
+                    )
                 if choice.get("finish_reason"):
                     finish = choice["finish_reason"]
 
         # 收尾片：完整调用 + usage + 结束原因合成一片，减少上层要处理形状的数量
         tail = ModelChunk(
-            delta_tool_calls=tuple(_completed(calls)) if calls else (),
+            delta_tool_calls=tuple(_completed({i: c for i, c in calls.items() if i not in emitted}))
+            if calls
+            else (),
             usage=usage,
             finish_reason=finish,
         )

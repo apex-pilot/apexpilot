@@ -136,7 +136,9 @@ async def test_tool_calls_are_accumulated_by_index_then_emitted_once() -> None:
     chunks = [chunk async for chunk in provider(lines).astream(HELLO)]
 
     emitted = [chunk for chunk in chunks if chunk.delta_tool_calls]
-    assert len(emitted) == 1  # 聚合后只发一片，上层不用自己拼
+    # 参数一凑齐就产出（派发方可以立即执行，不必等整个响应写完），
+    # 所以这里按片收；上层聚合时跨片 extend 即可。
+    assert len(emitted) == 1
     call = emitted[0].delta_tool_calls[0]
     assert call.id == "call_1"
     assert call.name == "demo.add"
@@ -162,7 +164,7 @@ async def test_two_tool_calls_do_not_mix() -> None:
     )
     chunks = [chunk async for chunk in provider(lines).astream(HELLO)]
 
-    calls = next(chunk for chunk in chunks if chunk.delta_tool_calls).delta_tool_calls
+    calls = [c for chunk in chunks for c in chunk.delta_tool_calls]
     assert [call.name for call in calls] == ["f0", "f1"]
 
 
@@ -289,3 +291,53 @@ def test_api_key_header_replaces_bearer_for_azure() -> None:
     assert headers["api-key"] == "azure-key"
     assert "authorization" not in headers  # 两个都发会 401
     assert headers["api-version"] == "2024-06-01"
+
+
+async def test_tool_call_emitted_as_soon_as_arguments_complete() -> None:
+    """参数凑齐立刻产出，不等整个响应写完。
+
+    write_file 这类工具的参数可能有好几 KB，等全文写完再执行会让用户多等一秒以上。
+    判据是真能 json.loads：分片拼接过程中的半截参数解析必然失败，正好区分
+    「还差一半」和「完整了」，不需要额外数括号。
+    """
+
+    def tool_delta(index: int, call_id: str, name: str, args: str) -> dict:
+        return {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": index,
+                                "id": call_id,
+                                "function": {"name": name, "arguments": args},
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    lines = sse(
+        # 第一个调用分两片拼参数，第二片到齐才算完整
+        tool_delta(0, "c0", "write_file", '{"path": "a.py"'),
+        tool_delta(0, "", "", ', "mode": "w"}'),
+        # 第二个调用一次性给全
+        tool_delta(1, "c1", "read_file", '{"path": "b.py"}'),
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    )
+    chunks = [chunk async for chunk in provider(lines).astream(HELLO)]
+
+    got = [(c.id, c.name, c.arguments) for ch in chunks for c in ch.delta_tool_calls]
+    assert got == [
+        ("c0", "write_file", {"path": "a.py", "mode": "w"}),
+        ("c1", "read_file", {"path": "b.py"}),
+    ]
+
+    # 关键点：c0 在「参数补齐」那一刻就产出了，不是拖到末尾 tail 片才一起给。
+    # 第一片参数不完整、什么都不产出，所以 chunks[0] 就是 c0 补齐后的那一片。
+    produced = [i for i, ch in enumerate(chunks) if ch.delta_tool_calls]
+    assert len(produced) == 2, f"两个调用应各自产出，实际 {produced}"
+    assert [chunks[i].delta_tool_calls[0].name for i in produced] == ["write_file", "read_file"]
+    # 末尾 tail 片不该再把已产出的调用重复给一遍（否则上层会执行两次）
+    assert not chunks[-1].delta_tool_calls
