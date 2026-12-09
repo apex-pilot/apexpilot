@@ -100,6 +100,9 @@ class EventType(StrEnum):
 
     MODEL_START = "model_start"
     TEXT_DELTA = "text_delta"
+    #: 思考过程中的增量。不并入 TEXT_DELTA：前端要把「思考」和「回答」分开展示，
+    #: 混在一起就没法折叠
+    REASONING_DELTA = "reasoning_delta"
     TOOL_CALL = "tool_call"
     TOOL_RESULT = "tool_result"
     STEP_END = "step_end"
@@ -275,6 +278,7 @@ class Agent:
             yield AgentEvent(type=EventType.MODEL_START, step=step)
 
             texts: list[str] = []
+            reasonings: list[str] = []
             calls: list[ToolCall] = []
             step_usage = Usage()
 
@@ -286,12 +290,24 @@ class Agent:
                 if chunk.delta_text:
                     texts.append(chunk.delta_text)
                     yield AgentEvent(type=EventType.TEXT_DELTA, step=step, text=chunk.delta_text)
+                if chunk.delta_reasoning:
+                    reasonings.append(chunk.delta_reasoning)
+                    yield AgentEvent(
+                        type=EventType.REASONING_DELTA, step=step, text=chunk.delta_reasoning
+                    )
                 if chunk.delta_tool_calls:
                     calls.extend(chunk.delta_tool_calls)
                 if chunk.usage is not None:
                     step_usage = chunk.usage
 
-            assistant = Message.assistant("".join(texts) or None, tool_calls=calls)
+            # 思考内容必须随这条 assistant 消息进历史：下一轮要原样回传给供应商，
+            # 不存就等于把已经拿到的思考内容扔了，思考模式下下一轮直接 400
+            _reasoning = "".join(reasonings)
+            assistant = Message.assistant(
+                "".join(texts) or None,
+                tool_calls=calls,
+                meta={"reasoning_content": _reasoning} if _reasoning else {},
+            )
 
             if not calls:
                 # FINAL 也要带本轮用量：最后一轮直接结束，不会再有 STEP_END，

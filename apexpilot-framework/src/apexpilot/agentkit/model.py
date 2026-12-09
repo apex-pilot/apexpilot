@@ -113,6 +113,10 @@ class ModelChunk:
     """
 
     delta_text: str = ""
+    #: 思考过程中的增量（DeepSeek-R1 / Qwen3 思考模式 / Kimi K2 等）。
+    #: 与 ``delta_text`` 分开：思考内容不该出现在对话正文里，但必须在下一轮
+    #: 原样回传（见 ``Message.meta["reasoning_content"]``），否则供应商直接 400。
+    delta_reasoning: str = ""
     delta_tool_calls: tuple[ToolCall, ...] = ()
     usage: Optional[Usage] = None
     finish_reason: Optional[str] = None
@@ -209,6 +213,7 @@ class BaseModelProvider(ABC):
         否则「流式与非流式结果不同」会成为长期难查的问题。
         """
         texts: list[str] = []
+        reasonings: list[str] = []
         tool_calls: list[ToolCall] = []
         usage = Usage()
         finish_reason: Optional[str] = None
@@ -216,6 +221,8 @@ class BaseModelProvider(ABC):
         async for chunk in self.astream(messages, tools=tools, **options):
             if chunk.delta_text:
                 texts.append(chunk.delta_text)
+            if chunk.delta_reasoning:
+                reasonings.append(chunk.delta_reasoning)
             if chunk.delta_tool_calls:
                 tool_calls.extend(chunk.delta_tool_calls)
             if chunk.usage is not None:
@@ -224,8 +231,11 @@ class BaseModelProvider(ABC):
                 finish_reason = chunk.finish_reason
 
         text = "".join(texts)
+        # 思考内容存进 meta：下一轮必须原样回传给供应商（见 _to_openai），
+        # 丢在聚合层就等于把上游已经收到的思考内容扔了，下一轮直接 400
+        meta = {"reasoning_content": "".join(reasonings)} if reasonings else {}
         return ModelResponse(
-            message=Message.assistant(text if text else None, tool_calls=tool_calls),
+            message=Message.assistant(text if text else None, tool_calls=tool_calls, meta=meta),
             usage=usage,
             finish_reason=finish_reason,
         )

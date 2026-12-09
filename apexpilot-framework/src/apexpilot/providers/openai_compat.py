@@ -173,8 +173,9 @@ class OpenAICompatibleProvider(BaseModelProvider):
             for choice in event.get("choices") or ():
                 delta = choice.get("delta") or {}
                 text = delta.get("content")
-                if text:
-                    yield ModelChunk(delta_text=text)
+                thinking = delta.get("reasoning_content")
+                if text or thinking:
+                    yield ModelChunk(delta_text=text or "", delta_reasoning=thinking or "")
                 for part in delta.get("tool_calls") or ():
                     _accumulate(calls, part)
                 if choice.get("finish_reason"):
@@ -238,10 +239,12 @@ def _to_openai(message: Message) -> dict[str, Any]:
     text = "".join(block.text or "" for block in message.content if block.kind is BlockKind.TEXT)
     if message.role is Role.TOOL:
         return {"role": "tool", "tool_call_id": message.tool_call_id, "content": text}
+    reasoning = (message.meta or {}).get("reasoning_content")
     if message.tool_calls:
         return {
             "role": "assistant",
             "content": text or None,
+            **({"reasoning_content": reasoning} if reasoning else {}),
             "tool_calls": [
                 {
                     "id": call.id,
@@ -254,7 +257,10 @@ def _to_openai(message: Message) -> dict[str, Any]:
                 for call in message.tool_calls
             ],
         }
-    return {"role": message.role.value, "content": text}
+    out: dict[str, Any] = {"role": message.role.value, "content": text}
+    if reasoning and message.role is Role.ASSISTANT:
+        out["reasoning_content"] = reasoning
+    return out
 
 
 def _schema_of(spec: Any) -> dict[str, Any]:
