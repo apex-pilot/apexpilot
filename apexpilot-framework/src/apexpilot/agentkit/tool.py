@@ -348,6 +348,26 @@ class ToolResult:
     tool_call_id: Optional[str] = None
 
 
+#: 把校验后的参数 dict 交给底层函数的方式。
+#:
+#: 工具有两种来源，调用形态天生不同：``@tool`` / from_function 从签名推导，
+#: 参数按关键字展开（``fn(a=1, b=2)``）；from_schema 的 schema 是宿主手写的，
+#: handler 只收一个 dict（``fn({"a": 1, "b": 2})``）。
+#: 做成「构造期选一个调用器」而不是运行时 bool 分支：形态在造工具时就定了，
+#: 执行路径只有一条。
+_Invoker = Callable[[Callable[..., Any], Mapping[str, Any]], Any]
+
+
+def _invoke_by_kwargs(fn: Callable[..., Any], kwargs: Mapping[str, Any]) -> Any:
+    """按关键字展开。用于 schema 从签名推导出来的工具。"""
+    return fn(**kwargs)
+
+
+def _invoke_by_params(fn: Callable[..., Any], kwargs: Mapping[str, Any]) -> Any:
+    """整包传一个 dict。用于 schema 手写、handler 只收 params 的工具。"""
+    return fn(dict(kwargs))
+
+
 #: ``@tool`` 之后还要能读到的原函数元信息。
 #: ``frozen=True`` 不能赋值，只能用 ``__getattr__`` 代理。
 _PROXIED_ATTRS = frozenset({"__name__", "__qualname__", "__module__", "__doc__", "__wrapped__"})
@@ -365,10 +385,7 @@ class ToolSpec:
     strict: bool = True
     timeout: Optional[float] = None
     _name: Optional[str] = None
-    #: True 表示 ``fn`` 接收单个 dict（``fn(params)``）而不是展开的 kwargs。
-    #: 宿主常有一批「schema 手写在注册表、handler 只收一个 params」的工具，
-    #: 它们没法按签名推导 schema，靠这个标记把调用形态对齐。
-    _pass_params: bool = False
+    _invoker: _Invoker = field(default=_invoke_by_kwargs, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # 命名空间是硬要求：没有它，内置/模块/插件/MCP 工具会挤在一个平坦名字空间里
@@ -411,6 +428,7 @@ class ToolSpec:
             description=description if description is not None else _doc_summary(target.__doc__),
             strict=strict,
             timeout=timeout,
+            _invoker=_invoke_by_kwargs,
         )
 
     @classmethod
@@ -453,7 +471,7 @@ class ToolSpec:
             description=description,
             strict=strict,
             timeout=timeout,
-            _pass_params=pass_params,
+            _invoker=_invoke_by_params if pass_params else _invoke_by_kwargs,
         )
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -532,16 +550,12 @@ class ToolSpec:
     async def _call(self, kwargs: Mapping[str, Any]) -> Any:
         """调用底层函数。
 
-        默认把参数展开成关键字（``fn(**kwargs)``，与从签名推导的 schema 对应）；
-        ``_pass_params=True`` 时整包传一个 dict（``fn(params)``），用于 schema
-        由宿主手写、handler 只收一个 params 的工具。
+        参数怎么交给 ``fn`` 由构造期选定的 :attr:`_invoker` 决定（展开成关键字，
+        或整包传一个 dict），这里不做形态判断。
 
         同步函数在事件循环里直接调用，不自动丢线程池——是否阻塞由工具自己负责。
         """
-        if self._pass_params:
-            result = self.fn(dict(kwargs))
-        else:
-            result = self.fn(**kwargs)
+        result = self._invoker(self.fn, kwargs)
         if inspect.isawaitable(result):
             return await result
         return result

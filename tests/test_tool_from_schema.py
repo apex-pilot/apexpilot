@@ -80,10 +80,12 @@ class TestPassParams:
         assert result.ok is True
         assert result.value == {"url": "https://example.com", "limit": 5}
 
-    def test_pass_params_defaults_to_true(self):
-        """宿主工具九成是 params 形态，默认值应该省掉这个参数。"""
+    def test_default_accepts_params_style_handler(self):
+        """不传 pass_params 时按 params 形态调用——宿主工具九成是这种。"""
         spec = ToolSpec.from_schema(_params_handler, id="builtin.x", parameters=SCHEMA)
-        assert spec._pass_params is True
+        import asyncio
+
+        assert asyncio.run(spec({"url": "u"})) == {"url": "u", "limit": 10}
 
 
 class TestValidationStillWorks:
