@@ -10,6 +10,7 @@
 设计口径见 ``docs/实施/裁决-Q09.md`` 与 ``docs/实施/P2-T15-spike*``。
 """
 
+from .arunner import AsyncEngine
 from .config_schema import config_schema, validate_config
 from .control import (
     ON_BRANCH_ERROR_CHOICES,
@@ -59,10 +60,18 @@ from .runcontrol import (
     current_cancel_request,
 )
 from .runner import BranchError, Engine, InterruptInfo, Reducer, RunResult
+from .runtime import (
+    current_runtime,
+    reset_runtime_scope,
+    runtime_get,
+    runtime_scope,
+    set_runtime_scope,
+)
 
 __all__ = (
     # 执行
     "Engine",
+    "AsyncEngine",
     # 取消（Q-19）
     "CANCEL",
     "CancelRequest",
@@ -81,6 +90,12 @@ __all__ = (
     "RouterRegistry",
     "NodeFn",
     "RouterFn",
+    # 运行时上下文（每次运行的外部依赖，不进检查点）
+    "current_runtime",
+    "runtime_get",
+    "runtime_scope",
+    "set_runtime_scope",
+    "reset_runtime_scope",
     # 控制信号
     "Command",
     "FanOut",

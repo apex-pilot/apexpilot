@@ -39,6 +39,7 @@ from apexpilot.agentkit.engine.events import (
     NODE_START,
     RUN_END,
     RUN_START,
+    event_scope,
 )
 from apexpilot.agentkit.engine.runcontrol import RunState, reset_cancel_scope, set_cancel_scope
 from apexpilot.agentkit.engine.runner import (
@@ -57,6 +58,7 @@ from apexpilot.agentkit.engine.runner import (
     _fingerprint,
     _Frame,
 )
+from apexpilot.agentkit.engine.runtime import runtime_scope
 
 __all__ = ("AsyncEngine",)
 
@@ -72,12 +74,37 @@ class AsyncEngine(Engine):
         self,
         state: State | None = None,
         *,
+        runtime: Mapping[str, Any] | None = None,
         resume: Mapping[str, Any] | None = None,
         on_event: EventSink | None = None,
         run_id: str | None = None,
         deadline: float | None = None,
     ) -> RunResult:
-        """跑一次（协程版）。参数语义与 :meth:`Engine.run` 完全一致。"""
+        """跑一次（协程版）。参数语义与 :meth:`Engine.run` 完全一致。
+
+        ``on_event`` 与 ``runtime`` 在这里都进上下文：节点里 ``emit()`` 发业务事件、
+        ``runtime_get()`` 取外部依赖，都不必自己持有。同步版由 ``run`` 建立作用域，
+        协程版必须自己建——漏了的表现是「异步宿主里业务事件全丢、runtime 全空」，
+        而且不报错。
+        """
+        with event_scope(on_event), runtime_scope(runtime):
+            return await self._arun(
+                state,
+                resume=resume,
+                on_event=on_event,
+                run_id=run_id,
+                deadline=deadline,
+            )
+
+    async def _arun(
+        self,
+        state: State | None = None,
+        *,
+        resume: Mapping[str, Any] | None = None,
+        on_event: EventSink | None = None,
+        run_id: str | None = None,
+        deadline: float | None = None,
+    ) -> RunResult:
         started = time.perf_counter()
         resolved_run_id = str(run_id or self._thread_id)
         deadline_at = time.perf_counter() + deadline if deadline is not None else None

@@ -66,6 +66,7 @@ from .runcontrol import (
     reset_cancel_scope,
     set_cancel_scope,
 )
+from .runtime import runtime_scope
 
 __all__ = ("Engine", "RunResult", "InterruptInfo", "BranchError", "Reducer")
 
@@ -292,6 +293,7 @@ class Engine:
         self,
         state: State | None = None,
         *,
+        runtime: Mapping[str, Any] | None = None,
         resume: Mapping[str, Any] | None = None,
         on_event: EventSink | None = None,
         run_id: str | None = None,
@@ -299,15 +301,18 @@ class Engine:
     ) -> RunResult:
         """跑一次。
 
+        :param runtime: 这次运行的外部依赖（模型客户端、会话对象、取消句柄……）。
+            **不进检查点**，恢复时要重新传；节点用 :func:`~.runtime.runtime_get`
+            取。与 ``NodeSpec.config`` 的区别见 :mod:`apexpilot.agentkit.engine.runtime`。
         :param run_id: 这次执行的标识，取消就用它（默认取 ``thread_id``）。
             **同一 thread 并发跑两次必须显式传不同的 run_id**，否则取消会串台。
         :param deadline: 软超时（秒）。到点后在**下一个节点边界**转成取消——不打断
             正在跑的节点，理由见 :mod:`apexpilot.agentkit.engine.runcontrol`。
 
-        执行期间 sink 放在上下文里：节点与工具用 :func:`~.events.emit` 就能发
-        业务事件，不必自己持有 sink。
+        执行期间 sink 与 runtime 都放在上下文里：节点与工具用 :func:`~.events.emit`
+        发业务事件、用 :func:`~.runtime.runtime_get` 取外部依赖，不必自己持有。
         """
-        with event_scope(on_event):
+        with event_scope(on_event), runtime_scope(runtime):
             return self._run(
                 state,
                 resume=resume,
@@ -611,6 +616,7 @@ class Engine:
         self,
         approval_id: str,
         *,
+        runtime: Mapping[str, Any] | None = None,
         on_event: EventSink | None = None,
         allow_rejected: bool = False,
     ) -> RunResult:
@@ -618,6 +624,9 @@ class Engine:
 
         顺序固定：查审批 → **fencing 校验**（该检查点必须仍是最新版本）→ 加载 →
         从栈顶重跑。任何一步不满足都报错，不自动挑「最接近」的版本。
+
+        ``runtime`` 必须重新传：它不进检查点（连接对象不能跨进程复用，见
+        :mod:`apexpilot.agentkit.engine.runtime`）。
         """
         if self._checkpoints is None or self._interrupts is None:
             raise EngineError("没有配置 checkpoint/interrupt 存储，无法按审批 ID 恢复")
@@ -652,6 +661,7 @@ class Engine:
             },
         )
         return self.run(
+            runtime=runtime,
             resume={
                 "stack": [dict(frame) for frame in plan.checkpoint.stack],
                 "state": state,
