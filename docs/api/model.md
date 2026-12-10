@@ -877,7 +877,7 @@ curl -s -X POST localhost:8000/agent/model-passthrough -H "authorization: Bearer
 - 标识：`model.resilience`
 - 状态：**可用**
 
-**是什么。** 网关级的三件韧性：按可重试错误退避重试、沿显式链降级、按 provider 模型独立熔断。三件事共用一条调用链，默认全关。
+**是什么。** 网关级的三件韧性：按可重试错误退避重试、沿显式链降级、按 provider 模型独立熔断。三件事共用一条调用链，默认全关。错误分类名（`RETRY_TIMEOUT` / `RETRY_RATE_LIMITED` / `RETRY_CONTEXT_OVERFLOW` / `RETRY_INVALID_REQUEST` 等）也是公开常量，宿主自己的分支判断可以直接按这些名字对齐，不必再各写一套字符串匹配。
 
 **解决什么。** 供应商超时和 5xx 是必然而非意外，没有重试就只能把错误抛给用户；没有降级就只能等供应商恢复；没有熔断则每次请求都要先白等一次超时。更关键的是三者必须一起定语义——重试会把计量记三遍、降级会绕开配额、已出 chunk 的流式重试会让前端拼出两段不连续文本。
 
