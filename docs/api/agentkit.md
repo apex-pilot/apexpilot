@@ -1348,6 +1348,8 @@ print(echo.schema()["parameters"])
 
 **不做什么。** 不做工具检索与激活态存储（检索用什么索引、激活态存哪、何时清理都是产品决策）；不替宿主改 system prompt（那段「没 schema 的工具要先查」的引导语归宿主）；不做按上下文长度自动分层（需要更复杂策略时实现 TierPolicy 协议）。
 
+**宿主可用的三个补充。** ①工具 dict 带 `_always_full` 时不降级——运行时动态注册的工具（插件、MCP）永远不在常驻名单里，不打这个标记就会被 100% 压成空壳；②`strip_internal(tools, keep=(...))` 可只保留下发给 API 认识的字段，避免多带字段被严格校验拒掉；③`strip_deferred_mark(desc)` 公开了剥标记的入口，宿主存原描述、判断「是否已降级」时要用。
+
 #### SDK 用法
 
 ```python

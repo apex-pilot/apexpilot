@@ -14,7 +14,8 @@ usage:
 
     policy = AlwaysOnPolicy(always_on=frozenset({"builtin.read_file", "builtin.write_file"}))
     tiered, deferred = apply_tiers(tools, policy=policy, activated=["docs.search"])
-    payload_tools = strip_internal(tiered)      # 下发给 LLM 之前必须清内部字段
+    payload_tools = strip_internal(tiered, keep=("name", "description", "parameters"))
+    # 动态注册的工具打 _always_full=True 后永不降级；宿主可用 strip_deferred_mark 存原描述
     print(deferred)                             # ['billing__refund', ...]
 
   http: |

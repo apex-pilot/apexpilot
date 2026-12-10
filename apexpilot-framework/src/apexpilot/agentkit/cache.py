@@ -146,6 +146,10 @@ class MemoryCacheStore:
     def delete(self, key: str) -> None:
         self._entries.pop(key, None)
 
+    def keys(self) -> tuple[str, ...]:
+        """当前所有键（快照）。宿主按前缀批量失效时用。"""
+        return tuple(self._entries)
+
     def clear(self) -> None:
         self._entries.clear()
 

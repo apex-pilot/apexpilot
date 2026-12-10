@@ -94,6 +94,7 @@ __all__ = (
     "apply_tiers",
     "slim_description",
     "strip_internal",
+    "strip_deferred_mark",
 )
 
 #: 延迟工具的强制标记。**必须极短**：每个延迟工具都带一份，几百个工具下这是纯固定开销。
@@ -115,7 +116,7 @@ MINIMAL_SCHEMA: Dict[str, Any] = {
 
 #: 内部字段前缀：调用方下发给 LLM 前必须用 :func:`strip_internal` 清掉。
 #: 保留 ``_`` 开头是为了让「误发出去」在日志里一眼可见。
-_INTERNAL_FIELDS = ("_deferred", "_full_schema", "_full_desc", "_tool_id")
+_INTERNAL_FIELDS = ("_deferred", "_full_schema", "_full_desc", "_tool_id", "_always_full")
 
 #: schema 字段可能在两种位置：``ToolSpec.schema()`` 用 ``parameters``（OpenAI 形状），
 #: 宿主自己拼的 dict 常用 ``input_schema``（Anthropic 形状）。两者都认。
@@ -267,7 +268,10 @@ def apply_tiers(
             is_activated = name in {flatten_tool_name(a) for a in act}
         # 全部候选名都判为「可延迟」才降级：只要有一个名字命中常驻名单就常驻
         should_defer = (
-            policy is not None and bool(names) and all(policy.should_defer(n) for n in names)
+            policy is not None
+            and not item.get("_always_full")
+            and bool(names)
+            and all(policy.should_defer(n) for n in names)
         )
 
         if is_activated or not should_defer:
@@ -307,11 +311,36 @@ def apply_tiers(
     return out, deferred
 
 
-def strip_internal(tools: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+def strip_internal(
+    tools: Sequence[Mapping[str, Any]],
+    *,
+    keep: Iterable[str] | None = None,
+) -> List[Dict[str, Any]]:
     """清掉内部字段。**下发给 LLM 之前必须调用。**
 
-    内部字段是 ``_deferred`` / ``_full_schema`` / ``_full_desc``：留着它们会白白
-    增加请求体积（``_full_schema`` 就是完整的原 schema，等于分层白做了），
-    某些 API 还会因为未知字段直接 400。
+    内部字段是 ``_deferred`` / ``_full_schema`` / ``_full_desc`` / ``_tool_id`` /
+    ``_always_full``：留着它们会白白增加请求体积（``_full_schema`` 就是完整的原 schema，
+    等于分层白做了），某些 API 还会因为未知字段直接 400。
+
+    参数:
+        keep: 只保留这些字段（白名单）。``None`` 表示保留除内部字段外的全部字段；
+            宿主如果只下发给它自己的 API 认识的几个字段，传白名单更稳。
     """
-    return [{k: v for k, v in t.items() if k not in _INTERNAL_FIELDS} for t in tools]
+    allowed = frozenset(keep) if keep is not None else None
+    return [
+        {
+            k: v
+            for k, v in t.items()
+            if k not in _INTERNAL_FIELDS and (allowed is None or k in allowed)
+        }
+        for t in tools
+    ]
+
+
+def strip_deferred_mark(desc: Any, mark: str = DEFERRED_MARK) -> str:
+    """剥掉描述末尾的延迟标记（幂等入口）。
+
+    宿主在「存原描述」和「对比是否已降级」时都要用：回灌的精简形态不能再打一次标，
+    否则会出现标记叠标记，激活后恢复出来的描述也永远带着标记。
+    """
+    return _strip_mark(desc, mark)
