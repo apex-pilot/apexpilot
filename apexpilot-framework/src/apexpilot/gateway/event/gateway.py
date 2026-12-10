@@ -138,6 +138,7 @@ class EventGateway:
         cursor: int = 0,
         tenant: Optional[str] = None,
         poll_interval: Optional[float] = None,
+        sub: Optional[Subscriber] = None,
     ) -> AsyncIterator[Event]:
         """产出**事件对象**：SSE 与 WS 共用这一条流（Q-16）。
 
@@ -147,8 +148,18 @@ class EventGateway:
 
         补课与实时是**同一条流**：订阅者不会在两者交界处感知到断开，这正是
         「至少一次」的实现方式——从 offset 继续，而不是「重新开始」。
+
+        ``sub`` 允许调用方**提前**建好订阅者（``subscribe()``）：接入点与消费点分开时
+        （宿主的连接处理先登记订阅、再由推送任务消费），这中间产生的事件不能丢——而
+        订阅若等到流开始迭代才发生，那个窗口里的事件已经分发过去了。
+        流结束时仍然注销它（``detach`` 是幂等的，调用方自己再调一次也无害）。
         """
-        sub = self.subscribe(topics)
+        if sub is None:
+            sub = self.subscribe(topics)
+        elif tuple(sub.topics) != tuple(topics):
+            raise ValueError(
+                f"传入的订阅者 topics={tuple(sub.topics)} 与参数 topics={tuple(topics)} 不一致"
+            )
         interval = poll_interval if poll_interval is not None else self._poll_interval
         batch = self._batch_size
         try:

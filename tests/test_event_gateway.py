@@ -529,3 +529,41 @@ def test_star_is_still_rejected_for_external_subscribers() -> None:
 
     with pytest.raises(TopicNotAllowedError):
         gateway.validate_topics("*")
+
+
+async def test_pre_subscribed_subscriber_does_not_miss_events_in_the_window() -> None:
+    """接入点与消费点分开时：先建订阅者，再启动消费，中间的事件不能丢。
+
+    宿主里这两件事天然不同步：连接进来那一刻就登记订阅，推送任务要等事件循环调度。
+    订阅若等到流开始迭代才发生，这个窗口里的事件已经分发过去了 —— 表现为
+    「刚连上就发的第一条事件偶尔收不到」。
+    """
+    from apexpilot.gateway.event import EventGateway, Subscriber
+
+    bus = EventBus(app_id="t")
+    gateway = EventGateway(bus, allowed_topics=("task",))
+
+    sub: Subscriber = gateway.subscribe(("task",))
+    bus.publish("task.started", {"n": 1})  # 消费还没开始，事件已经在队列里
+
+    seen = []
+
+    async def consume():
+        async for event in gateway.astream_events(topics=("task",), sub=sub):
+            seen.append(event.type)
+            return
+
+    await asyncio.wait_for(consume(), timeout=2)
+    assert seen == ["task.started"]
+
+
+async def test_stream_rejects_mismatched_subscriber_topics() -> None:
+    from apexpilot.gateway.event import EventGateway
+
+    bus = EventBus(app_id="t")
+    gateway = EventGateway(bus, allowed_topics=("task", "runtime"))
+    sub = gateway.subscribe(("task",))
+
+    with pytest.raises(ValueError):
+        async for _ in gateway.astream_events(topics=("runtime",), sub=sub):
+            break
