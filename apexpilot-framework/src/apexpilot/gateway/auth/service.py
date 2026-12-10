@@ -15,7 +15,7 @@ from collections.abc import Callable
 from ...kernel import Principal
 from .errors import AuthError, InsufficientScopeError, MissingCredentialError
 from .ratelimit import RateLimit, RateLimiter
-from .token import TokenVerifier
+from .token import Claims, TokenVerifier
 
 __all__ = ("AuthGateway",)
 
@@ -52,6 +52,17 @@ class AuthGateway:
     # ------------------------------------------------------------------ 主入口
     def authenticate(self, token: str | None, *, ip: str = "") -> Principal:
         """校验凭证并返回身份。失败抛 :class:`AuthError` 子类。"""
+        return self.authenticate_claims(token, ip=ip)[1]
+
+    def authenticate_claims(
+        self, token: str | None, *, ip: str = ""
+    ) -> tuple[Claims, Principal]:
+        """同 :meth:`authenticate`，但把验签得到的 ``Claims`` 一并返回。
+
+        给「校验时顺带解析出宿主对象」的调用方：宿主可以把 ``User`` 之类挂在 ``Claims``
+        的派生类型上（后者是 frozen dataclass，子类加字段即可），拿到 ``Claims`` 就等于
+        拿到了它，不必为了取用户对象再验一次——再验一次就是又一次查库。
+        """
         if not token or not str(token).strip():
             self._enforce(_anonymous_ip_key(ip))
             raise MissingCredentialError("请求未携带凭证")
@@ -70,7 +81,7 @@ class AuthGateway:
             scopes=claims.scopes,
         )
         self._enforce(_subject_key(principal.subject_id))
-        return principal
+        return claims, principal
 
     def authenticate_optional(self, token: str | None, *, ip: str = "") -> Principal:
         """没有凭证时返回匿名身份，而不是报错。

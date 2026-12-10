@@ -11,6 +11,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Any
+
 import pytest
 
 from apexpilot.gateway.auth import (
@@ -170,3 +173,22 @@ async def test_async_gateway_agrees_with_sync_gateway() -> None:
 def test_verifier_protocols_are_runtime_checkable() -> None:
     """宿主照着 Protocol 实现即可，不需要继承。"""
     assert isinstance(SyncVerifier({}), TokenVerifier)
+
+
+async def test_authenticate_claims_exposes_verifier_claims() -> None:
+    """``authenticate_claims`` 把验签结果一并返回——宿主因此不必为了拿 User 再验一次。"""
+
+    @dataclass(frozen=True)
+    class HostClaims(Claims):
+        user: Any = None
+
+    class Verifier:
+        async def verify(self, token: str) -> Claims:
+            return HostClaims(subject_id="u1", user={"id": "u1", "username": "alice"})
+
+    gateway = AsyncAuthGateway(Verifier())
+    claims, principal = await gateway.authenticate_claims("t", ip="7.7.7.7")
+
+    assert isinstance(claims, HostClaims)
+    assert claims.user == {"id": "u1", "username": "alice"}
+    assert principal.subject_id == "u1"

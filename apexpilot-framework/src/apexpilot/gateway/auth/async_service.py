@@ -21,7 +21,7 @@ from ..ratelimit.async_service import AsyncRateLimitService
 from ..ratelimit.models import RateLimit
 from ..ratelimit.service import _rate_limited
 from .errors import AuthError, InsufficientScopeError, MissingCredentialError
-from .token import AsyncTokenVerifier
+from .token import AsyncTokenVerifier, Claims
 
 __all__ = ("AsyncAuthGateway",)
 
@@ -60,6 +60,16 @@ class AsyncAuthGateway:
     # ------------------------------------------------------------------ 主入口
     async def authenticate(self, token: str | None, *, ip: str = "") -> Principal:
         """校验凭证并返回身份。失败抛 :class:`AuthError` 子类。"""
+        return (await self.authenticate_claims(token, ip=ip))[1]
+
+    async def authenticate_claims(
+        self, token: str | None, *, ip: str = ""
+    ) -> tuple[Claims, Principal]:
+        """同 :meth:`authenticate`，但把验签得到的 ``Claims`` 一并返回。
+
+        宿主的校验器可以返回 ``Claims`` 的派生类型（frozen dataclass 加字段），把查库
+        解析出的用户对象挂在上面；调用方拿 ``Claims`` 就能取到它，不必再验一次。
+        """
         if not token or not str(token).strip():
             await self._enforce(_anonymous_ip_key(ip))
             raise MissingCredentialError("请求未携带凭证")
@@ -78,7 +88,7 @@ class AsyncAuthGateway:
             scopes=claims.scopes,
         )
         await self._enforce(_subject_key(principal.subject_id))
-        return principal
+        return claims, principal
 
     async def authenticate_optional(self, token: str | None, *, ip: str = "") -> Principal:
         """没有凭证时返回匿名身份，而不是报错。匿名仍然要过 IP 限流。"""

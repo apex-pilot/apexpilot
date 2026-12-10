@@ -176,6 +176,8 @@ gateway = AuthGateway(
 #   gateway = AsyncAuthGateway(verifier, rate_limit=RateLimit(capacity=20, refill_per_second=5.0))
 #   principal = await gateway.authenticate(token, ip=client_ip)
 #   匿名可用但额度更少时：await gateway.authenticate_optional(token, ip=client_ip)
+#   校验时顺带解析出了宿主对象（如 User）：用 authenticate_claims 一并取回 Claims，
+#   避免为了拿它再验一次（再验一次就是又一次查库）。
 identity = gateway.authenticate("eyJhbGciOiJIUzI1NiIs...", ip="127.0.0.1")
 # 返回的是 kernel.policy.Principal，字段名是 *_id 后缀（与 token 层的 Claims 不同）
 print(identity.subject_id, identity.tenant_id, identity.scopes)
