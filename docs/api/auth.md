@@ -8,7 +8,7 @@
 |---|---|---|
 | [签发开发令牌](#authdev-token) | 可用 | 用 sub / tenant / scopes 换一张 HS256 JWT，签发成功后写入试验台登录态，后续所有面板自动带上。 |
 | [用量汇总](#authusage) | 可用 | 读 /usage，展示按路由聚合的调用次数、失败数、token 消耗与总耗时。 |
-| [查询当前身份](#authwhoami) | 可用 | 带着当前登录态调 /auth/whoami，把服务端认出来的 subject / tenant / scopes 原样显示。 |
+| [查询当前身份](#authwhoami) | 可用 | 带着当前登录态调 /auth/whoami，把服务端认出来的 subject / tenant / scopes 原样显示。认证入口有同步与异步两个：宿主校验要查库（会话撤销、用户状态、角色变更）时用 AsyncAuthGateway + AsyncTokenVerifier，判定顺序与同步版逐条一致（无凭证先过 IP 限流 → 验签 → 按 sub 限流）。 |
 
 ---
 
@@ -154,7 +154,7 @@ curl -s localhost:8000/usage -H "authorization: Bearer $TOKEN"
 - 标识：`auth.whoami`
 - 状态：**可用**
 
-**是什么。** 带着当前登录态调 /auth/whoami，把服务端认出来的 subject / tenant / scopes 原样显示。
+**是什么。** 带着当前登录态调 /auth/whoami，把服务端认出来的 subject / tenant / scopes 原样显示。认证入口有同步与异步两个：宿主校验要查库（会话撤销、用户状态、角色变更）时用 AsyncAuthGateway + AsyncTokenVerifier，判定顺序与同步版逐条一致（无凭证先过 IP 限流 → 验签 → 按 sub 限流）。
 
 **解决什么。** 这是"认证到底有没有生效"最直接的证据。面板上的身份是**服务端从 token 里解出来的**，不是前端自己填的——两者一致才说明签名、过期、claim 解析整条链都对。
 
@@ -171,6 +171,11 @@ gateway = AuthGateway(
     rate_limit=RateLimit(capacity=20, refill_per_second=5.0),
 )
 # 注意传的是裸 token（header 里 "Bearer " 之后那段），不是整个 Authorization 头
+
+# 宿主的校验要查库时用异步入口（校验器是实现 AsyncTokenVerifier 的对象）：
+#   gateway = AsyncAuthGateway(verifier, rate_limit=RateLimit(capacity=20, refill_per_second=5.0))
+#   principal = await gateway.authenticate(token, ip=client_ip)
+#   匿名可用但额度更少时：await gateway.authenticate_optional(token, ip=client_ip)
 identity = gateway.authenticate("eyJhbGciOiJIUzI1NiIs...", ip="127.0.0.1")
 # 返回的是 kernel.policy.Principal，字段名是 *_id 后缀（与 token 层的 Claims 不同）
 print(identity.subject_id, identity.tenant_id, identity.scopes)

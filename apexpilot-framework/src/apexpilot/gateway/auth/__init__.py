@@ -2,7 +2,8 @@
 
 双面结构（架构 §6.1）：
 
-- **spi**：``TokenVerifier`` —— 校验能力由宿主机实现（HS256 是内置的一种）
+- **spi**：``TokenVerifier`` / ``AsyncTokenVerifier`` —— 校验能力由宿主机实现
+  （HS256 是内置的一种）；宿主的校验要查库（会话撤销、用户状态）时用异步那份
 - **impl**：``HmacTokenVerifier``、``RateLimiter``、六类失败语义
 - **face**：``AuthGateway`` —— 唯一入口
 
@@ -12,6 +13,7 @@
 
 from __future__ import annotations
 
+from .async_service import AsyncAuthGateway
 from .errors import (
     AuthError,
     ExpiredTokenError,
@@ -22,9 +24,11 @@ from .errors import (
 )
 from .ratelimit import RateLimit, RateLimiter
 from .service import AuthGateway
-from .token import Claims, HmacTokenVerifier, TokenVerifier, sign_token
+from .token import AsyncTokenVerifier, Claims, HmacTokenVerifier, TokenVerifier, sign_token
 
 __all__ = (
+    "AsyncAuthGateway",
+    "AsyncTokenVerifier",
     "AuthError",
     "AuthGateway",
     "Claims",

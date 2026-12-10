@@ -23,7 +23,13 @@ from typing import Any, Protocol, runtime_checkable
 
 from .errors import ExpiredTokenError, InvalidTokenError
 
-__all__ = ("Claims", "HmacTokenVerifier", "TokenVerifier", "sign_token")
+__all__ = (
+    "AsyncTokenVerifier",
+    "Claims",
+    "HmacTokenVerifier",
+    "TokenVerifier",
+    "sign_token",
+)
 
 
 @dataclass(frozen=True)
@@ -51,6 +57,19 @@ class TokenVerifier(Protocol):
     """令牌校验器。实现在宿主机（含 JWKS 拉取、公钥轮换等）。"""
 
     def verify(self, token: str) -> Claims: ...
+
+
+@runtime_checkable
+class AsyncTokenVerifier(Protocol):
+    """令牌校验器（异步）。
+
+    宿主的校验往往不止验签：还要查会话是否被撤销、用户是否已禁用、角色是否变更——
+    这些都是数据库往返。同步接口在异步框架里只能靠「在线程池里跑」或「在事件循环里
+    发同步请求」绕，前者要自己管执行器、后者会堵住整个循环，而校验发生在每个请求的
+    入口，堵在这里等于全站排队。
+    """
+
+    async def verify(self, token: str) -> Claims: ...
 
 
 class HmacTokenVerifier:

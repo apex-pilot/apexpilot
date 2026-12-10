@@ -4,7 +4,7 @@ module: auth
 status: stable
 
 description:
-  what: 带着当前登录态调 /auth/whoami，把服务端认出来的 subject / tenant / scopes 原样显示。
+  what: 带着当前登录态调 /auth/whoami，把服务端认出来的 subject / tenant / scopes 原样显示。认证入口有同步与异步两个：宿主校验要查库（会话撤销、用户状态、角色变更）时用 AsyncAuthGateway + AsyncTokenVerifier，判定顺序与同步版逐条一致（无凭证先过 IP 限流 → 验签 → 按 sub 限流）。
   why: 这是"认证到底有没有生效"最直接的证据。面板上的身份是**服务端从 token 里解出来的**，不是前端自己填的——两者一致才说明签名、过期、claim 解析整条链都对。
   notDoing: 不解析 token 内容（前端解码 JWT 只是看 base64，看不出签名对不对，容易给人虚假的安全感）；不缓存身份（缓存了就看不出 token 过期）。
 
@@ -18,6 +18,11 @@ usage:
         rate_limit=RateLimit(capacity=20, refill_per_second=5.0),
     )
     # 注意传的是裸 token（header 里 "Bearer " 之后那段），不是整个 Authorization 头
+
+    # 宿主的校验要查库时用异步入口（校验器是实现 AsyncTokenVerifier 的对象）：
+    #   gateway = AsyncAuthGateway(verifier, rate_limit=RateLimit(capacity=20, refill_per_second=5.0))
+    #   principal = await gateway.authenticate(token, ip=client_ip)
+    #   匿名可用但额度更少时：await gateway.authenticate_optional(token, ip=client_ip)
     identity = gateway.authenticate("eyJhbGciOiJIUzI1NiIs...", ip="127.0.0.1")
     # 返回的是 kernel.policy.Principal，字段名是 *_id 后缀（与 token 层的 Claims 不同）
     print(identity.subject_id, identity.tenant_id, identity.scopes)
