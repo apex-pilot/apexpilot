@@ -197,7 +197,7 @@ export const MATRIX = [
     name: '对话',
     section: '9.1',
     kind: 'feature',
-    features: ['modules.chat'],
+    features: ['modules.chat', 'kernel.chat'],
     code: ['kernel/chat.py', 'modules/chat'],
     note: '只追加 + seq 游标翻页 + tenant/owner 隔离；不做编辑、SSE 编码、跨会话检索',
   },
@@ -327,6 +327,7 @@ export const MATRIX = [
     name: '审批',
     section: '9.2',
     kind: 'code',
+    features: ['agentkit.approval-policy'],
     code: ['agentkit/approval'],
     note: '一套 5 态状态机 + 策略字段（Q-08b），A2A 与本地共用',
   },
@@ -346,9 +347,15 @@ export const MATRIX = [
     name: '模型网关',
     section: '9.3',
     kind: 'feature',
-    features: ['model.provider', 'model.quota', 'model.resilience'],
+    features: [
+      'model.provider',
+      'model.quota',
+      'model.resilience',
+      'model.explicit-chain',
+      'model.quota-standalone',
+    ],
     code: ['gateway/model'],
-    note: '按调用方路由 + 配额（两档同时生效）+ 韧性（重试/显式降级/按 provider 熔断，默认全关）；provider_for 把 agent 也纳入准入',
+    note: '按调用方路由 + 配额（两档同时生效）+ 韧性（重试/显式降级/按 provider 熔断，默认全关）；provider_for 把 agent 也纳入准入；候选序列可由调用方按请求给定（ainvoke_over / astream_over），准入与结算也可脱离网关单独调用（check_quota / record_usage）',
   },
   {
     id: 'event-gateway',
@@ -649,6 +656,26 @@ export const EXTRA = [
   {
     feature: 'agentkit.tool-incremental',
     reason: '§9 之外补登记：工具参数凑齐即产出（增量执行），大参数工具的感知延迟差一秒以上；面板真解析 SSE 分片并记录产出时点',
+  },
+  {
+    feature: 'model.fallback',
+    reason: '§9 之外补登记：多模型回退（前一个失败换下一个），错误可回退性由宿主谓词注入；面板展示真实调用序列与「不传谓词即不回退」的对照',
+  },
+  {
+    feature: 'model.idle-timeout',
+    reason: '§9 之外补登记：空闲超时与总超时分开，两种超时都报 ModelTimeoutError 但处置相反；面板对两种触发各跑一次并展示已收到的分片数',
+  },
+  {
+    feature: 'model.reasoning',
+    reason: '§9 之外补登记：思考内容（reasoning_content）单独放 meta 不进正文、下一轮必须原样回传；面板验证回传时请求体里确实带回该字段',
+  },
+  {
+    feature: 'model.request-passthrough',
+    reason: '§9 之外补登记：供应商私有参数原样透传，同时守住保留键不被覆盖、None 不写进请求体；面板回显实际请求体的顶层键',
+  },
+  {
+    feature: 'model.name-normalization',
+    reason: '§9 之外补登记：工具名清洗与 base_url 规范化——不写就变成线上 400/404 且症状与真实原因无关；面板逐例展示清洗前后与 64 字符上限',
   },
 ]
 

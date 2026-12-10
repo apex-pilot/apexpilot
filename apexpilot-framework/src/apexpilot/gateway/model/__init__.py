@@ -31,14 +31,14 @@ from .errors import (
 from .provider import GatewayProvider
 from .quota import (
     MemoryQuotaLedger,
-    check_quota,
-    record_usage,
     QuotaGrant,
     QuotaLedger,
     QuotaLimit,
     QuotaPolicy,
     StaticQuotaPolicy,
+    check_quota,
     grant_with,
+    record_usage,
 )
 from .resilience import (
     BreakerPolicy,

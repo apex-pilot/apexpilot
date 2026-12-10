@@ -1,0 +1,83 @@
+feature: model.request-passthrough
+title: 供应商私有参数透传
+module: model
+status: stable
+
+description:
+  what: 非保留的 options 原样写进请求体（enable_thinking / thinking_budget / search_options 这类各家私有的开关），保留键（model / messages / stream / stream_options / tools）由适配器保证不被覆盖，值为 None 的项直接不写。
+  why: 私有参数没法在 SDK 里枚举——各家的名字和含义都不同，硬编码等于把 SDK 绑死在某几家的当前版本上，加一个参数就要发一次版。但保留键的形状必须由适配器守：让宿主覆盖 model 会导致计量归属错乱，覆盖 stream 会让流式解析器收到一次性响应，覆盖 stream_options 会丢掉 usage。None 的处理也是坑：有些供应商把显式 null 当成「把这个参数清空」，与「不传」不等价。
+  notDoing: 不校验未知参数的类型与取值范围（那是供应商的事，报错信息原样上抛）；不做参数名映射（不把 enable_thinking 翻译成别家的名字）；不保证私有参数在所有供应商上都生效；不把 None 当作「显式传 null」。
+
+usage:
+  sdk: |
+    # runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+    from typing import Any, Mapping
+
+    from apexpilot.agentkit import Message
+    from apexpilot.providers import OpenAICompatibleProvider
+
+    seen: dict[str, Any] = {}
+
+
+    def transport(body: Mapping[str, Any]):
+        seen.update(dict(body))
+        yield 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+        yield "data: [DONE]\n\n"
+
+
+    provider = OpenAICompatibleProvider(api_key="sk-x", model="demo", transport=transport)
+    # 私有参数原样透传；model / stream 是保留键，改了也不生效；None 不写进请求体
+    import asyncio
+
+    asyncio.run(provider.ainvoke(
+        [Message.user("hi")],
+        temperature=0.3,
+        enable_thinking=True,
+        thinking_budget=2048,
+        model="hacked",
+        cache=None,
+    ))
+    print(sorted(seen))
+    # ['enable_thinking', 'messages', 'model', 'stream', 'stream_options', 'temperature', 'thinking_budget']
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/agent/model-passthrough -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{}'
+    # => {"passthrough":{"enable_thinking":true,"thinking_budget":2048,...},
+    #     "reserved_untouched":{"model":"demo-model","stream":true},"none_dropped":true}
+
+inputs:
+  - name: options
+    type: object
+    required: false
+    description: 任意关键字参数，非保留键原样进请求体，None 值被丢弃
+    example: '{"enable_thinking": true, "thinking_budget": 2048}'
+
+outputs:
+  - name: payload_keys
+    type: array
+    description: 实际写进请求体的顶层键
+  - name: reserved_untouched
+    type: object
+    description: 保留键的实际取值，证明没被宿主覆盖
+  - name: none_dropped
+    type: boolean
+    description: 值为 None 的参数是否没有出现在请求体里
+
+errors:
+  - code: ModelError
+    message: 供应商对未知参数报 400
+    trigger: 传了对面不认的私有参数
+
+tester:
+  type: form
+  preset: model.request-passthrough
+
+related:
+  - model.openai-compat
+  - model.reasoning
+  - model.name-normalization

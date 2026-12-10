@@ -1,0 +1,92 @@
+feature: model.explicit-chain
+title: 调用方给定候选序列
+module: model
+status: stable
+
+description:
+  what: ainvoke_over / astream_over 收下宿主已经排好的候选序列，按顺序尝试；准入、重试、熔断、降级与结算仍由网关负责。
+  why: 路由表里的 fallbacks 是装配期的静态链，而真实项目里「这次该试哪几个模型」常常是运行期算出来的：按消息里有没有图片过滤掉纯文本模型、避开最近连续失败的模型、按租户套餐降档。这些是宿主的业务策略，SDK 不该替它决定；而「被受理了没有、花了多少、失败了换不换」对任何序列都是同一套规则，也不该每个宿主各写一遍。两条路径的差别只有这样一处，ModelRoute 的其它字段（requires_scope / retry / breaker）在显式序列上同样生效。
+  notDoing: 不替宿主挑候选（为什么挑这几个是它的业务）；不把显式序列注册进路由表（那会让路由表随请求增长）；不在已产出 chunk 后换候选——换了下游会收到两段不连续的文本，astream_over 会抛 StreamInterruptedError 而不是悄悄重来。
+
+usage:
+  sdk: |
+    # runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+    import asyncio
+
+    from apexpilot.agentkit.message import Message
+    from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, ModelRateLimitedError
+    from apexpilot.gateway.model import ModelGateway, ModelRoute
+    from apexpilot.kernel.policy import Principal
+
+
+    class Provider(BaseModelProvider):
+        def __init__(self, model_id: str, *, limited: bool = False) -> None:
+            self._model_id = model_id
+            self._limited = limited
+
+        @property
+        def model_id(self) -> str:
+            return self._model_id
+
+        async def _astream(self, messages, *, tools=(), **options):
+            if self._limited:
+                raise ModelRateLimitedError("这家限流了")
+            yield ModelChunk(delta_text="ok", finish_reason="stop")
+
+
+    # 路由不必登记在表里：它们是宿主按请求现造的
+    gateway = ModelGateway([ModelRoute("default", Provider("vendor/default"))])
+    chain = [
+        ModelRoute("cheap", Provider("vendor/small", limited=True)),
+        ModelRoute("strong", Provider("vendor/big")),
+    ]
+    principal = Principal(subject_id="alice")
+
+    response = asyncio.run(gateway.ainvoke_over(principal, chain, [Message.user("hi")]))
+    print(response.message.text)  # ok —— 第一跳限流属可回退，自动落到第二跳
+  http: |
+    # 没有独立 HTTP 端点：候选序列由宿主按请求现造，演示服务里的 /model/* 面板演示的是
+    # 静态路由表。验证方式见 tester.commands；行为由 sdk/tests/test_model_gateway.py 钉住。
+
+inputs:
+  - name: chain
+    type: array
+    required: true
+    description: 调用方排好的 ModelRoute 序列，顺序即尝试顺序；不能为空，路由名必须唯一
+    example: '[ModelRoute("cheap", small), ModelRoute("strong", big)]'
+  - name: principal
+    type: Principal
+    required: true
+    description: 调用主体，准入与结算都用它（scope 检查也在这里）
+  - name: messages
+    type: array
+    required: true
+    description: 消息序列，交给每跳的 provider
+
+outputs:
+  - name: response
+    type: ModelResponse
+    description: ainvoke_over 的返回；astream_over 返回异步迭代器，产出 ModelChunk
+
+errors:
+  - code: ValueError
+    message: 候选序列不能为空 / 路由名必须唯一
+    trigger: 'ainvoke_over(principal, [], messages) 或序列里出现同名路由'
+  - code: StreamInterruptedError
+    message: 已产出过 chunk，不能再换候选
+    trigger: astream_over 消费过程中当前跳失败且后面还有候选
+  - code: QuotaExceededError
+    message: 某一跳超出配额
+    trigger: 降级到下一跳时该跳自身超配额（降级不绕开准入）
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.agentkit.message import Message; from apexpilot.agentkit.model import BaseModelProvider, ModelChunk; from apexpilot.gateway.model import ModelGateway, ModelRoute; print(ModelGateway.ainvoke_over.__name__, ModelGateway.astream_over.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_model_gateway.py -q -k over'
+
+related:
+  - model.provider
+  - model.resilience
+  - model.quota

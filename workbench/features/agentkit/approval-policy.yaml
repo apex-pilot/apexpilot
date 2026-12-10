@@ -112,7 +112,11 @@ errors:
     trigger: 直接 should_retry 一个没 open 过的 id
 
 tester:
-  type: sdk
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.agentkit.approval import ApprovalMode, ApprovalPolicy, AsyncApprovalService; print(ApprovalPolicy.__name__, ApprovalMode.__name__, AsyncApprovalService.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_approval.py tests/test_approval_async.py -q'
 
 related:
   - agentkit.approval

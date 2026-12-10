@@ -2,17 +2,19 @@
 
 # model
 
-共 15 项：可用 13 / 灰度 2。
+共 17 项：可用 15 / 灰度 2。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [模型响应缓存](#modelcache) | 可用 | 用 CachingProvider 给任意 ModelProvider 包一层缓存。默认关闭；带工具、高温、多模态的请求永不缓存；流式按原块边界回放，命中时逐块到达的节奏与真实调用一致。 |
+| [调用方给定候选序列](#modelexplicit-chain) | 可用 | ainvoke_over / astream_over 收下宿主已经排好的候选序列，按顺序尝试；准入、重试、熔断、降级与结算仍由网关负责。 |
 | [多模型回退](#modelfallback) | 可用 | 用 FallbackProvider 把多个 ModelProvider 串起来，前一个失败按顺序换下一个。哪些错误值得换模型由宿主注入的谓词决定；不传谓词就永不回退。model_id 报主模型的标识，capabilities 取主模型而不是并集。 |
 | [空闲超时与总超时](#modelidle-timeout) | 可用 | 用 IdleTimeoutProvider 给任意 ModelProvider 的流加两道时限——连续多久没有新数据（idle_timeout）与整次调用最多用多久（total_timeout）。两者都用 ModelTimeoutError，但错误文本分别写「连续 Ns 没有新数据」和「总时长 Ns 用尽」。 |
 | [模型调用（非流式）](#modelinvoke) | 可用 | 经 ModelGateway 发起一次非流式模型调用，返回文本、结束原因与 token 用量。 |
 | [工具名清洗与 base_url 规范化](#modelname-normalization) | 可用 | 把工具 id 压成模型 API 能接受的函数名（冒号换成下划线、点换成双下划线，非法字符换 _，数字开头补 tool_ 前缀，最后截断到 64 字符）；把误填成完整端点的 base_url 剥回 base。两者都在构造或调用期自动做，不依赖宿主记得写。 |
 | [Agent 走模型网关](#modelprovider) | 可用 | 把「某主体 × 某路由」绑成一个 ModelProvider 形状的视图，交给 Agent(model=...)。此后 agent 的每一轮模型调用都走网关的准入（路由 → scope → 配额）与结算（账本 + 计量），调用方拿到的 usage 与账本记的是同一份。 |
 | [配额状态](#modelquota) | 可用 | 查看当前主体各档配额的已用量、上限、剩余与窗口长度；窗口口径与累计口径并列显示。 |
+| [单独使用的准入与结算](#modelquota-standalone) | 可用 | check_quota(policy, ledger, principal, now=...) 与 record_usage(policy, ledger, principal, usage, now=...) 两个函数，就是 ModelGateway 准入与结算用的那两份判断，可以脱离网关单独调用。 |
 | [思考内容（reasoning_content）](#modelreasoning) | 可用 | 解析 SSE 里的 reasoning_content（思考 / 思维链），聚合后单独放进 Message.meta['reasoning_content']，不进正文；下一轮请求时由 OpenAI 兼容适配器原样写回 assistant 消息。 |
 | [供应商私有参数透传](#modelrequest-passthrough) | 可用 | 非保留的 options 原样写进请求体（enable_thinking / thinking_budget / search_options 这类各家私有的开关），保留键（model / messages / stream / stream_options / tools）由适配器保证不被覆盖，值为 None 的项直接不写。 |
 | [韧性（重试 / 降级 / 熔断）](#modelresilience) | 可用 | 网关级的三件韧性：按可重试错误退避重试、沿显式链降级、按 provider 模型独立熔断。三件事共用一条调用链，默认全关。 |
@@ -109,6 +111,90 @@ curl -s -X POST localhost:8000/model/cache -H "authorization: Bearer $TOKEN" \
 | `ValueError` | max_entries 必须 >= 1 | 构造 CachePolicy(max_entries=0) |
 
 相关：`model.invoke`、`model.stream`、`model.sse`
+
+<a id="modelexplicit-chain"></a>
+
+### 调用方给定候选序列
+
+- 标识：`model.explicit-chain`
+- 状态：**可用**
+
+**是什么。** ainvoke_over / astream_over 收下宿主已经排好的候选序列，按顺序尝试；准入、重试、熔断、降级与结算仍由网关负责。
+
+**解决什么。** 路由表里的 fallbacks 是装配期的静态链，而真实项目里「这次该试哪几个模型」常常是运行期算出来的：按消息里有没有图片过滤掉纯文本模型、避开最近连续失败的模型、按租户套餐降档。这些是宿主的业务策略，SDK 不该替它决定；而「被受理了没有、花了多少、失败了换不换」对任何序列都是同一套规则，也不该每个宿主各写一遍。两条路径的差别只有这样一处，ModelRoute 的其它字段（requires_scope / retry / breaker）在显式序列上同样生效。
+
+**不做什么。** 不替宿主挑候选（为什么挑这几个是它的业务）；不把显式序列注册进路由表（那会让路由表随请求增长）；不在已产出 chunk 后换候选——换了下游会收到两段不连续的文本，astream_over 会抛 StreamInterruptedError 而不是悄悄重来。
+
+#### SDK 用法
+
+```python
+# runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+import asyncio
+
+from apexpilot.agentkit.message import Message
+from apexpilot.agentkit.model import BaseModelProvider, ModelChunk, ModelRateLimitedError
+from apexpilot.gateway.model import ModelGateway, ModelRoute
+from apexpilot.kernel.policy import Principal
+
+
+class Provider(BaseModelProvider):
+    def __init__(self, model_id: str, *, limited: bool = False) -> None:
+        self._model_id = model_id
+        self._limited = limited
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    async def _astream(self, messages, *, tools=(), **options):
+        if self._limited:
+            raise ModelRateLimitedError("这家限流了")
+        yield ModelChunk(delta_text="ok", finish_reason="stop")
+
+
+# 路由不必登记在表里：它们是宿主按请求现造的
+gateway = ModelGateway([ModelRoute("default", Provider("vendor/default"))])
+chain = [
+    ModelRoute("cheap", Provider("vendor/small", limited=True)),
+    ModelRoute("strong", Provider("vendor/big")),
+]
+principal = Principal(subject_id="alice")
+
+response = asyncio.run(gateway.ainvoke_over(principal, chain, [Message.user("hi")]))
+print(response.message.text)  # ok —— 第一跳限流属可回退，自动落到第二跳
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：候选序列由宿主按请求现造，演示服务里的 /model/* 面板演示的是
+# 静态路由表。验证方式见 tester.commands；行为由 sdk/tests/test_model_gateway.py 钉住。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `chain` | `array` | 是 | 调用方排好的 ModelRoute 序列，顺序即尝试顺序；不能为空，路由名必须唯一<br>例：`"[ModelRoute(\"cheap\", small), ModelRoute(\"strong\", big)]"` |
+| `principal` | `Principal` | 是 | 调用主体，准入与结算都用它（scope 检查也在这里） |
+| `messages` | `array` | 是 | 消息序列，交给每跳的 provider |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `response` | `ModelResponse` | 否 | ainvoke_over 的返回；astream_over 返回异步迭代器，产出 ModelChunk |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `ValueError` | 候选序列不能为空 / 路由名必须唯一 | ainvoke_over(principal, [], messages) 或序列里出现同名路由 |
+| `StreamInterruptedError` | 已产出过 chunk，不能再换候选 | astream_over 消费过程中当前跳失败且后面还有候选 |
+| `QuotaExceededError` | 某一跳超出配额 | 降级到下一跳时该跳自身超配额（降级不绕开准入） |
+
+相关：`model.provider`、`model.resilience`、`model.quota`
 
 <a id="modelfallback"></a>
 
@@ -577,64 +663,6 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8000/model/governed \
 
 <a id="modelquota"></a>
 
-### 调用方给定候选序列
-
-- 标识：`model.explicit-chain`
-- 状态：**可用**
-
-**是什么。** `ainvoke_over` / `astream_over` 收下宿主已经排好的候选序列，按顺序尝试；准入、重试、熔断、降级与结算仍由网关负责。
-
-**解决什么。** 路由表里的 `fallbacks` 是装配期的静态链，而真实项目里「这次该试哪几个模型」常常是运行期算出来的：按消息里有没有图片过滤掉纯文本模型、避开最近连续失败的模型、按租户套餐降档。这些是宿主的业务策略，SDK 不该替它决定；而「被受理了没有、花了多少、失败了换不换」对任何序列都是同一套规则，也不该每个宿主各写一遍。两条路径的差别只有这样一处，`ModelRoute` 的其它字段（`requires_scope` / `retry` / `breaker`）在显式序列上同样生效。
-
-**不做什么。** 不替宿主挑候选（为什么挑这几个是它的业务）；不把显式序列注册进路由表（那会让路由表随请求增长）；不在已产出 chunk 后换候选——换了下游会收到两段不连续的文本，`astream_over` 会抛 `StreamInterruptedError` 而不是悄悄重来。
-
-#### SDK 用法
-
-```python
-import asyncio
-
-from apexpilot.agentkit.message import Message
-from apexpilot.agentkit.model import BaseModelProvider, ModelCapabilities, ModelChunk, Usage
-from apexpilot.gateway.model import ModelGateway, ModelRoute
-from apexpilot.kernel.policy import Principal
-
-
-class Echo(BaseModelProvider):
-    def __init__(self, model_id: str) -> None:
-        self._model_id = model_id
-
-    @property
-    def model_id(self) -> str:
-        return self._model_id
-
-    @property
-    def capabilities(self) -> ModelCapabilities:
-        return ModelCapabilities(supports_streaming=True)
-
-    async def _astream(self, messages, *, tools, **options):
-        yield ModelChunk(delta_text="ok", usage=Usage(1, 1), finish_reason="stop")
-
-
-# 路由不必登记在表里：它们是宿主按请求现造的
-gateway = ModelGateway([ModelRoute("default", Echo("vendor/default"))])
-chain = [ModelRoute("cheap", Echo("vendor/small")), ModelRoute("strong", Echo("vendor/big"))]
-principal = Principal(subject_id="alice", tenant_id="acme")
-
-# response = asyncio.run(gateway.ainvoke_over(principal, chain, [Message.user("hi")]))
-# print(response.message.text)  # 主候选失败时自动落到第二跳
-```
-
-### 单独使用的准入与结算
-
-- 标识：`model.quota-standalone`
-- 状态：**可用**
-
-**是什么。** `check_quota(policy, ledger, principal, now=...)` 与 `record_usage(policy, ledger, principal, usage, now=...)` 两个函数，就是 `ModelGateway` 准入与结算用的那两份判断，可以脱离网关单独调用。
-
-**解决什么。** 宿主的调用路径常常带逐跳补救（压缩上下文、摘图、剥离思考内容），此时没法把整条调用交给网关；但「调用前查额度、调用后记账」这两条规则不该因此各写一份——两份实现迟早对不上，而 quota 对不上的表现是「额度被悄悄放开」。`subject=` 还给了「账记在租户头上、身份仍是用户」的部署一个口子：判定与结算用同一个键，scope 检查、审计与计量里的主体不受影响。
-
-**不做什么。** 不合并成「一次调用同时结两个主体的账」（一个调用记给谁由宿主的调用点决定，SDK 不替它猜）；不做异步账本（协议必须同步，流式生成器的 `finally` 里不能 await）；不内置任何默认额度。
-
 ### 配额状态
 
 - 标识：`model.quota`
@@ -730,6 +758,81 @@ curl -s localhost:8000/model/quota -H "authorization: Bearer $TOKEN"
 | `HTTP_401` | 未携带凭证 | 清掉登录态后运行 |
 
 相关：`model.invoke`、`model.stream`
+
+<a id="modelquota-standalone"></a>
+
+### 单独使用的准入与结算
+
+- 标识：`model.quota-standalone`
+- 状态：**可用**
+
+**是什么。** check_quota(policy, ledger, principal, now=...) 与 record_usage(policy, ledger, principal, usage, now=...) 两个函数，就是 ModelGateway 准入与结算用的那两份判断，可以脱离网关单独调用。
+
+**解决什么。** 宿主的调用路径常常带逐跳补救（压缩上下文、摘图、剥离思考内容），此时没法把整条调用交给网关；但「调用前查额度、调用后记账」这两条规则不该因此各写一份——两份实现迟早对不上，而 quota 对不上的表现是「额度被悄悄放开」。subject= 还给了「账记在租户头上、身份仍是用户」的部署一个口子：判定与结算用同一个键，scope 检查、审计与计量里的主体不受影响。
+
+**不做什么。** 不合并成「一次调用同时结两个主体的账」（一个调用记给谁由宿主的调用点决定，SDK 不替它猜）；不做异步账本（协议必须同步，流式生成器的 finally 里不能 await）；不内置任何默认额度。
+
+#### SDK 用法
+
+```python
+# runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+from apexpilot.agentkit.model import Usage
+from apexpilot.gateway.model import (
+    MemoryQuotaLedger,
+    QuotaLimit,
+    StaticQuotaPolicy,
+    check_quota,
+    grant_with,
+    record_usage,
+)
+from apexpilot.kernel.policy import Principal
+
+principal = Principal(subject_id="alice")
+policy = StaticQuotaPolicy(grant_with(QuotaLimit("daily", 1000, window_seconds=86_400)))
+ledger = MemoryQuotaLedger()
+
+# 调用前：超了就抛 QuotaExceededError，此时 token 还没花出去
+check_quota(policy, ledger, principal, now=0.0)
+
+# 调用后：记这一跳的真实用量；账本协议是同步的，流式生成器的 finally 里也调得动
+record_usage(policy, ledger, principal, Usage(input_tokens=12, output_tokens=8), now=0.0)
+
+# 也可以用 subject= 把账记在租户头上，身份（scope/审计/计量）仍是用户
+print(ledger.used("alice", policy.grant_for(principal).limits[0], 0.0))  # 20
+```
+
+#### HTTP 用法
+
+```bash
+# 没有独立 HTTP 端点：准入与结算跑在宿主的调用点里，面板演示的是网关内置的那一份
+# （/model/quota）。验证方式见 tester.commands；行为由 sdk/tests/test_model_quota_standalone.py 钉住。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `policy` | `QuotaPolicy` | 是 | 额度策略；传 None 表示不受限（两个函数都会直接返回） |
+| `ledger` | `QuotaLedger` | 是 | 用量账本（同步协议）；与网关共用同一个实例，面板才看得到同一份用量 |
+| `principal` | `Principal` | 是 | 调用主体，决定 grant 与默认的账本键 |
+| `usage` | `Usage` | 是 | 本次调用的真实用量（record_usage 用） |
+| `now` | `float` | 是 | 判定与记账的时刻，决定窗口口径；显式传入是为了让测试不睡真实秒数 |
+| `subject` | `string` | 否 | 账本键，缺省取 principal.subject_id；传租户 ID 即「账记租户、身份是用户」 |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `None` | `None` | 否 | 两个函数都不返回值；超额时抛 QuotaExceededError（带 limit_name 与 retry_after） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `QuotaExceededError` | 主体超配额（带 limit_name 与 retry_after；累计口径的 retry_after 为 None） | check_quota 时某一档已用量 ≥ 上限 |
+
+相关：`model.quota`、`model.provider`、`model.explicit-chain`
 
 <a id="modelreasoning"></a>
 
@@ -888,7 +991,7 @@ curl -s -X POST localhost:8000/agent/model-passthrough -H "authorization: Bearer
 - 标识：`model.resilience`
 - 状态：**可用**
 
-**是什么。** 网关级的三件韧性：按可重试错误退避重试、沿显式链降级、按 provider 模型独立熔断。三件事共用一条调用链，默认全关。错误分类名（`RETRY_TIMEOUT` / `RETRY_RATE_LIMITED` / `RETRY_CONTEXT_OVERFLOW` / `RETRY_INVALID_REQUEST` 等）也是公开常量，宿主自己的分支判断可以直接按这些名字对齐，不必再各写一套字符串匹配。
+**是什么。** 网关级的三件韧性：按可重试错误退避重试、沿显式链降级、按 provider 模型独立熔断。三件事共用一条调用链，默认全关。
 
 **解决什么。** 供应商超时和 5xx 是必然而非意外，没有重试就只能把错误抛给用户；没有降级就只能等供应商恢复；没有熔断则每次请求都要先白等一次超时。更关键的是三者必须一起定语义——重试会把计量记三遍、降级会绕开配额、已出 chunk 的流式重试会让前端拼出两段不连续文本。
 

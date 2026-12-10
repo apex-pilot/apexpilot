@@ -1,0 +1,87 @@
+feature: model.quota-standalone
+title: 单独使用的准入与结算
+module: model
+status: stable
+
+description:
+  what: check_quota(policy, ledger, principal, now=...) 与 record_usage(policy, ledger, principal, usage, now=...) 两个函数，就是 ModelGateway 准入与结算用的那两份判断，可以脱离网关单独调用。
+  why: 宿主的调用路径常常带逐跳补救（压缩上下文、摘图、剥离思考内容），此时没法把整条调用交给网关；但「调用前查额度、调用后记账」这两条规则不该因此各写一份——两份实现迟早对不上，而 quota 对不上的表现是「额度被悄悄放开」。subject= 还给了「账记在租户头上、身份仍是用户」的部署一个口子：判定与结算用同一个键，scope 检查、审计与计量里的主体不受影响。
+  notDoing: 不合并成「一次调用同时结两个主体的账」（一个调用记给谁由宿主的调用点决定，SDK 不替它猜）；不做异步账本（协议必须同步，流式生成器的 finally 里不能 await）；不内置任何默认额度。
+
+usage:
+  sdk: |
+    # runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+    from apexpilot.agentkit.model import Usage
+    from apexpilot.gateway.model import (
+        MemoryQuotaLedger,
+        QuotaLimit,
+        StaticQuotaPolicy,
+        check_quota,
+        grant_with,
+        record_usage,
+    )
+    from apexpilot.kernel.policy import Principal
+
+    principal = Principal(subject_id="alice")
+    policy = StaticQuotaPolicy(grant_with(QuotaLimit("daily", 1000, window_seconds=86_400)))
+    ledger = MemoryQuotaLedger()
+
+    # 调用前：超了就抛 QuotaExceededError，此时 token 还没花出去
+    check_quota(policy, ledger, principal, now=0.0)
+
+    # 调用后：记这一跳的真实用量；账本协议是同步的，流式生成器的 finally 里也调得动
+    record_usage(policy, ledger, principal, Usage(input_tokens=12, output_tokens=8), now=0.0)
+
+    # 也可以用 subject= 把账记在租户头上，身份（scope/审计/计量）仍是用户
+    print(ledger.used("alice", policy.grant_for(principal).limits[0], 0.0))  # 20
+  http: |
+    # 没有独立 HTTP 端点：准入与结算跑在宿主的调用点里，面板演示的是网关内置的那一份
+    # （/model/quota）。验证方式见 tester.commands；行为由 sdk/tests/test_model_quota_standalone.py 钉住。
+
+inputs:
+  - name: policy
+    type: QuotaPolicy
+    required: true
+    description: 额度策略；传 None 表示不受限（两个函数都会直接返回）
+  - name: ledger
+    type: QuotaLedger
+    required: true
+    description: 用量账本（同步协议）；与网关共用同一个实例，面板才看得到同一份用量
+  - name: principal
+    type: Principal
+    required: true
+    description: 调用主体，决定 grant 与默认的账本键
+  - name: usage
+    type: Usage
+    required: true
+    description: 本次调用的真实用量（record_usage 用）
+  - name: now
+    type: float
+    required: true
+    description: 判定与记账的时刻，决定窗口口径；显式传入是为了让测试不睡真实秒数
+  - name: subject
+    type: string
+    required: false
+    description: 账本键，缺省取 principal.subject_id；传租户 ID 即「账记租户、身份是用户」
+
+outputs:
+  - name: None
+    type: 'None'
+    description: 两个函数都不返回值；超额时抛 QuotaExceededError（带 limit_name 与 retry_after）
+
+errors:
+  - code: QuotaExceededError
+    message: 主体超配额（带 limit_name 与 retry_after；累计口径的 retry_after 为 None）
+    trigger: check_quota 时某一档已用量 ≥ 上限
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.gateway.model import check_quota, record_usage; print(check_quota.__name__, record_usage.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_model_quota_standalone.py -q'
+
+related:
+  - model.quota
+  - model.provider
+  - model.explicit-chain

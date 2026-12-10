@@ -95,6 +95,7 @@ from apexpilot.agentkit.model import (
     BaseModelProvider,
     ModelCapabilities,
     ModelChunk,
+    ModelRateLimitedError,
     ModelTimeoutError,
     Usage,
 )
@@ -235,7 +236,13 @@ from apexpilot.modules.knowledge import (
     rrf_fuse,
 )
 from apexpilot.modules.memory import ExtractionPolicy, MemoryExtractor, MemoryService
-from apexpilot.providers import AnthropicProvider, OpenAICompatibleProvider
+from apexpilot.providers import (
+    AnthropicProvider,
+    FallbackProvider,
+    IdleTimeoutProvider,
+    OpenAICompatibleProvider,
+)
+from apexpilot.providers.openai_compat import normalize_base_url
 
 __all__ = ("DemoBundle", "build", "seed_demo")
 
@@ -3163,7 +3170,7 @@ def build(
 
             @property
             def capabilities(self) -> ModelCapabilities:
-                return ModelCapabilities(supports_tools=True, supports_vision=True)
+                return ModelCapabilities(supports_tools=True, supports_audio=True)
 
             async def _astream(self, messages: Any, *, tools: Any, **options: Any) -> Any:
                 calls.append(self._model_id)
@@ -3181,7 +3188,8 @@ def build(
 
             @property
             def capabilities(self) -> ModelCapabilities:
-                return ModelCapabilities(supports_tools=False, supports_streaming=True)
+                # 备用模型有视觉、没有音频：与主模型恰好互补，用来看「取主模型还是取并集」
+                return ModelCapabilities(supports_tools=True, supports_vision=True)
 
             async def _astream(self, messages: Any, *, tools: Any, **options: Any) -> Any:
                 calls.append(self._model_id)
@@ -3218,11 +3226,12 @@ def build(
                 "switches": switches,
                 "capabilities_from_primary": {
                     "supports_tools": provider.capabilities.supports_tools,
+                    "supports_audio": provider.capabilities.supports_audio,
                     "supports_vision": provider.capabilities.supports_vision,
                 },
                 "candidates": len(provider.candidates),
                 "without_predicate": {"raised": strict_raised, "calls": strict_calls},
-                "note": "capabilities 取主模型不取并集：否则上层会以为「支持视觉」，而主模型并不支持",
+                "note": "capabilities 取主模型不取并集：备用模型有视觉，但主模型没有——并集会骗上层",
             }
         )
 
@@ -3247,21 +3256,21 @@ def build(
                     await asyncio.sleep(gap)
                     yield ModelChunk(delta_text=f"片{index}")
 
-        async def _collect(provider: Any) -> tuple[int, str | None]:
+        async def _collect(provider: Any) -> tuple[int, str | None, str | None]:
             pieces = 0
             try:
                 async for _ in provider.astream([Message.user("你好")]):
                     pieces += 1
             except ModelTimeoutError as exc:
-                return pieces, str(exc)
-            return pieces, None
+                return pieces, type(exc).__name__, str(exc)
+            return pieces, None, None
 
         # ① 空闲卡住：第一片正常，第二片迟迟不来
-        idle_pieces, idle_error = await _collect(
+        idle_pieces, idle_type, idle_error = await _collect(
             IdleTimeoutProvider(_Drip("vendor:slow", [0.01, 0.3]), idle_timeout=0.05)
         )
         # ② 总时长用尽：每片都不慢，但加起来超了上限
-        total_pieces, total_error = await _collect(
+        total_pieces, total_type, total_error = await _collect(
             IdleTimeoutProvider(
                 _Drip("vendor:chatty", [0.02] * 6), idle_timeout=0.05, total_timeout=0.05
             )
@@ -3276,8 +3285,8 @@ def build(
         _record(meter, request, ok=True)
         return Response.json(
             {
-                "idle": {"pieces": idle_pieces, "error": idle_error},
-                "total": {"pieces": total_pieces, "error": total_error},
+                "idle": {"pieces": idle_pieces, "error": idle_error, "error_type": idle_type},
+                "total": {"pieces": total_pieces, "error": total_error, "error_type": total_type},
                 "config_rejected": config_error,
                 "note": "两种超时都是 ModelTimeoutError，但文本写清是「没有新数据」还是「总时长用尽」",
             }

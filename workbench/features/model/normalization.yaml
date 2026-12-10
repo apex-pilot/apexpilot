@@ -1,0 +1,72 @@
+feature: model.name-normalization
+title: 工具名清洗与 base_url 规范化
+module: model
+status: stable
+
+description:
+  what: 把工具 id 压成模型 API 能接受的函数名（冒号换成下划线、点换成双下划线，非法字符换 _，数字开头补 tool_ 前缀，最后截断到 64 字符）；把误填成完整端点的 base_url 剥回 base。两者都在构造或调用期自动做，不依赖宿主记得写。
+  why: 这两件事的共同点是「宿主不写、SDK 不写，就只能以线上 400/404 的形式暴露，而且症状跟真实原因无关」。插件工具名 <owner>__<plugin>__<tool> 很容易超 64 字符、还可能以 uuid 数字开头，DeepSeek 这类严格实现直接 400。base_url 写成完整端点则会拼出 .../chat/completions/chat/completions 变成 404，偏偏宿主自己的「测试连接」能通过（那一侧自己判了一次 endswith），于是成了「测试通过、一用就 404」。补前缀必须在截断之前——反过来会让 64 字符的数字开头名变成 69 字符，撞穿 {1,64} 硬校验。
+  notDoing: 不为撞名加哈希后缀（纯中文工具名清洗后都变成 tool，SDK 不引入后缀：那会改变名字语义且与宿主侧不一致，命名责任在宿主）；不还原原始名（映射不可逆，反向靠 ToolRegistry.alias_map）；不改 base_url 的版本段（/v1 保留）；不发探测请求验证 URL 可用。
+
+usage:
+  sdk: |
+    # runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+    from apexpilot.kernel.context import TOOL_NAME_MAX, flatten_tool_name
+    from apexpilot.providers.openai_compat import normalize_base_url
+
+    print(flatten_tool_name("builtin.read_file"))            # builtin__read_file
+    print(flatten_tool_name("plugin:acme.crm/lookup v2"))    # plugin_acme__crm_lookup_v2
+    print(flatten_tool_name("订单查询工具"))                   # tool（非法字符全被替换）
+    print(TOOL_NAME_MAX)                                     # 64
+
+    # 控制台常把完整端点展示成 base_url，这里剥回 base，保留 /v1
+    print(normalize_base_url("https://openrouter.ai/api/v1/chat/completions"))
+    # https://openrouter.ai/api/v1
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/agent/model-normalization -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{}'
+    # => {"tool_names":[{"id":"builtin.read_file","flattened":"builtin__read_file","length":18},...],
+    #     "base_urls":[{"input":"https://x/openai/completions","output":"https://x/openai"},...],
+    #     "provider_base_url":"https://x/api/v1"}
+
+inputs:
+  - name: tool_id
+    type: string
+    required: true
+    description: 工具 id（namespace.name 或 kind:owner.name 形态）
+    example: plugin:acme.crm/lookup v2
+  - name: base_url
+    type: string
+    required: false
+    description: 模型配置里的 base_url，可能被误填成完整端点
+    example: https://openrouter.ai/api/v1/chat/completions
+
+outputs:
+  - name: flattened
+    type: string
+    description: 清洗后的函数名，满足 ^[a-zA-Z0-9_-]{1,64}$
+  - name: length
+    type: integer
+    description: 清洗后的长度，永不超过 64
+  - name: provider.base_url
+    type: string
+    description: 适配器实际使用的 base（已剥掉端点），排查 404 时可直接看
+
+errors:
+  - code: ToolRegistryError
+    message: 清洗后撞名（例如两个纯中文工具名都变成 tool）
+    trigger: 工具 id 用中文命名
+
+tester:
+  type: form
+  preset: model.name-normalization
+
+related:
+  - model.openai-compat
+  - model.request-passthrough
+  - agentkit.tool-from-schema

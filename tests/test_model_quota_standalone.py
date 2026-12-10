@@ -81,7 +81,14 @@ def test_subject_可以记在租户头上而身份仍是用户() -> None:
     policy = StaticQuotaPolicy(grant_with(QuotaLimit("tenant_daily", 10, window_seconds=3_600)))
     ledger = MemoryQuotaLedger()
 
-    record_usage(policy, ledger, alice(), Usage(input_tokens=10, output_tokens=5), now=1_000.0, subject="acme")
+    record_usage(
+        policy,
+        ledger,
+        alice(),
+        Usage(input_tokens=10, output_tokens=5),
+        now=1_000.0,
+        subject="acme",
+    )
 
     with pytest.raises(QuotaExceededError):
         check_quota(policy, ledger, alice(), now=1_000.0, subject="acme")

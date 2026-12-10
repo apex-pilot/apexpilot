@@ -1,0 +1,65 @@
+feature: model.reasoning
+title: 思考内容（reasoning_content）
+module: model
+status: stable
+
+description:
+  what: 解析 SSE 里的 reasoning_content（思考 / 思维链），聚合后单独放进 Message.meta['reasoning_content']，不进正文；下一轮请求时由 OpenAI 兼容适配器原样写回 assistant 消息。
+  why: DeepSeek、Qwen3 这类端点把思考内容和正文分成两个字段，两边都必须对，只做一半就是线上故障：混进正文等于把内部推理直接发给用户（还可能被当成答复去执行），不回传则严格实现的供应商直接 400——它要求 assistant 消息里的 reasoning_content 与上一轮一致。SDK 的立场是「内容属性放 meta，不放正文」，这样前端可以自由选择展示（折叠、流式动画）或丢弃，而正文始终只是正文。
+  notDoing: 不把思考内容计入 usage 估算（供应商自己报）；不缓存思考内容做上下文压缩；不做「思考摘要」；不保证所有供应商都有该字段（没有就是空 meta）。
+
+usage:
+  sdk: |
+    # runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+    from apexpilot.agentkit import Message
+
+    # 聚合后的回复：正文在 text，思考内容在 meta
+    reply = Message.assistant("7 天内可以全额退款。", meta={"reasoning_content": "先确认时间范围。"})
+    print(reply.text)
+    print(reply.meta["reasoning_content"])
+
+    # 回传：把这一条原样放进下一轮 messages，适配器会写回 reasoning_content
+    history = [Message.user("怎么退款"), reply]
+    print(len(history))
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/agent/model-reasoning -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{}'
+    # => {"text":"7 天内可以全额退款。","reasoning":"用户问的是退款，先确认时间范围。",
+    #     "text_contains_reasoning":false,"reasoning_echoed":true}
+
+inputs:
+  - name: delta_reasoning
+    type: string
+    required: false
+    description: 模型分片里的思考增量（由适配器解析，不是调用方传的）
+    example: 先确认时间范围。
+
+outputs:
+  - name: text
+    type: string
+    description: 对话正文，不含思考内容
+  - name: meta.reasoning_content
+    type: string
+    description: 聚合后的思考内容；没有则 meta 为空
+  - name: reasoning_echoed
+    type: boolean
+    description: 下一轮请求体里是否带回了同样的 reasoning_content
+
+errors:
+  - code: ModelError
+    message: 供应商在缺少 reasoning_content 时返回 400
+    trigger: 手工构造 assistant 消息却丢掉了 meta 里的思考内容
+
+tester:
+  type: form
+  preset: model.reasoning
+
+related:
+  - model.stream
+  - model.sse
+  - model.openai-compat

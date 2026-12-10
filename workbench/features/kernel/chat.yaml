@@ -78,7 +78,11 @@ errors:
     trigger: 用另一个 owner 的 scope 去 append / page
 
 tester:
-  type: sdk
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.kernel import AsyncChatStore, AsyncInMemoryChatStore, ChatScope; print(AsyncChatStore.__name__, AsyncInMemoryChatStore.__name__, ChatScope.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_chat.py tests/test_chat_async.py -q'
 
 related:
   - kernel.sqlite

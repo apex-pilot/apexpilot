@@ -188,6 +188,62 @@ export interface ModelConfigSetResult extends ModelConfigState {
   capabilities: GovernedCapabilities
 }
 
+/**
+ * 多模型回退的结果快照。
+ *
+ * `calls` 里会出现同一个 model_id 两次：第一次是「带谓词」的调用，第二次是
+ * 「不传谓词」的对照。两段用 `without_predicate` 分开，是因为这组数据的价值
+ * 就在对比——同样的候选组合，换个谓词就完全不换模型。
+ */
+export interface FallbackReport {
+  model_id: string
+  text: string
+  calls: string[]
+  switches: { index: number; model_id: string; error: string }[]
+  capabilities_from_primary: { supports_tools: boolean; supports_vision: boolean }
+  candidates: number
+  without_predicate: { raised: string | null; calls: string[] }
+  note: string
+}
+
+/**
+ * 空闲超时与总超时的结果快照。
+ *
+ * `pieces` 是超时前**已经收到**的分片数：空闲超时下它会很小（对面断了），
+ * 总超时下会接近满额（模型就是慢）。数字本身比错误文本更能说明是哪一种。
+ */
+export interface IdleTimeoutReport {
+  idle: { pieces: number; error: string | null }
+  total: { pieces: number; error: string | null }
+  config_rejected: string | null
+  note: string
+}
+
+export interface ReasoningReport {
+  text: string
+  reasoning: string | null
+  text_contains_reasoning: boolean
+  outbound_assistant_message: Record<string, unknown>
+  reasoning_echoed: boolean
+  note: string
+}
+
+export interface PassthroughReport {
+  payload_keys: string[]
+  passthrough: Record<string, unknown>
+  reserved_untouched: Record<string, unknown>
+  none_dropped: boolean
+  note: string
+}
+
+export interface NormalizationReport {
+  tool_names: { id: string; flattened: string; length: number }[]
+  base_urls: { input: string; output: string }[]
+  provider_base_url: string
+  max_name_length: number
+  note: string
+}
+
 function post<T>(path: string, body: unknown): Promise<T> {
   return demoCall<T>(path, {
     method: 'POST',
@@ -335,4 +391,24 @@ export const modelApi = {
     demoCall<{ cleared: boolean; provider: string; note: string }>('/model/config', {
       method: 'DELETE',
     }),
+
+  /**
+   * 多模型回退：主模型失败换下一个，以及「不传谓词就永不回退」的对照。
+   *
+   * 只有真实调用序列（`calls`）能证明这件事：只看最终答复，无法区分「备用模型救
+   * 回来了」和「主模型本来就通了」。
+   */
+  fallbackRun: () => post<FallbackReport>('/agent/model-fallback', {}),
+
+  /** 空闲超时与总超时分开的对照：两种都是 ModelTimeoutError，但说的是不同的事。 */
+  idleTimeoutRun: () => post<IdleTimeoutReport>('/agent/model-idle-timeout', {}),
+
+  /** 思考内容不进正文、但必须原样回传（否则严格实现的供应商直接 400）。 */
+  reasoningRun: () => post<ReasoningReport>('/agent/model-reasoning', {}),
+
+  /** 私有参数原样透传，同时看住保留键不被覆盖、None 不写进请求体。 */
+  passthroughRun: () => post<PassthroughReport>('/agent/model-passthrough', {}),
+
+  /** 工具名清洗与 base_url 规范化的逐例对照（含 64 字符上限）。 */
+  normalizationRun: () => post<NormalizationReport>('/agent/model-normalization', {}),
 }

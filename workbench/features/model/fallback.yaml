@@ -1,0 +1,98 @@
+feature: model.fallback
+title: 多模型回退
+module: model
+status: stable
+
+description:
+  what: 用 FallbackProvider 把多个 ModelProvider 串起来，前一个失败按顺序换下一个。哪些错误值得换模型由宿主注入的谓词决定；不传谓词就永不回退。model_id 报主模型的标识，capabilities 取主模型而不是并集。
+  why: 单模型不可用时的降级是刚需，但「替宿主决定哪些错误该换模型」是 SDK 不该做的事——限流该重试、上下文超限换了也没用、内容安全拦截换一个模型反而更糟，各家的判定还都不一样。猜错比不猜更糟：把「上下文超限」当可回退，会连着三个模型全失败，最后报一个跟真实原因无关的「全部失败」。所以默认谓词返回 False，构造出来的实例行为与直接用主模型完全一致。on_fallback 让宿主能发事件、记日志、累加指标——不换模型的原因和换了几次都留得下证据。capabilities 取主模型而非并集，则是因为并集会骗上层：声称支持视觉，而主模型并不支持。
+  notDoing: 不自带重试与退避（同一次调用内部不重试，只换下一个候选）；不判断哪些错误可回退（宿主注入谓词）；不做健康检查与熔断（那是 gateway 的 BreakerPolicy）；不合并候选的能力声明；不在候选间做负载均衡。
+
+usage:
+  sdk: |
+    # runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+    from apexpilot.agentkit import BaseModelProvider, ModelChunk, ModelRateLimitedError
+    from apexpilot.providers import FallbackProvider
+
+
+    class Primary(BaseModelProvider):
+        @property
+        def model_id(self) -> str:
+            return "vendor-a:big"
+
+        async def _astream(self, messages, *, tools=(), **options):
+            raise ModelRateLimitedError("限流")
+            yield  # 让它是异步生成器
+
+
+    class Backup(BaseModelProvider):
+        @property
+        def model_id(self) -> str:
+            return "vendor-b:small"
+
+        async def _astream(self, messages, *, tools=(), **options):
+            yield ModelChunk(delta_text="备用模型答复")
+
+
+    provider = FallbackProvider(
+        [Primary(), Backup()],
+        # 只在这类错误上换模型；不传就是永不回退
+        should_fallback=lambda exc: isinstance(exc, ModelRateLimitedError),
+        on_fallback=lambda index, model, exc: print(f"第 {index} 个 {model} 失败：{exc}"),
+    )
+    print(provider.model_id)  # vendor-a:big —— 计量与日志看到的是「本来想用哪个」
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/agent/model-fallback -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{}'
+    # => {"text":"备用模型答复","calls":["vendor-a:big","vendor-b:small",...],
+    #     "without_predicate":{"raised":"ModelRateLimitedError: 演示：主模型限流"}}
+
+inputs:
+  - name: candidates
+    type: array
+    required: true
+    description: 候选 provider，第一个是主模型，顺序即优先级；不能为空
+    example: '[primary, backup]'
+  - name: should_fallback
+    type: function
+    required: false
+    description: 判断异常是否值得换模型；不传即永不回退
+    example: 'lambda e: isinstance(e, ModelRateLimitedError)'
+  - name: on_fallback
+    type: function
+    required: false
+    description: 换模型时的回调，入参 (候选索引, 刚失败的模型, 异常)
+    example: 'lambda i, model, e: logger.warning(...)'
+
+outputs:
+  - name: model_id
+    type: string
+    description: 主模型的标识（不是当前实际回答的那个）
+  - name: capabilities
+    type: object
+    description: 取主模型的能力声明，不取并集
+  - name: candidates
+    type: integer
+    description: 候选数量
+
+errors:
+  - code: ValueError
+    message: FallbackProvider 至少需要一个候选模型
+    trigger: 构造 FallbackProvider([])
+  - code: AllModelsFailedError
+    message: N 个候选模型全部失败 —— 逐个列出每次的异常
+    trigger: 所有候选都抛错且谓词判定可回退
+
+tester:
+  type: form
+  preset: model.fallback
+
+related:
+  - model.idle-timeout
+  - model.quota
+  - model.resilience

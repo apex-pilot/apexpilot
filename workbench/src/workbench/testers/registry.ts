@@ -3741,6 +3741,222 @@ export const TESTER_REGISTRY: Record<string, TesterHandler> = {
     },
   },
 
+  'model.fallback': {
+    label: '多模型回退（主失败切备用）',
+    apiModule: 'src/api/model.ts · modelApi.fallbackRun',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      try {
+        emit({ at: now(), label: '主模型限流', detail: '带谓词：这类错误才换下一个候选' })
+        const r = await modelApi.fallbackRun()
+        emit({ at: now(), label: '实际调用序列', detail: r.calls.join(' → ') })
+        emit({
+          at: now(),
+          label: '切换回调',
+          detail: r.switches.map((s) => `第 ${s.index} 个 ${s.model_id}：${s.error}`).join('；') || '（没切换）',
+        })
+        emit({
+          at: now(),
+          label: '同一组合、不传谓词',
+          detail: r.without_predicate.raised ?? '（没抛错——那就是回退了）',
+        })
+        return {
+          ok:
+            r.text === '备用模型答复' &&
+            r.switches.length === 1 &&
+            r.switches[0].model_id === 'vendor-a:big' &&
+            r.calls.length === 3 &&
+            r.candidates === 2 &&
+            r.without_predicate.raised !== null &&
+            r.without_predicate.calls.length === 1 &&
+            r.capabilities_from_primary.supports_tools,
+          durationMs: performance.now() - started,
+          data: r,
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
+  'model.idle-timeout': {
+    label: '空闲超时与总超时（分得清是哪种）',
+    apiModule: 'src/api/model.ts · modelApi.idleTimeoutRun',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      try {
+        emit({ at: now(), label: '空闲卡住', detail: '第一片正常，第二片迟迟不来' })
+        const r = await modelApi.idleTimeoutRun()
+        emit({
+          at: now(),
+          label: '空闲超时结果',
+          detail: `收到 ${r.idle.pieces} 片：${r.idle.error ?? '（没超时）'}`,
+        })
+        emit({
+          at: now(),
+          label: '总时长用尽结果',
+          detail: `收到 ${r.total.pieces} 片：${r.total.error ?? '（没超时）'}`,
+        })
+        emit({
+          at: now(),
+          label: '构造期校验',
+          detail: r.config_rejected ?? '（total < idle 竟被接受——配置校验丢了）',
+        })
+        return {
+          ok:
+            r.idle.error !== null &&
+            r.total.error !== null &&
+            r.idle.error.includes('没有新数据') &&
+            r.total.error.includes('用尽') &&
+            r.total.pieces > r.idle.pieces &&
+            r.config_rejected !== null,
+          durationMs: performance.now() - started,
+          data: r,
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
+  'model.reasoning': {
+    label: '思考内容：不进正文、必须回传',
+    apiModule: 'src/api/model.ts · modelApi.reasoningRun',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      try {
+        emit({ at: now(), label: '流里带 reasoning_content', detail: '两片思考 + 一片正文' })
+        const r = await modelApi.reasoningRun()
+        emit({ at: now(), label: '正文', detail: r.text })
+        emit({ at: now(), label: '思考内容', detail: r.reasoning ?? '（空 meta）' })
+        emit({
+          at: now(),
+          label: '下一轮请求体里的 assistant 消息',
+          detail: JSON.stringify(r.outbound_assistant_message),
+        })
+        return {
+          ok:
+            r.reasoning !== null &&
+            r.text_contains_reasoning === false &&
+            r.reasoning_echoed === true &&
+            r.outbound_assistant_message['role'] === 'assistant',
+          durationMs: performance.now() - started,
+          data: r,
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
+  'model.request-passthrough': {
+    label: '私有参数透传（保留键不被覆盖）',
+    apiModule: 'src/api/model.ts · modelApi.passthroughRun',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      try {
+        emit({
+          at: now(),
+          label: '发请求',
+          detail: '私有参数 + 试图覆盖 model/stream + 一个 None 值',
+        })
+        const r = await modelApi.passthroughRun()
+        emit({ at: now(), label: '请求体顶层键', detail: r.payload_keys.join(', ') })
+        emit({ at: now(), label: '私有参数原样', detail: JSON.stringify(r.passthrough) })
+        emit({ at: now(), label: '保留键实际取值', detail: JSON.stringify(r.reserved_untouched) })
+        return {
+          ok:
+            r.none_dropped === true &&
+            r.reserved_untouched['model'] === 'demo-model' &&
+            r.reserved_untouched['stream'] === true &&
+            r.passthrough['enable_thinking'] === true &&
+            r.passthrough['thinking_budget'] === 2048,
+          durationMs: performance.now() - started,
+          data: r,
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
+  'model.name-normalization': {
+    label: '工具名清洗与 base_url 规范化',
+    apiModule: 'src/api/model.ts · modelApi.normalizationRun',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      try {
+        emit({ at: now(), label: '清洗工具名', detail: '含中文、空格、64 字符超限、uuid 数字开头' })
+        const r = await modelApi.normalizationRun()
+        for (const item of r.tool_names) {
+          emit({
+            at: now(),
+            label: '工具名',
+            detail: `${item.id} → ${item.flattened}（${item.length} 字符）`,
+          })
+        }
+        for (const item of r.base_urls) {
+          emit({
+            at: now(),
+            label: 'base_url',
+            detail: `${item.input} → ${item.output}`,
+          })
+        }
+        return {
+          ok:
+            r.tool_names.every((item) => item.length <= r.max_name_length) &&
+            r.tool_names[2].flattened === 'tool' &&
+            r.base_urls[0].output === 'https://openrouter.ai/api/v1' &&
+            r.provider_base_url === 'https://x/api/v1',
+          durationMs: performance.now() - started,
+          data: r,
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
   'agentkit.tool-tiering': {
     label: '工具分层下发',
     apiModule: 'src/api/agentkit.ts · agentkitApi.toolTiering',

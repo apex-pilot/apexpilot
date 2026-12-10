@@ -1,0 +1,91 @@
+feature: model.idle-timeout
+title: 空闲超时与总超时
+module: model
+status: stable
+
+description:
+  what: 用 IdleTimeoutProvider 给任意 ModelProvider 的流加两道时限——连续多久没有新数据（idle_timeout）与整次调用最多用多久（total_timeout）。两者都用 ModelTimeoutError，但错误文本分别写「连续 Ns 没有新数据」和「总时长 Ns 用尽」。
+  why: 一个慢但一直在吐字的模型和一个彻底卡死的模型，症状都是「请求不返回」，但处置完全相反：前者该等（或大幅放宽），后者该立刻换模型。只包一层 asyncio.timeout 分不出这两件事，于是超时就成了一笔说不清的账。拆开之后，idle 触发说明对面断了，total 触发说明这个模型就是慢——错误文本里直接写清，不用再去猜。构造期还校验 total >= idle：不然总时长会在第一次空闲判定之前就用尽，idle 配置形同虚设。
+  notDoing: 不重试（超时就抛，重试由 FallbackProvider 或 gateway 的 RetryPolicy 负责）；不主动断开上游连接以外的副作用（没有额外资源要清理）；不改流的内容与分片边界；不提供「自适应超时」（那需要按历史延迟建模，会引入不可预测行为）。
+
+usage:
+  sdk: |
+    # runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+    import asyncio
+
+    from apexpilot.agentkit import BaseModelProvider, Message, ModelChunk, ModelTimeoutError
+    from apexpilot.providers import IdleTimeoutProvider
+
+
+    class Slow(BaseModelProvider):
+        @property
+        def model_id(self) -> str:
+            return "vendor:slow"
+
+        async def _astream(self, messages, *, tools=(), **options):
+            yield ModelChunk(delta_text="第一片")
+            await asyncio.sleep(1.0)  # 卡住，不让后面的片到
+            yield ModelChunk(delta_text="第二片")
+
+
+    provider = IdleTimeoutProvider(Slow(), idle_timeout=0.2, total_timeout=30.0)
+    print(provider.model_id)  # 透传内层标识
+    # 真跑时：连续 0.2s 没有新数据就抛 ModelTimeoutError
+    try:
+        asyncio.run(provider.ainvoke([Message.user("你好")]))
+    except ModelTimeoutError as exc:
+        print(exc)  # 连续 0s 没有新数据（模型 vendor:slow）
+  http: |
+    # 先起 demo：cd sdk && python -m demo_server
+    TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+      -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+    curl -s -X POST localhost:8000/agent/model-idle-timeout -H "authorization: Bearer $TOKEN" \
+      -H 'content-type: application/json' -d '{}'
+    # => {"idle":{"error":"连续 0s 没有新数据（模型 vendor:slow）"},
+    #     "total":{"error":"总时长 0s 用尽（模型 vendor:chatty）"},
+    #     "config_rejected":"total_timeout(0.1) 小于 idle_timeout(0.5)：..."}
+
+inputs:
+  - name: idle_timeout
+    type: number
+    required: false
+    description: 连续多少秒没有新数据就判超时，默认 60，必须为正
+    example: 30
+  - name: total_timeout
+    type: number
+    required: false
+    description: 整次调用最多多少秒，默认 None（不限）；给了就必须不小于 idle_timeout
+    example: 120
+
+outputs:
+  - name: model_id
+    type: string
+    description: 内层 provider 的标识，原样透传
+  - name: capabilities
+    type: object
+    description: 内层 provider 的能力声明，原样透传
+
+errors:
+  - code: ValueError
+    message: idle_timeout 必须为正数
+    trigger: 构造 IdleTimeoutProvider(p, idle_timeout=0)
+  - code: ValueError
+    message: total_timeout(0.1) 小于 idle_timeout(0.5)：总时长会在第一次空闲判定前就用尽，idle 配置形同虚设
+    trigger: 构造 IdleTimeoutProvider(p, idle_timeout=0.5, total_timeout=0.1)
+  - code: ModelTimeoutError
+    message: 连续 Ns 没有新数据（模型 xxx）
+    trigger: 两个分片之间的间隔超过 idle_timeout
+  - code: ModelTimeoutError
+    message: 总时长 Ns 用尽（模型 xxx）
+    trigger: 整次调用累计耗时超过 total_timeout
+
+tester:
+  type: form
+  preset: model.idle-timeout
+
+related:
+  - model.fallback
+  - model.stream
+  - model.resilience
