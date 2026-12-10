@@ -10,6 +10,8 @@
 """
 
 from ..checkpoint import InterruptStatus
+from .async_service import AsyncApprovalService
+from .async_stores import AsyncApprovalStore, AsyncMemoryApprovalStore, AsyncSqlApprovalStore
 from .errors import (
     ApprovalError,
     DuplicateDecisionError,
@@ -33,6 +35,7 @@ from .stores import ApprovalStore, MemoryApprovalStore, SqlApprovalStore
 __all__ = (
     # 服务
     "ApprovalService",
+    "AsyncApprovalService",
     "SYSTEM_TIMEOUT",
     # 模型
     "ApprovalPolicy",
@@ -51,6 +54,9 @@ __all__ = (
     "ApprovalStore",
     "MemoryApprovalStore",
     "SqlApprovalStore",
+    "AsyncApprovalStore",
+    "AsyncMemoryApprovalStore",
+    "AsyncSqlApprovalStore",
     # 错误
     "ApprovalError",
     "UnauthorizedApproverError",
