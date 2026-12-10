@@ -646,6 +646,10 @@ export const EXTRA = [
     reason: '§9 之外补登记：异步检查点存储与「构造期拒绝同步 store」，异步宿主（SQLAlchemy async）必需；面板真跑内存异步 store',
   },
   {
+    feature: 'agentkit.prompt',
+    reason: '§9 之外补登记：提示词模板 + 少样本 + 系统提示预算（退句子边界），提示词是每轮重复付的钱，超预算截断必须带标记'
+  },
+  {
     feature: 'agentkit.tool-tiering',
     reason: '§9 之外补登记：工具分层下发（常驻 / 延迟 / 已激活），工具一多就是主要 token 开销；面板真跑 apply_tiers 并验幂等与激活',
   },

@@ -24,6 +24,7 @@
 | [工具定义与参数校验](#agentkittool-schema) | 可用 | 用 @tool 装饰器把 Python 函数变成工具，自动生成 JSON Schema 并按 Schema 校验模型传来的参数。 |
 | [工具分层下发](#agentkittool-tiering) | 可用 | 把完整工具清单转成三层形状：常驻（完整 schema）、延迟（仍在 tools 数组里，但 input_schema 换空壳、description 截断并追「需先查参数」标记）、已激活（被检索过的升级回完整 schema）。入口 `apply_tiers(tools, policy=, activated=)`，返回分层后的清单与延迟名单；下发前必须 `strip_internal` 清掉内部字段。 |
 | [引擎事件自动配对成 trace span](#agentkittrace-sink) | 可用 | 一个 EventSink 实现：收到 run_start / node_start / node_end / node_error / run_end 时自动开合 Span，跑完就能拿到一棵完整 span 树。 |
+| [提示词模板与系统提示预算](#agentkitprompt) | 可用 | 只替换声明过的变量（未声明的花括号原样保留，JSON 示例不会被 str.format 破坏）；少样本是 user/assistant 消息对而不是一段文本；系统提示超预算时优先退到句子/段落边界（退得太多不如硬截），并带截断标记。入口 `PromptTemplate` / `apply_budget`。 |
 
 ---
 
@@ -1448,3 +1449,33 @@ for span in tracer.spans():
 | `NONE_RAISED` | 本类不向上抛异常（EventSink 协议硬约束） | 传入脏 payload 时只会记 debug 日志，不影响业务运行 |
 
 相关：`agentkit.agent-run`、`kernel.observability`
+
+<a id="agentkitprompt"></a>
+
+### 提示词模板与系统提示预算
+
+- 标识：`agentkit.prompt`
+- 状态：**可用**
+
+**是什么。** 三件事：①`PromptTemplate(text, variables=, examples=, max_system_chars=)` 只替换 ``variables`` 里声明过的变量，未声明的 `{...}` 原样保留——提示词里常写 JSON 示例（`{"a": 1}`），`str.format` 会让它变成 `KeyError`；②少样本是 `FewShot(user=, assistant=)` 的消息序列，按声明顺序插在系统提示之后、用户输入之前（拼成一段文本会让模型把「用户说的」和「助手回的」当成同一段）；③`apply_budget(text, max_chars, suffix=)` 按预算截断，优先退到句子/段落边界（``BUDGET_SEPARATORS``），回退点低于预算 60% 时不如硬截。
+
+**解决什么。** 提示词是每轮都重发的钱；模型侧截断你看不到丢了什么、也不带标记；漏传变量如果只在模型表现异常时才发现，归因成本极高。
+
+**不做什么。** 不做段落编排（哪些段、什么顺序、静态/动态分流是宿主的产品结构）；不做 token 级预算；变量漏传直接报错并一次列全，不做静默兜底。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.prompt import PromptTemplate, FewShot, apply_budget
+
+template = PromptTemplate(
+    text="你是 {name}，只回答与 {domain} 相关的问题。",
+    variables={"name": "助手", "domain": "售后"},
+    examples=(FewShot(user="退货怎么走？", assistant="在订单页点申请退货。"),),
+    max_system_chars=2000,
+)
+messages = template.messages(user="耳机坏了能换吗")
+text = apply_budget(long_text, 60, suffix="…")   # 退到句子边界，退太多就硬截
+```
+
+相关：`server/context/prompt_orchestrator._apply_budget` 调用它

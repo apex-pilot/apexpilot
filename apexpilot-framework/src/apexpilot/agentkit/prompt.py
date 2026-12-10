@@ -25,10 +25,21 @@ from typing import Any, Mapping
 from ..kernel.errors import ApexPilotError
 from .message import Message
 
-__all__ = ("FewShot", "PromptError", "PromptTemplate", "render", "system_message")
+__all__ = (
+    "BUDGET_SEPARATORS",
+    "FewShot",
+    "PromptError",
+    "PromptTemplate",
+    "apply_budget",
+    "render",
+    "system_message",
+)
 
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _TRUNCATED_SUFFIX = "\n\n…（系统提示超出预算，已截断）"
+
+#: 预算截断时优先回退到的句子/段落边界（按优先级从粗到细）。
+BUDGET_SEPARATORS: tuple[str, ...] = ("\n\n", "\n", "。", "！", "？", "!", "?", ".", "；", ";")
 
 
 class PromptError(ApexPilotError):
@@ -114,10 +125,9 @@ class PromptTemplate:
         return self._apply_budget(rendered)
 
     def _apply_budget(self, text: str) -> str:
-        if self.max_system_chars is None or len(text) <= self.max_system_chars:
+        if self.max_system_chars is None:
             return text
-        keep = max(0, self.max_system_chars - len(_TRUNCATED_SUFFIX))
-        return text[:keep] + _TRUNCATED_SUFFIX
+        return apply_budget(text, self.max_system_chars, suffix=_TRUNCATED_SUFFIX)
 
     # ------------------------------------------------------------------ 消息
     def system_message(self, *, name: str | None = None, **overrides: Any) -> Message:
@@ -135,6 +145,36 @@ class PromptTemplate:
         if user is not None:
             items.append(Message.user(user))
         return tuple(items)
+
+
+def apply_budget(
+    text: str,
+    max_chars: int | None,
+    *,
+    suffix: str = "…",
+    separators: tuple[str, ...] = BUDGET_SEPARATORS,
+    min_keep_ratio: float = 0.6,
+) -> str:
+    """按字符预算截断，尽量退到句子/段落边界，避免切出半句话。
+
+    为什么不在模型侧截断：服务端截断时你**完全看不到丢了什么**，也不会带上任何标记；
+    在这里截断至少能让「这一段被砍了」在提示词里可见。
+
+    :param max_chars: 预算（含 ``suffix`` 的长度）。``None`` 表示不限制。
+    :param suffix: 截断标记。``max_chars`` 是**含标记**的总长度，标记越长正文留得越少。
+    :param separators: 优先回退的边界，按顺序找（``\n\n`` 比单字符更不容易切坏结构）。
+    :param min_keep_ratio: 回退点至少要保留预算的这个比例。退得太多（比如只剩 20%）
+        不如直接硬截——否则一段 2000 字的说明可能被砍成一句话。
+    """
+    if max_chars is None or max_chars < 1 or len(text) <= max_chars:
+        return text
+    keep = max(0, max_chars - len(suffix))
+    cut = text[:keep]
+    for sep in separators:
+        idx = cut.rfind(sep)
+        if idx > 0 and idx >= keep * min_keep_ratio:
+            return cut[:idx].rstrip() + suffix
+    return cut.rstrip() + suffix
 
 
 def render(text: str, **variables: Any) -> str:
