@@ -46,6 +46,34 @@ def test_assistant_can_have_empty_content() -> None:
     assert message.text == ""
 
 
+def test_tool_calls_accept_raw_dicts_and_normalize_to_tool_call() -> None:
+    """模型响应里的工具调用是 ``{"id","name","args"}`` 字典，构造期就转成 ToolCall。
+
+    转换放在 ``__post_init__`` 而不是各调用点：下游读 ``call.name`` 与读
+    ``call["name"]`` 不能同时成立，两边各自测试都能绿，只有真链路会崩。
+    """
+    message = Message.assistant(
+        tool_calls=[{"id": "c1", "name": "builtin.web.search", "args": {"q": "x"}}]
+    )
+    call = message.tool_calls[0]
+    assert isinstance(call, ToolCall)
+    assert (call.id, call.name, dict(call.arguments)) == ("c1", "builtin.web.search", {"q": "x"})
+
+
+def test_tool_calls_accept_arguments_key_as_well_as_args() -> None:
+    """``arguments`` 是内部序列化的键名，``args`` 是协议里的叫法，两种都认。"""
+    message = Message.assistant(
+        tool_calls=[{"id": "c1", "name": "x.y", "arguments": {"a": 1}}]
+    )
+    assert dict(message.tool_calls[0].arguments) == {"a": 1}
+
+
+def test_tool_call_dict_without_id_is_rejected_at_construction() -> None:
+    """调用 id 是把结果对回调用的唯一凭据，缺失必须停在构造点。"""
+    with pytest.raises(MessageError):
+        Message.assistant(tool_calls=[{"name": "x.y", "args": {}}])
+
+
 # -------------------------------------------------------------------- 构造约束
 def test_tool_role_requires_tool_call_id() -> None:
     with pytest.raises(MessageError):

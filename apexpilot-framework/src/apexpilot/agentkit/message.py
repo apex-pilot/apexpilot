@@ -185,6 +185,11 @@ class ToolCall:
             )
         object.__setattr__(self, "arguments", _frozen(self.arguments))
 
+    @classmethod
+    def new(cls, name: str, arguments: Optional[Mapping[str, Any]] = None) -> ToolCall:
+        """模型没给调用 id 时用它生成——上层要靠 id 把结果对回调用。"""
+        return cls(id=uuid.uuid4().hex, name=name, arguments=arguments or {})
+
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "name": self.name, "arguments": dict(self.arguments)}
 
@@ -198,10 +203,35 @@ class ToolCall:
             arguments=data.get("arguments") or {},
         )
 
-    @classmethod
-    def new(cls, name: str, arguments: Optional[Mapping[str, Any]] = None) -> ToolCall:
-        """模型没给调用 id 时用它生成——上层要靠 id 把结果对回调用。"""
-        return cls(id=uuid.uuid4().hex, name=name, arguments=arguments or {})
+
+def _tool_call_of(raw: Any) -> ToolCall:
+    """把外部传入的工具调用规范成 :class:`ToolCall`。
+
+    接受 ``ToolCall`` 本身，也接受 ``{"id", "name", "args"}`` 这类映射——模型的原始
+    响应就是那个形状，适配层与宿主代码里直接传字典很自然。**在构造期一次转完**，
+    下游拿到的永远是 ``ToolCall``，不必每处再判「是对象还是字典」：那种判断一旦散在
+    调用点上，每多一个入口就多一处漏判，漏判的表现是属性访问抛 ``TypeError`` 或
+    下标访问抛 ``TypeError``，而且两边各自的测试都是绿的。
+
+    ``args`` 与 ``arguments`` 两种键名都认（前者是 OpenAI 协议里的叫法）。
+    缺 ``id`` 或 ``name`` 时由 ``ToolCall`` 自己报错——调用 id 是「把结果对回调用」
+    的唯一凭据，不能猜。
+    """
+    if isinstance(raw, ToolCall):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise MessageError(
+            f"工具调用必须是 ToolCall 或映射，当前为 {type(raw).__name__}"
+        )
+    arguments = raw.get("args")
+    if arguments is None:
+        arguments = raw.get("arguments")
+    return ToolCall(
+        id=str(raw.get("id") or ""),
+        name=str(raw.get("name") or ""),
+        arguments=arguments or {},
+    )
+
 
 
 @dataclass(frozen=True)
@@ -223,7 +253,9 @@ class Message:
     def __post_init__(self) -> None:
         object.__setattr__(self, "role", Role(self.role))
         object.__setattr__(self, "content", tuple(self.content))
-        object.__setattr__(self, "tool_calls", tuple(self.tool_calls))
+        # 工具调用在构造期就规范成 ToolCall：下游（工具执行节点、事件推送、
+        # 序列化）读到的永远是对象，不必再判「这句是对象还是字典」。
+        object.__setattr__(self, "tool_calls", tuple(_tool_call_of(tc) for tc in self.tool_calls))
         object.__setattr__(self, "meta", _frozen(self.meta))
 
         if self.tool_calls and self.role is not Role.ASSISTANT:
