@@ -2,12 +2,13 @@
 
 # agentkit
 
-共 17 项：可用 17。
+共 18 项：可用 18。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [单 Agent 运行](#agentkitagent-run) | 可用 | 给定角色设定、模型与工具集，跑一轮 ReAct 循环：问模型 → 执行工具 → 回填结果 → 再问，直到模型给出不含工具调用的答复，或撞上 `max_steps` 预算。轨迹里每一步都可观察（`model_start` / `tool_call` / `tool_result` / `text_delta` / `step_end` / `final`）。 |
 | [人工审批与检查点中断恢复](#agentkitapproval) | 可用 | 执行到敏感节点时抛 NodeInterrupt 落下检查点与待审批记录；批准后带 fencing token 从检查点恢复，同一条审批第二次恢复必须被拒。响应里给出 side_effects.commit_executions（副作用实际执行次数）与 resume_again.rejected。 |
+| [审批策略与多签（同步 / 异步服务）](#agentkitapproval-policy) | 可用 | ApprovalPolicy 描述「等谁、等几个、超时怎么办、驳回后去哪」：assignees（可审批人）、 mode（any / all / quorum）、required、timeout_seconds、on_timeout（approve / reject / expire）、 on_reject（abort / retry）。ApprovalService 与 AsyncApprovalService 把票聚合成状态跃迁并 负责超时结算；AsyncSqlApprovalStore / SqlApprovalStore 把策略与票落到关系库—— 查重与插入合并成一条语句，同一身份不可能投进两票。  |
 | [上下文压缩（失败降级）](#agentkitcompress) | 可用 | 历史超过阈值时，把最早的一段对话压成**一条摘要**再发给模型；最近几条保留原文。摘要失败（超时 / 供应商 500 / 返回空）一律降级为截断，调用方永远拿到一个可用的历史。 |
 | [异步节点与 AsyncEngine](#agentkitengine-async) | 可用 | 接口 AsyncEngine.arun() 是 Engine.run() 的协程版：节点以 `await` 调用，`async def` 与普通函数都能注册（先看返回值是否 awaitable，再决定 await 不 await）。同步引擎跑同一个 `async def` 节点**不报错**——它拿到的是一个协程对象，当成状态更新继续往下走，最终算出一个错答案，唯一的信号是一条 `RuntimeWarning`（coroutine ... was never awaited）。 |
 | [异步检查点存储](#agentkitengine-checkpoint-async) | 可用 | 异步宿主（SQLAlchemy async engine 那类）的库访问是 `await` 的。AsyncEngine 只接受异步检查点存储（`AsyncCheckpointStore` / `AsyncInterruptStore`，含内存与 SQL 两套实现），类型不对在**构造期**报 `EngineError`；`node_checkpoints=True` 才按节点写版本，默认不写。 |
@@ -252,6 +253,94 @@ curl -s -X POST localhost:8000/agent/resume -H "authorization: Bearer $TOKEN" \
 | `HTTP_401` | 未携带凭证 / scope 不足 | 清掉登录态后运行 |
 
 相关：`agentkit.agent-run`、`agentkit.tool-schema`
+
+<a id="agentkitapproval-policy"></a>
+
+### 审批策略与多签（同步 / 异步服务）
+
+- 标识：`agentkit.approval-policy`
+- 状态：**可用**
+
+**是什么。** ApprovalPolicy 描述「等谁、等几个、超时怎么办、驳回后去哪」：assignees（可审批人）、 mode（any / all / quorum）、required、timeout_seconds、on_timeout（approve / reject / expire）、 on_reject（abort / retry）。ApprovalService 与 AsyncApprovalService 把票聚合成状态跃迁并 负责超时结算；AsyncSqlApprovalStore / SqlApprovalStore 把策略与票落到关系库—— 查重与插入合并成一条语句，同一身份不可能投进两票。
+
+
+**解决什么。** 多签的意义是「没有人强烈反对」，所以否决优先：赞成票已经够数，只要有人反对就否决。 超时默认不替人做决定（expire 只标记过期）；「读的时候惰性结算」让调用方永远看不到一条 过了截止时间却仍标 pending 的记录——否则每个读的地方都得自己判一次过期，总有一处会忘。 异步版是给服务端用的：把同步实现塞进事件循环，多会话并发时一个慢查询会卡住所有对话。
+
+
+**不做什么。** 不做审批 UI 与审批人目录（决策在宿主）；不起后台线程定时扫（超时靠读时结算 + 显式 sweep_expired）；不替调用方决定驳回后怎么走——只回答 should_retry。
+
+
+#### SDK 用法
+
+```python
+import asyncio
+from apexpilot.agentkit.approval import (
+    ApprovalMode,
+    ApprovalPolicy,
+    AsyncApprovalService,
+    AsyncMemoryApprovalStore,
+    Decision,
+    TimeoutAction,
+)
+from apexpilot.agentkit.checkpoint import AsyncMemoryInterruptStore, PendingInterrupt
+
+async def main() -> None:
+    interrupts = AsyncMemoryInterruptStore()
+    service = AsyncApprovalService(interrupts, AsyncMemoryApprovalStore())
+
+    await interrupts.create(PendingInterrupt(
+        approval_id="ap-1", thread_id="t1", checkpoint_version=1, node_id="approve",
+    ))
+    await service.open("ap-1", ApprovalPolicy(
+        assignees=("u1", "u2"),
+        mode=ApprovalMode.ALL,
+        timeout_seconds=600,
+        on_timeout=TimeoutAction.REJECT,
+    ))
+
+    first = await service.decide("ap-1", "u1", Decision.APPROVE)
+    print(first.status)                        # 会签：单人批准仍是 PENDING
+    print(await service.should_retry("ap-1"))  # 驳回后要不要重跑节点
+
+asyncio.run(main())
+```
+
+#### HTTP 用法
+
+```bash
+# 审批的业务决策在宿主；对外接口若需要，由宿主的审批路由提供。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `policy.assignees` | `array<string>` | 否 | 可审批人；为空表示不限定身份（ALL 会签模式下必须非空）<br>例：`"[\"u1\", \"u2\"]"` |
+| `policy.mode` | `string` | 否 | 几个人同意才算通过（any / all / quorum）<br>例：`"all"` |
+| `policy.required` | `integer` | 否 | quorum 模式需要的批准票数<br>例：`"2"` |
+| `policy.timeout_seconds` | `number` | 否 | 截止时间（秒）；为空表示不设期限<br>例：`"600"` |
+| `policy.on_timeout` | `string` | 否 | 超时怎么办（approve / reject / expire，默认 expire）<br>例：`"reject"` |
+| `policy.on_reject` | `string` | 否 | 驳回后执行往哪走（abort / retry）<br>例：`"retry"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `ApprovalRequest` | `object` | 否 | approval_id / policy / deadline |
+| `PendingInterrupt` | `object` | 否 | 审批记录（status / resolved_by / reason / resumed_at 等） |
+| `decisions` | `array<object>` | 否 | 每张票（approver / decision / reason / at），按投票先后 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `UNAUTHORIZED_APPROVER` | 投票人不在 assignees 里 | 用 intrusder 身份对只授权 u1 的审批投票 |
+| `DUPLICATE_DECISION` | 同一身份重复投票 | 同一 approver 对同一 approval_id 投两次 |
+| `ALREADY_RESOLVED` | 审批已结算后再投票 | 已 APPROVED 的审批再投一次 |
+| `UNKNOWN_POLICY` | 该 approval_id 没有挂策略 | 直接 should_retry 一个没 open 过的 id |
+
+相关：`agentkit.approval`、`agentkit.engine-checkpoint-async`
 
 <a id="agentkitcompress"></a>
 

@@ -1,0 +1,84 @@
+feature: kernel.chat
+title: 会话账本（消息只追加 + 游标翻页）
+module: kernel
+status: stable
+
+description:
+  what: >
+    ChatStore / AsyncChatStore 两个协议：建会话、查会话、列会话、追加消息、按 after_seq 翻页。
+    消息只追加不修改——没有 update_message / delete_message，历史是证据。
+    InMemoryChatStore / AsyncInMemoryChatStore 是零依赖参考实现（异步版包装同步版，
+    校验与序号分配只写一份）。
+  why: >
+    会话历史最容易被各写一份：同一套表上出现两种读法时，字段一漂移就会有「同一条消息在两处
+    顺序不同」。把归属（tenant + owner 两段）、序号、翻页游标定成协议后，换存储实现不改变行为。
+    序号是必须的：同一毫秒的多条消息靠时间戳排不出先后，而游标必须是稳定的整数。
+  notDoing: >
+    不做标题生成、不做消息内容的业务校验（只校验角色）、不做跨会话搜索；不改不删消息。
+
+usage:
+  sdk: |
+    import asyncio
+    from apexpilot.kernel import AsyncChatStore, AsyncInMemoryChatStore, ChatScope
+
+    async def main() -> None:
+        store: AsyncChatStore = AsyncInMemoryChatStore()
+        scope = ChatScope(tenant_id="t1", owner_id="u1")
+
+        conv = await store.create(scope, title="demo")
+        await store.append(scope, conv.id, role="user", text="你好", payload={"content": "你好"})
+        page = await store.page(scope, conv.id, after_seq=0)
+        print(conv.seq, [m.seq for m in page])
+
+    asyncio.run(main())
+  http: |
+    # 嵌入式形态没有 HTTP 接口；对外会话接口见 gateway / modules.chat。
+
+inputs:
+  - name: scope
+    type: ChatScope
+    required: true
+    description: 归属，tenant_id 与 owner_id 两段都要（只有一段就会串读或跨租户串号）
+    example: ChatScope(tenant_id="t1", owner_id="u1")
+  - name: title
+    type: string
+    required: false
+    description: 会话标题，列表页展示用
+    example: demo
+  - name: role
+    type: string
+    required: true
+    description: 消息角色，取值见 MESSAGE_ROLES（user / assistant / system / tool）
+    example: user
+  - name: payload
+    type: object
+    required: true
+    description: 完整消息体（通常是 Message.to_dict()）；role / text 只是它的冗余投影
+    example: '{"content": "你好"}'
+  - name: after_seq
+    type: integer
+    required: false
+    description: 翻页游标，取上一页最后一条的 seq；0 表示从头
+    example: '0'
+
+outputs:
+  - name: Conversation
+    type: object
+    description: id / scope / created_at / title / seq（seq 是当前最大消息序号，0 表示还没有消息）
+  - name: ChatMessage
+    type: object
+    description: seq / role / text / payload / created_at
+
+errors:
+  - code: CHAT_INVALID
+    message: 参数非法（limit 越界、未知角色、payload 不是对象、显式 id 撞已有会话）
+    trigger: store.append(scope, cid, role="robot", text="x", payload={})
+  - code: CONVERSATION_NOT_FOUND
+    message: 会话不存在或不属于该 scope
+    trigger: 用另一个 owner 的 scope 去 append / page
+
+tester:
+  type: sdk
+
+related:
+  - kernel.sqlite

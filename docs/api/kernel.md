@@ -2,12 +2,13 @@
 
 # kernel
 
-共 11 项：可用 11。
+共 12 项：可用 12。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [应用工厂与生命周期](#kernelapp-factory) | 可用 | create_app(Settings) 构建一个 app 实例，startup/shutdown 管理生命周期；不启动端口、不连库、不读环境变量。 |
 | [审计事件契约](#kernelaudit) | 可用 | AuditEvent + AuditSink 协议 + 十个必发触发点（REQUIRED_ACTIONS）。SDK 只出契约与触发点，落库表、保留期、查询接口全部由宿主实现；写入失败只累加 dropped，不影响业务。 |
+| [会话账本（消息只追加 + 游标翻页）](#kernelchat) | 可用 | ChatStore / AsyncChatStore 两个协议：建会话、查会话、列会话、追加消息、按 after_seq 翻页。 消息只追加不修改——没有 update_message / delete_message，历史是证据。 InMemoryChatStore / AsyncInMemoryChatStore 是零依赖参考实现（异步版包装同步版， 校验与序号分配只写一份）。  |
 | [多实例隔离](#kernelinstance-isolation) | 可用 | 同进程内两个 app 的事件总线、工具注册表、策略、任务队列、模型缓存、模块清单各自独立，互不可见。 |
 | [计量与账单口径（Meter）](#kernelmetering) | 可用 | 记录每次模型 / 工具调用的 UsageEvent，按主体与路由聚合出输入、输出 token、调用次数、失败数与耗时，并支持 Quota 上限判定。写入失败只累加 dropped，不拖垮业务链路。 |
 | [指标聚合与埋点钩子](#kernelmetrics) | 可用 | 进程内 counter / gauge / timer 聚合器，11 个标准指标名，通过 set_metrics_hook(observer) 把样本交给宿主；未设钩子时热路径只判一次 None，不建字典、不取时钟。 |
@@ -134,6 +135,73 @@ curl -s -X POST http://127.0.0.1:8000/audit/emit -d '{"action":"authz.denied"}'
 | `AUDIT_OUTCOME_INVALID` | outcome 必须是 allow/deny/error | outcome="maybe" |
 
 相关：`kernel.metrics`
+
+<a id="kernelchat"></a>
+
+### 会话账本（消息只追加 + 游标翻页）
+
+- 标识：`kernel.chat`
+- 状态：**可用**
+
+**是什么。** ChatStore / AsyncChatStore 两个协议：建会话、查会话、列会话、追加消息、按 after_seq 翻页。 消息只追加不修改——没有 update_message / delete_message，历史是证据。 InMemoryChatStore / AsyncInMemoryChatStore 是零依赖参考实现（异步版包装同步版， 校验与序号分配只写一份）。
+
+
+**解决什么。** 会话历史最容易被各写一份：同一套表上出现两种读法时，字段一漂移就会有「同一条消息在两处 顺序不同」。把归属（tenant + owner 两段）、序号、翻页游标定成协议后，换存储实现不改变行为。 序号是必须的：同一毫秒的多条消息靠时间戳排不出先后，而游标必须是稳定的整数。
+
+
+**不做什么。** 不做标题生成、不做消息内容的业务校验（只校验角色）、不做跨会话搜索；不改不删消息。
+
+
+#### SDK 用法
+
+```python
+import asyncio
+from apexpilot.kernel import AsyncChatStore, AsyncInMemoryChatStore, ChatScope
+
+async def main() -> None:
+    store: AsyncChatStore = AsyncInMemoryChatStore()
+    scope = ChatScope(tenant_id="t1", owner_id="u1")
+
+    conv = await store.create(scope, title="demo")
+    await store.append(scope, conv.id, role="user", text="你好", payload={"content": "你好"})
+    page = await store.page(scope, conv.id, after_seq=0)
+    print(conv.seq, [m.seq for m in page])
+
+asyncio.run(main())
+```
+
+#### HTTP 用法
+
+```bash
+# 嵌入式形态没有 HTTP 接口；对外会话接口见 gateway / modules.chat。
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `scope` | `ChatScope` | 是 | 归属，tenant_id 与 owner_id 两段都要（只有一段就会串读或跨租户串号）<br>例：`"ChatScope(tenant_id=\"t1\", owner_id=\"u1\")"` |
+| `title` | `string` | 否 | 会话标题，列表页展示用<br>例：`"demo"` |
+| `role` | `string` | 是 | 消息角色，取值见 MESSAGE_ROLES（user / assistant / system / tool）<br>例：`"user"` |
+| `payload` | `object` | 是 | 完整消息体（通常是 Message.to_dict()）；role / text 只是它的冗余投影<br>例：`"{\"content\": \"你好\"}"` |
+| `after_seq` | `integer` | 否 | 翻页游标，取上一页最后一条的 seq；0 表示从头<br>例：`"0"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `Conversation` | `object` | 否 | id / scope / created_at / title / seq（seq 是当前最大消息序号，0 表示还没有消息） |
+| `ChatMessage` | `object` | 否 | seq / role / text / payload / created_at |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `CHAT_INVALID` | 参数非法（limit 越界、未知角色、payload 不是对象、显式 id 撞已有会话） | store.append(scope, cid, role="robot", text="x", payload={}) |
+| `CONVERSATION_NOT_FOUND` | 会话不存在或不属于该 scope | 用另一个 owner 的 scope 去 append / page |
+
+相关：`kernel.sqlite`
 
 <a id="kernelinstance-isolation"></a>
 
