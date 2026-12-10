@@ -506,3 +506,26 @@ def test_default_policy_classifies_by_prefix() -> None:
     assert default_policy_of("telemetry.tick") is DeliveryPolicy.AT_MOST_ONCE
     assert default_policy_of("metric.latency") is DeliveryPolicy.AT_MOST_ONCE
     assert default_policy_of("domain.order.created") is DeliveryPolicy.AT_LEAST_ONCE
+
+
+# ------------------------------------------------- 全量订阅（宿主内部通道用）
+
+
+def test_star_covers_everything_for_internal_subscribers() -> None:
+    """宿主自己的全局通道要收全量：数据流里事件名不成体系，逐命名空间列举写不全。"""
+    from apexpilot.gateway.event import covers, matches_topic
+
+    assert covers("*", "FILE_CHANGED")
+    assert covers("*", "task.started")
+    assert matches_topic(("*",), "any.thing.at.all")
+
+
+def test_star_is_still_rejected_for_external_subscribers() -> None:
+    """`*` 的拒绝发生在白名单那一关——外部 client 传它就报错，走不到 covers。"""
+    from apexpilot.gateway.event import EventGateway, TopicNotAllowedError
+
+    bus = EventBus(app_id="t")
+    gateway = EventGateway(bus, allowed_topics=("task", "runtime"))
+
+    with pytest.raises(TopicNotAllowedError):
+        gateway.validate_topics("*")

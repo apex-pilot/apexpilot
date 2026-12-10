@@ -99,11 +99,19 @@ def covers(prefix: str, event_type: str) -> bool:
 
     - ``"domain.order"`` → 命中 ``domain.order`` 与 ``domain.order.created``，不命中 ``domainx``
     - ``"domain."``（显式带点）→ 命中 ``domain.order``，不命中 ``domainx``
+    - ``"*"`` → 全量，只给宿主自己的内部订阅者用
 
     写成「等于 或 以 ``prefix + '.'`` 开头」而不是裸 ``startswith``：裸前缀会让
     ``domain`` 命中 ``domainx``；而漏掉尾点写法，订阅方按文档写了 ``"domain."``
     就会一条都收不到（**实测踩过**：白名单接受 ``"domain."``，分发却不认）。
+
+    ``"*"`` 与上面两条不同：它绕过主题判断，给「宿主的全局通道」这类订阅者用
+    ——宿主的数据流里事件名不成体系（``FILE_CHANGED`` 与 ``task.started`` 并存），
+    逐命名空间列举既写不全也会随新增事件悄悄漏推。对外部订阅者这条走不到：
+    ``validate_topics`` 先拒掉 ``*``，拒绝发生在白名单那一关。
     """
+    if prefix == "*":
+        return True
     if prefix.endswith("."):
         return event_type.startswith(prefix)
     return event_type == prefix or event_type.startswith(f"{prefix}.")
