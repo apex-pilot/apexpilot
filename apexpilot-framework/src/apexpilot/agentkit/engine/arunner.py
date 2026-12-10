@@ -13,9 +13,13 @@ await 工具、await 数据库。把 async 节点塞进同步引擎，节点返�
 
 ## 与同步引擎的关系
 
-**只覆盖 ``run``**。状态归并、路由、检查点、环检测、取消、审计这些逻辑与
+**只覆盖 ``run`` 与检查点读写**。状态归并、路由、环检测、取消、审计这些逻辑与
 「怎么调节点」无关，全部复用父类实现——两份实现会漂移，而漂移只在特定图结构下
 暴露（参见 ``Engine.run`` 里那段关于串行覆盖与并行 reducer 的注释）。
+
+检查点不能复用：父类拿的是同步存储（``RelationalStore`` 直接返回行数），异步宿主
+用它就是在事件循环里做同步 IO。本类改走 ``AsyncCheckpointStore``，并在构造期校验
+传入的确实是异步实现——同步版的方法名与异步版完全一样，只能看是不是协程函数。
 
 ## 并行分支暂不支持
 
@@ -30,6 +34,7 @@ import inspect
 import time
 from typing import Any, Mapping
 
+from apexpilot.agentkit.checkpoint import Checkpoint, UnknownThreadError
 from apexpilot.agentkit.engine.errors import EngineError, LoopDetectedError, NodeExecutionError
 from apexpilot.agentkit.engine.errors import NodeExecutionError as _NodeExecutionError  # noqa: F401
 from apexpilot.agentkit.engine.events import (
@@ -69,6 +74,59 @@ class AsyncEngine(Engine):
     节点可以是 ``async def`` 也可以是普通函数——``await`` 前先判断返回值是否
     awaitable。这不是配置开关：同步/异步是节点实现的事实，调用方无法预先声明。
     """
+
+    def __init__(
+        self,
+        graph: Any,
+        nodes: Any,
+        routers: Any,
+        *,
+        checkpoints: Any = None,
+        interrupts: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        _require_async_store(checkpoints, name="checkpoints", method="save")
+        _require_async_store(interrupts, name="interrupts", method="create")
+        super().__init__(
+            graph,
+            nodes,
+            routers,
+            checkpoints=checkpoints,
+            interrupts=interrupts,
+            **kwargs,
+        )
+
+    async def _acurrent_version(self) -> int:
+        """本线程当前最新的检查点版本；没有存储或没有历史时返回 0。"""
+        if self._checkpoints is None:
+            return 0
+        try:
+            return (await self._checkpoints.latest(self._thread_id)).version
+        except UnknownThreadError:
+            return 0
+
+    async def _acommit_node(
+        self,
+        sink: EventSink | None,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        snapshot: Mapping[str, Any] | None,
+        version: int,
+    ) -> int:
+        """提交一条节点事件：有 sink 交给它原子落库，没有就自己写异步存储。"""
+        if sink is not None:
+            return self._emit(sink, event_type, payload, snapshot)
+        if snapshot is not None and self._checkpoints is not None:
+            await self._checkpoints.save(
+                Checkpoint(
+                    thread_id=self._thread_id,
+                    version=version,
+                    stack=tuple(snapshot["stack"]),
+                    state=dict(snapshot["state"]),
+                )
+            )
+        return -1
 
     async def arun(
         self,
@@ -129,7 +187,7 @@ class AsyncEngine(Engine):
             trace = [f["graph_id"] + ":" + n for f in resume["stack"] for n in f["path"]]
 
         branch_errors: list[BranchError] = []
-        version_cursor = self._current_version()
+        version_cursor = await self._acurrent_version()
 
         self._emit(
             on_event,
@@ -179,7 +237,7 @@ class AsyncEngine(Engine):
             start_snapshot = _checkpoint(stack, work) if self._node_checkpoints else None
             if start_snapshot is not None:
                 version_cursor += 1
-            self._commit_node(
+            await self._acommit_node(
                 on_event,
                 NODE_START,
                 {
@@ -358,3 +416,24 @@ class AsyncEngine(Engine):
                     _checkpoint=_checkpoint(stack, work),
                 )
             stack[-1].node_id = follow
+
+
+def _require_async_store(store: Any, *, name: str, method: str) -> None:
+    """确认宿主传进来的是异步存储。
+
+    同步 store 与异步 store 的方法名完全一致（``save`` / ``load`` / ``latest``），
+    ``isinstance`` 的协议检查区分不出来，只能看那个方法是不是协程函数。构造期报错，
+    避免运行到第一个节点才发现「await 了一个 None」。
+    """
+    if store is None:
+        return
+    fn = getattr(store, method, None)
+    if fn is None:
+        raise EngineError(
+            f"{name} 缺少 {method}() 方法，不满足 AsyncCheckpointStore / AsyncInterruptStore 协议"
+        )
+    if not inspect.iscoroutinefunction(fn):
+        raise EngineError(
+            f"{name} 必须是异步实现（AsyncCheckpointStore / AsyncInterruptStore），"
+            f"收到的是同步 store：{type(store).__name__}.{method} 不是协程"
+        )

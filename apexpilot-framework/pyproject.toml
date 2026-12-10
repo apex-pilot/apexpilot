@@ -68,7 +68,9 @@ parsers = ["pypdf>=4", "python-docx>=1.1"]
 # 真正的可用性由 SandboxRegistry.probe() 在运行期判定（守护进程没起一样是 unavailable）
 sandbox-docker = []
 sandbox-microvm = []
-test = ["pytest>=7.4", "pytest-asyncio>=0.23"]
+# aiosqlite：异步存储的实现只有真驱动才测得出问题（占位符翻译、rowcount、事务边界），
+# 假的 await 壳子只能测字符串拼接
+test = ["pytest>=7.4", "pytest-asyncio>=0.23", "aiosqlite>=0.19"]
 # 开发侧检查工具；不属于运行时依赖，安装本包的人不会拿到它
 dev = ["ruff>=0.6"]
 

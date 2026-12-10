@@ -10,8 +10,8 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import contextmanager
-from typing import Any, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, AsyncIterator, Iterator, Sequence
 
 
 class SqliteRelationalStore:
@@ -46,3 +46,48 @@ class SqliteRelationalStore:
 
     def close(self) -> None:
         self._conn.close()
+
+
+class AsyncSqliteRelationalStore:
+    """``kernel.AsyncRelationalStore`` 的实现（aiosqlite）。
+
+    与 :class:`SqliteRelationalStore` 是同一个库、同一套 SQL，只是每个动作都 ``await``。
+    异步检查点存储的测试用它，这样测到的是真实驱动，而不是一个假的 await 壳子。
+    """
+
+    def __init__(self, conn) -> None:
+        self._conn = conn
+
+    @classmethod
+    async def open(cls) -> "AsyncSqliteRelationalStore":
+        import aiosqlite
+
+        conn = await aiosqlite.connect(":memory:", isolation_level=None)
+        conn.row_factory = aiosqlite.Row
+        return cls(conn)
+
+    async def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
+        cursor = await self._conn.execute(sql, tuple(params))
+        affected = max(cursor.rowcount, 0)
+        await cursor.close()
+        return affected
+
+    async def query(self, sql: str, params: Sequence[Any] = ()) -> Sequence[dict[str, Any]]:
+        cursor = await self._conn.execute(sql, tuple(params))
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [dict(row) for row in rows]
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[None]:
+        await self._conn.execute("BEGIN")
+        try:
+            yield
+        except Exception:
+            await self._conn.execute("ROLLBACK")
+            raise
+        else:
+            await self._conn.execute("COMMIT")
+
+    async def close(self) -> None:
+        await self._conn.close()

@@ -15,12 +15,21 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterator, Mapping, Protocol, Sequence, runtime_checkable
+from typing import (
+    Any,
+    AsyncContextManager,
+    Iterator,
+    Mapping,
+    Protocol,
+    Sequence,
+    runtime_checkable,
+)
 
 from .errors import ApexPilotError
 
 __all__ = (
     "RelationalStore",
+    "AsyncRelationalStore",
     "FileStore",
     "ObjectStore",
     "StorageError",
@@ -57,6 +66,31 @@ class RelationalStore(Protocol):
 
         实现方用 ``contextlib.contextmanager`` 装饰，用法 ``with store.transaction():``。
         """
+        ...  # pragma: no cover - 协议声明
+
+
+@runtime_checkable
+class AsyncRelationalStore(Protocol):
+    """异步关系库访问接口。
+
+    与 :class:`RelationalStore` 方法一一对应，只是全部 ``await``。宿主已经有异步连接池
+    （SQLAlchemy async engine、aiomysql、asyncpg）时用它，避免在事件循环里做同步 IO：
+    单机单会话无感，多会话并发时一个慢查询会把整个循环卡住。
+
+    事务边界由实现方定义（:meth:`transaction` 由实现用 ``asynccontextmanager`` 装饰），
+    用法 ``async with store.transaction(): ``。
+    """
+
+    async def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
+        """执行写入语句，返回受影响行数。"""
+        ...  # pragma: no cover - 协议声明
+
+    async def query(self, sql: str, params: Sequence[Any] = ()) -> Sequence[Mapping[str, Any]]:
+        """执行查询，返回行映射序列。"""
+        ...  # pragma: no cover - 协议声明
+
+    def transaction(self) -> AsyncContextManager[None]:
+        """异步事务上下文。"""
         ...  # pragma: no cover - 协议声明
 
 
