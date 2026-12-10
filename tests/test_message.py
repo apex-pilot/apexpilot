@@ -204,3 +204,33 @@ def test_from_dict_rejects_unknown_block_kind() -> None:
                 "content": [{"kind": "hologram"}],
             }
         )
+
+
+# ------------------------------------------------------------------ 可序列化
+def test_messages_survive_pickle_round_trip() -> None:
+    """消息要能进检查点、进程池、``copy.deepcopy``。
+
+    ``meta`` / ``ContentBlock.meta`` / ``ToolCall.arguments`` 都是只读映射
+    （``MappingProxyType``），那种对象本身**不可 pickle**——所以三个类都实现了
+    ``__reduce__``。少了任何一个，整条消息都进不了持久化层，而报错信息
+    （``cannot pickle 'mappingproxy' object``）离真正原因很远。
+    """
+    import copy
+    import pickle
+
+    messages = [
+        Message.system("你是助手", meta={"inject": "project"}),
+        Message.user("看图", ContentBlock.image("https://x/a.png")),
+        Message.assistant(
+            "我查一下",
+            tool_calls=[{"id": "c1", "name": "x.y", "args": {"a": 1}}],
+            meta={"reasoning_content": "想想"},
+        ),
+        Message.tool_result("c1", "结果", name="x.y", meta={"_task_complete": True}),
+    ]
+
+    assert pickle.loads(pickle.dumps(messages)) == messages
+    assert copy.deepcopy(messages) == messages
+    # 只读语义要在重建后保留，否则调用方能直接改历史消息
+    with pytest.raises(TypeError):
+        pickle.loads(pickle.dumps(messages))[0].meta["x"] = 1

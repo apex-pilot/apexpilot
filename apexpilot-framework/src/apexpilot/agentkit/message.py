@@ -102,6 +102,19 @@ class ContentBlock:
             if self.url is None:
                 raise MessageError(f"{self.kind.value} 块必须提供 url")
 
+    def __reduce__(self):
+        """支持 pickle / 深拷贝。
+
+        ``meta`` 是 :class:`types.MappingProxyType`（只读视图），**它本身不可
+        pickle**——不处理的话整条消息进不了任何持久化层（LangGraph 的检查点、
+        进程池、``copy.deepcopy`` 都会抛 ``cannot pickle 'mappingproxy' object``）。
+        这里转成普通 dict 交出去，重建时 ``__post_init__`` 会再包回只读视图。
+        """
+        return (
+            _rebuild_content_block,
+            (self.kind.value, self.text, self.url, self.mime, dict(self.meta)),
+        )
+
     # ------------------------------------------------------------------ 便捷构造
     @classmethod
     def text_block(cls, text: str) -> ContentBlock:
@@ -190,6 +203,10 @@ class ToolCall:
         """模型没给调用 id 时用它生成——上层要靠 id 把结果对回调用。"""
         return cls(id=uuid.uuid4().hex, name=name, arguments=arguments or {})
 
+    def __reduce__(self):
+        """支持 pickle / 深拷贝（``arguments`` 是只读映射，不可直接 pickle）。"""
+        return (_rebuild_tool_call, (self.id, self.name, dict(self.arguments)))
+
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "name": self.name, "arguments": dict(self.arguments)}
 
@@ -264,6 +281,25 @@ class Message:
             raise MessageError("role=tool 的消息必须带 tool_call_id，否则结果无法对回调用")
         if self.role is not Role.TOOL and self.tool_call_id:
             raise MessageError(f"只有 role=tool 可以带 tool_call_id，当前 role={self.role.value}")
+
+    def __reduce__(self):
+        """支持 pickle / 深拷贝。
+
+        图状态里的消息会进检查点（LangGraph 的 SqliteSaver、SDK 的
+        ``CheckpointStore``、``copy.deepcopy``），所以必须是可序列化的值对象。
+        三个 ``MappingProxyType`` 字段（自身与内含块）在这里转成普通 dict。
+        """
+        return (
+            _rebuild_message,
+            (
+                self.role.value,
+                tuple(self.content),
+                self.name,
+                tuple(self.tool_calls),
+                self.tool_call_id,
+                dict(self.meta),
+            ),
+        )
 
     # ------------------------------------------------------------------ 便捷构造
     @classmethod
@@ -359,3 +395,38 @@ class Message:
             tool_call_id=data.get("tool_call_id"),
             meta=data.get("meta") or {},
         )
+
+
+def _rebuild_content_block(
+    kind: str,
+    text: Optional[str],
+    url: Optional[str],
+    mime: Optional[str],
+    meta: dict,
+) -> ContentBlock:
+    """pickle 重建入口（见 ``ContentBlock.__reduce__``）。"""
+    return ContentBlock(kind=BlockKind(kind), text=text, url=url, mime=mime, meta=meta)
+
+
+def _rebuild_tool_call(call_id: str, name: str, arguments: dict) -> ToolCall:
+    """pickle 重建入口（见 ``ToolCall.__reduce__``）。"""
+    return ToolCall(id=call_id, name=name, arguments=arguments)
+
+
+def _rebuild_message(
+    role: str,
+    content: tuple,
+    name: Optional[str],
+    tool_calls: tuple,
+    tool_call_id: Optional[str],
+    meta: dict,
+) -> Message:
+    """pickle 重建入口（见 ``Message.__reduce__``）。"""
+    return Message(
+        role=Role(role),
+        content=content,
+        name=name,
+        tool_calls=tool_calls,
+        tool_call_id=tool_call_id,
+        meta=meta,
+    )
