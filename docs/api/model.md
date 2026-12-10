@@ -2,14 +2,19 @@
 
 # model
 
-共 10 项：可用 8 / 灰度 2。
+共 15 项：可用 13 / 灰度 2。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [模型响应缓存](#modelcache) | 可用 | 用 CachingProvider 给任意 ModelProvider 包一层缓存。默认关闭；带工具、高温、多模态的请求永不缓存；流式按原块边界回放，命中时逐块到达的节奏与真实调用一致。 |
+| [多模型回退](#modelfallback) | 可用 | 用 FallbackProvider 把多个 ModelProvider 串起来，前一个失败按顺序换下一个。哪些错误值得换模型由宿主注入的谓词决定；不传谓词就永不回退。model_id 报主模型的标识，capabilities 取主模型而不是并集。 |
+| [空闲超时与总超时](#modelidle-timeout) | 可用 | 用 IdleTimeoutProvider 给任意 ModelProvider 的流加两道时限——连续多久没有新数据（idle_timeout）与整次调用最多用多久（total_timeout）。两者都用 ModelTimeoutError，但错误文本分别写「连续 Ns 没有新数据」和「总时长 Ns 用尽」。 |
 | [模型调用（非流式）](#modelinvoke) | 可用 | 经 ModelGateway 发起一次非流式模型调用，返回文本、结束原因与 token 用量。 |
+| [工具名清洗与 base_url 规范化](#modelname-normalization) | 可用 | 把工具 id 压成模型 API 能接受的函数名（冒号换成下划线、点换成双下划线，非法字符换 _，数字开头补 tool_ 前缀，最后截断到 64 字符）；把误填成完整端点的 base_url 剥回 base。两者都在构造或调用期自动做，不依赖宿主记得写。 |
 | [Agent 走模型网关](#modelprovider) | 可用 | 把「某主体 × 某路由」绑成一个 ModelProvider 形状的视图，交给 Agent(model=...)。此后 agent 的每一轮模型调用都走网关的准入（路由 → scope → 配额）与结算（账本 + 计量），调用方拿到的 usage 与账本记的是同一份。 |
 | [配额状态](#modelquota) | 可用 | 查看当前主体各档配额的已用量、上限、剩余与窗口长度；窗口口径与累计口径并列显示。 |
+| [思考内容（reasoning_content）](#modelreasoning) | 可用 | 解析 SSE 里的 reasoning_content（思考 / 思维链），聚合后单独放进 Message.meta['reasoning_content']，不进正文；下一轮请求时由 OpenAI 兼容适配器原样写回 assistant 消息。 |
+| [供应商私有参数透传](#modelrequest-passthrough) | 可用 | 非保留的 options 原样写进请求体（enable_thinking / thinking_budget / search_options 这类各家私有的开关），保留键（model / messages / stream / stream_options / tools）由适配器保证不被覆盖，值为 None 的项直接不写。 |
 | [韧性（重试 / 降级 / 熔断）](#modelresilience) | 可用 | 网关级的三件韧性：按可重试错误退避重试、沿显式链降级、按 provider 模型独立熔断。三件事共用一条调用链，默认全关。 |
 | [运行时模型配置（接你自己的模型）](#modelruntime-config) | 可用 | 在面板上把 `kind` / `base_url` / `model` / `api_key` 下发给 demo_server，之后 `/agent/run` 就走**你的**模型，而不是 demo 的脚本 provider。三个端点——`POST /model/config` 下发、`GET` 读状态、`DELETE` 清除。配置只存进程内存，重启即回到脚本。响应里的 `provider` 是唯一权威：`scripted` 表示没接上，`real:<vendor>:<model>` 才是真接上了。 |
 | [模型调用（真 SSE）](#modelsse) | 可用 | 经 ModelGateway 发起流式调用，并把 Provider 的每一片**即刻**推给客户端（`text/event-stream`）。帧类型三种：`chunk` / `done` / `error`，每帧到达时刻就是时间轴上的时刻。 |
@@ -105,6 +110,179 @@ curl -s -X POST localhost:8000/model/cache -H "authorization: Bearer $TOKEN" \
 
 相关：`model.invoke`、`model.stream`、`model.sse`
 
+<a id="modelfallback"></a>
+
+### 多模型回退
+
+- 标识：`model.fallback`
+- 状态：**可用**
+
+**是什么。** 用 FallbackProvider 把多个 ModelProvider 串起来，前一个失败按顺序换下一个。哪些错误值得换模型由宿主注入的谓词决定；不传谓词就永不回退。model_id 报主模型的标识，capabilities 取主模型而不是并集。
+
+**解决什么。** 单模型不可用时的降级是刚需，但「替宿主决定哪些错误该换模型」是 SDK 不该做的事——限流该重试、上下文超限换了也没用、内容安全拦截换一个模型反而更糟，各家的判定还都不一样。猜错比不猜更糟：把「上下文超限」当可回退，会连着三个模型全失败，最后报一个跟真实原因无关的「全部失败」。所以默认谓词返回 False，构造出来的实例行为与直接用主模型完全一致。on_fallback 让宿主能发事件、记日志、累加指标——不换模型的原因和换了几次都留得下证据。capabilities 取主模型而非并集，则是因为并集会骗上层：声称支持视觉，而主模型并不支持。
+
+**不做什么。** 不自带重试与退避（同一次调用内部不重试，只换下一个候选）；不判断哪些错误可回退（宿主注入谓词）；不做健康检查与熔断（那是 gateway 的 BreakerPolicy）；不合并候选的能力声明；不在候选间做负载均衡。
+
+#### SDK 用法
+
+```python
+# runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+from apexpilot.agentkit import BaseModelProvider, ModelChunk, ModelRateLimitedError
+from apexpilot.providers import FallbackProvider
+
+
+class Primary(BaseModelProvider):
+    @property
+    def model_id(self) -> str:
+        return "vendor-a:big"
+
+    async def _astream(self, messages, *, tools=(), **options):
+        raise ModelRateLimitedError("限流")
+        yield  # 让它是异步生成器
+
+
+class Backup(BaseModelProvider):
+    @property
+    def model_id(self) -> str:
+        return "vendor-b:small"
+
+    async def _astream(self, messages, *, tools=(), **options):
+        yield ModelChunk(delta_text="备用模型答复")
+
+
+provider = FallbackProvider(
+    [Primary(), Backup()],
+    # 只在这类错误上换模型；不传就是永不回退
+    should_fallback=lambda exc: isinstance(exc, ModelRateLimitedError),
+    on_fallback=lambda index, model, exc: print(f"第 {index} 个 {model} 失败：{exc}"),
+)
+print(provider.model_id)  # vendor-a:big —— 计量与日志看到的是「本来想用哪个」
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST localhost:8000/agent/model-fallback -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{}'
+# => {"text":"备用模型答复","calls":["vendor-a:big","vendor-b:small",...],
+#     "without_predicate":{"raised":"ModelRateLimitedError: 演示：主模型限流"}}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `candidates` | `array` | 是 | 候选 provider，第一个是主模型，顺序即优先级；不能为空<br>例：`"[primary, backup]"` |
+| `should_fallback` | `function` | 否 | 判断异常是否值得换模型；不传即永不回退<br>例：`"lambda e: isinstance(e, ModelRateLimitedError)"` |
+| `on_fallback` | `function` | 否 | 换模型时的回调，入参 (候选索引, 刚失败的模型, 异常)<br>例：`"lambda i, model, e: logger.warning(...)"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `model_id` | `string` | 否 | 主模型的标识（不是当前实际回答的那个） |
+| `capabilities` | `object` | 否 | 取主模型的能力声明，不取并集 |
+| `candidates` | `integer` | 否 | 候选数量 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `ValueError` | FallbackProvider 至少需要一个候选模型 | 构造 FallbackProvider([]) |
+| `AllModelsFailedError` | N 个候选模型全部失败 —— 逐个列出每次的异常 | 所有候选都抛错且谓词判定可回退 |
+
+相关：`model.idle-timeout`、`model.quota`、`model.resilience`
+
+<a id="modelidle-timeout"></a>
+
+### 空闲超时与总超时
+
+- 标识：`model.idle-timeout`
+- 状态：**可用**
+
+**是什么。** 用 IdleTimeoutProvider 给任意 ModelProvider 的流加两道时限——连续多久没有新数据（idle_timeout）与整次调用最多用多久（total_timeout）。两者都用 ModelTimeoutError，但错误文本分别写「连续 Ns 没有新数据」和「总时长 Ns 用尽」。
+
+**解决什么。** 一个慢但一直在吐字的模型和一个彻底卡死的模型，症状都是「请求不返回」，但处置完全相反：前者该等（或大幅放宽），后者该立刻换模型。只包一层 asyncio.timeout 分不出这两件事，于是超时就成了一笔说不清的账。拆开之后，idle 触发说明对面断了，total 触发说明这个模型就是慢——错误文本里直接写清，不用再去猜。构造期还校验 total >= idle：不然总时长会在第一次空闲判定之前就用尽，idle 配置形同虚设。
+
+**不做什么。** 不重试（超时就抛，重试由 FallbackProvider 或 gateway 的 RetryPolicy 负责）；不主动断开上游连接以外的副作用（没有额外资源要清理）；不改流的内容与分片边界；不提供「自适应超时」（那需要按历史延迟建模，会引入不可预测行为）。
+
+#### SDK 用法
+
+```python
+# runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+import asyncio
+
+from apexpilot.agentkit import BaseModelProvider, Message, ModelChunk, ModelTimeoutError
+from apexpilot.providers import IdleTimeoutProvider
+
+
+class Slow(BaseModelProvider):
+    @property
+    def model_id(self) -> str:
+        return "vendor:slow"
+
+    async def _astream(self, messages, *, tools=(), **options):
+        yield ModelChunk(delta_text="第一片")
+        await asyncio.sleep(1.0)  # 卡住，不让后面的片到
+        yield ModelChunk(delta_text="第二片")
+
+
+provider = IdleTimeoutProvider(Slow(), idle_timeout=0.2, total_timeout=30.0)
+print(provider.model_id)  # 透传内层标识
+# 真跑时：连续 0.2s 没有新数据就抛 ModelTimeoutError
+try:
+    asyncio.run(provider.ainvoke([Message.user("你好")]))
+except ModelTimeoutError as exc:
+    print(exc)  # 连续 0s 没有新数据（模型 vendor:slow）
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST localhost:8000/agent/model-idle-timeout -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{}'
+# => {"idle":{"error":"连续 0s 没有新数据（模型 vendor:slow）"},
+#     "total":{"error":"总时长 0s 用尽（模型 vendor:chatty）"},
+#     "config_rejected":"total_timeout(0.1) 小于 idle_timeout(0.5)：..."}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `idle_timeout` | `number` | 否 | 连续多少秒没有新数据就判超时，默认 60，必须为正<br>例：`30` |
+| `total_timeout` | `number` | 否 | 整次调用最多多少秒，默认 None（不限）；给了就必须不小于 idle_timeout<br>例：`120` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `model_id` | `string` | 否 | 内层 provider 的标识，原样透传 |
+| `capabilities` | `object` | 否 | 内层 provider 的能力声明，原样透传 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `ValueError` | idle_timeout 必须为正数 | 构造 IdleTimeoutProvider(p, idle_timeout=0) |
+| `ValueError` | total_timeout(0.1) 小于 idle_timeout(0.5)：总时长会在第一次空闲判定前就用尽，idle 配置形同虚设 | 构造 IdleTimeoutProvider(p, idle_timeout=0.5, total_timeout=0.1) |
+| `ModelTimeoutError` | 连续 Ns 没有新数据（模型 xxx） | 两个分片之间的间隔超过 idle_timeout |
+| `ModelTimeoutError` | 总时长 Ns 用尽（模型 xxx） | 整次调用累计耗时超过 total_timeout |
+
+相关：`model.fallback`、`model.stream`、`model.resilience`
+
 <a id="modelinvoke"></a>
 
 ### 模型调用（非流式）
@@ -198,6 +376,75 @@ curl -s -X POST localhost:8000/model/invoke \
 | `HTTP_429` | 超出配额；窗口口径带 Retry-After，累计口径不带 | 把 demo 的 daily 限额改小后连续调用 |
 
 相关：`model.stream`、`model.quota`
+
+<a id="modelname-normalization"></a>
+
+### 工具名清洗与 base_url 规范化
+
+- 标识：`model.name-normalization`
+- 状态：**可用**
+
+**是什么。** 把工具 id 压成模型 API 能接受的函数名（冒号换成下划线、点换成双下划线，非法字符换 _，数字开头补 tool_ 前缀，最后截断到 64 字符）；把误填成完整端点的 base_url 剥回 base。两者都在构造或调用期自动做，不依赖宿主记得写。
+
+**解决什么。** 这两件事的共同点是「宿主不写、SDK 不写，就只能以线上 400/404 的形式暴露，而且症状跟真实原因无关」。插件工具名 <owner>__<plugin>__<tool> 很容易超 64 字符、还可能以 uuid 数字开头，DeepSeek 这类严格实现直接 400。base_url 写成完整端点则会拼出 .../chat/completions/chat/completions 变成 404，偏偏宿主自己的「测试连接」能通过（那一侧自己判了一次 endswith），于是成了「测试通过、一用就 404」。补前缀必须在截断之前——反过来会让 64 字符的数字开头名变成 69 字符，撞穿 {1,64} 硬校验。
+
+**不做什么。** 不为撞名加哈希后缀（纯中文工具名清洗后都变成 tool，SDK 不引入后缀：那会改变名字语义且与宿主侧不一致，命名责任在宿主）；不还原原始名（映射不可逆，反向靠 ToolRegistry.alias_map）；不改 base_url 的版本段（/v1 保留）；不发探测请求验证 URL 可用。
+
+#### SDK 用法
+
+```python
+# runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+from apexpilot.kernel.context import TOOL_NAME_MAX, flatten_tool_name
+from apexpilot.providers.openai_compat import normalize_base_url
+
+print(flatten_tool_name("builtin.read_file"))            # builtin__read_file
+print(flatten_tool_name("plugin:acme.crm/lookup v2"))    # plugin_acme__crm_lookup_v2
+print(flatten_tool_name("订单查询工具"))                   # tool（非法字符全被替换）
+print(TOOL_NAME_MAX)                                     # 64
+
+# 控制台常把完整端点展示成 base_url，这里剥回 base，保留 /v1
+print(normalize_base_url("https://openrouter.ai/api/v1/chat/completions"))
+# https://openrouter.ai/api/v1
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST localhost:8000/agent/model-normalization -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{}'
+# => {"tool_names":[{"id":"builtin.read_file","flattened":"builtin__read_file","length":18},...],
+#     "base_urls":[{"input":"https://x/openai/completions","output":"https://x/openai"},...],
+#     "provider_base_url":"https://x/api/v1"}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `tool_id` | `string` | 是 | 工具 id（namespace.name 或 kind:owner.name 形态）<br>例：`"plugin:acme.crm/lookup v2"` |
+| `base_url` | `string` | 否 | 模型配置里的 base_url，可能被误填成完整端点<br>例：`"https://openrouter.ai/api/v1/chat/completions"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `flattened` | `string` | 否 | 清洗后的函数名，满足 ^[a-zA-Z0-9_-]{1,64}$ |
+| `length` | `integer` | 否 | 清洗后的长度，永不超过 64 |
+| `provider.base_url` | `string` | 否 | 适配器实际使用的 base（已剥掉端点），排查 404 时可直接看 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `ToolRegistryError` | 清洗后撞名（例如两个纯中文工具名都变成 tool） | 工具 id 用中文命名 |
+
+相关：`model.openai-compat`、`model.request-passthrough`、`agentkit.tool-from-schema`
 
 <a id="modelprovider"></a>
 
@@ -330,6 +577,53 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8000/model/governed \
 
 <a id="modelquota"></a>
 
+### 调用方给定候选序列
+
+- 标识：`model.explicit-chain`
+- 状态：**可用**
+
+**是什么。** `ainvoke_over` / `astream_over` 收下宿主已经排好的候选序列，按顺序尝试；准入、重试、熔断、降级与结算仍由网关负责。
+
+**解决什么。** 路由表里的 `fallbacks` 是装配期的静态链，而真实项目里「这次该试哪几个模型」常常是运行期算出来的：按消息里有没有图片过滤掉纯文本模型、避开最近连续失败的模型、按租户套餐降档。这些是宿主的业务策略，SDK 不该替它决定；而「被受理了没有、花了多少、失败了换不换」对任何序列都是同一套规则，也不该每个宿主各写一遍。两条路径的差别只有这样一处，`ModelRoute` 的其它字段（`requires_scope` / `retry` / `breaker`）在显式序列上同样生效。
+
+**不做什么。** 不替宿主挑候选（为什么挑这几个是它的业务）；不把显式序列注册进路由表（那会让路由表随请求增长）；不在已产出 chunk 后换候选——换了下游会收到两段不连续的文本，`astream_over` 会抛 `StreamInterruptedError` 而不是悄悄重来。
+
+#### SDK 用法
+
+```python
+import asyncio
+
+from apexpilot.agentkit.message import Message
+from apexpilot.agentkit.model import BaseModelProvider, ModelCapabilities, ModelChunk, Usage
+from apexpilot.gateway.model import ModelGateway, ModelRoute
+from apexpilot.kernel.policy import Principal
+
+
+class Echo(BaseModelProvider):
+    def __init__(self, model_id: str) -> None:
+        self._model_id = model_id
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return ModelCapabilities(supports_streaming=True)
+
+    async def _astream(self, messages, *, tools, **options):
+        yield ModelChunk(delta_text="ok", usage=Usage(1, 1), finish_reason="stop")
+
+
+# 路由不必登记在表里：它们是宿主按请求现造的
+gateway = ModelGateway([ModelRoute("default", Echo("vendor/default"))])
+chain = [ModelRoute("cheap", Echo("vendor/small")), ModelRoute("strong", Echo("vendor/big"))]
+principal = Principal(subject_id="alice", tenant_id="acme")
+
+# response = asyncio.run(gateway.ainvoke_over(principal, chain, [Message.user("hi")]))
+# print(response.message.text)  # 主候选失败时自动落到第二跳
+```
+
 ### 配额状态
 
 - 标识：`model.quota`
@@ -425,6 +719,156 @@ curl -s localhost:8000/model/quota -H "authorization: Bearer $TOKEN"
 | `HTTP_401` | 未携带凭证 | 清掉登录态后运行 |
 
 相关：`model.invoke`、`model.stream`
+
+<a id="modelreasoning"></a>
+
+### 思考内容（reasoning_content）
+
+- 标识：`model.reasoning`
+- 状态：**可用**
+
+**是什么。** 解析 SSE 里的 reasoning_content（思考 / 思维链），聚合后单独放进 Message.meta['reasoning_content']，不进正文；下一轮请求时由 OpenAI 兼容适配器原样写回 assistant 消息。
+
+**解决什么。** DeepSeek、Qwen3 这类端点把思考内容和正文分成两个字段，两边都必须对，只做一半就是线上故障：混进正文等于把内部推理直接发给用户（还可能被当成答复去执行），不回传则严格实现的供应商直接 400——它要求 assistant 消息里的 reasoning_content 与上一轮一致。SDK 的立场是「内容属性放 meta，不放正文」，这样前端可以自由选择展示（折叠、流式动画）或丢弃，而正文始终只是正文。
+
+**不做什么。** 不把思考内容计入 usage 估算（供应商自己报）；不缓存思考内容做上下文压缩；不做「思考摘要」；不保证所有供应商都有该字段（没有就是空 meta）。
+
+#### SDK 用法
+
+```python
+# runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+from apexpilot.agentkit import Message
+
+# 聚合后的回复：正文在 text，思考内容在 meta
+reply = Message.assistant("7 天内可以全额退款。", meta={"reasoning_content": "先确认时间范围。"})
+print(reply.text)
+print(reply.meta["reasoning_content"])
+
+# 回传：把这一条原样放进下一轮 messages，适配器会写回 reasoning_content
+history = [Message.user("怎么退款"), reply]
+print(len(history))
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST localhost:8000/agent/model-reasoning -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{}'
+# => {"text":"7 天内可以全额退款。","reasoning":"用户问的是退款，先确认时间范围。",
+#     "text_contains_reasoning":false,"reasoning_echoed":true}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `delta_reasoning` | `string` | 否 | 模型分片里的思考增量（由适配器解析，不是调用方传的）<br>例：`"先确认时间范围。"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `text` | `string` | 否 | 对话正文，不含思考内容 |
+| `meta.reasoning_content` | `string` | 否 | 聚合后的思考内容；没有则 meta 为空 |
+| `reasoning_echoed` | `boolean` | 否 | 下一轮请求体里是否带回了同样的 reasoning_content |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `ModelError` | 供应商在缺少 reasoning_content 时返回 400 | 手工构造 assistant 消息却丢掉了 meta 里的思考内容 |
+
+相关：`model.stream`、`model.sse`、`model.openai-compat`
+
+<a id="modelrequest-passthrough"></a>
+
+### 供应商私有参数透传
+
+- 标识：`model.request-passthrough`
+- 状态：**可用**
+
+**是什么。** 非保留的 options 原样写进请求体（enable_thinking / thinking_budget / search_options 这类各家私有的开关），保留键（model / messages / stream / stream_options / tools）由适配器保证不被覆盖，值为 None 的项直接不写。
+
+**解决什么。** 私有参数没法在 SDK 里枚举——各家的名字和含义都不同，硬编码等于把 SDK 绑死在某几家的当前版本上，加一个参数就要发一次版。但保留键的形状必须由适配器守：让宿主覆盖 model 会导致计量归属错乱，覆盖 stream 会让流式解析器收到一次性响应，覆盖 stream_options 会丢掉 usage。None 的处理也是坑：有些供应商把显式 null 当成「把这个参数清空」，与「不传」不等价。
+
+**不做什么。** 不校验未知参数的类型与取值范围（那是供应商的事，报错信息原样上抛）；不做参数名映射（不把 enable_thinking 翻译成别家的名字）；不保证私有参数在所有供应商上都生效；不把 None 当作「显式传 null」。
+
+#### SDK 用法
+
+```python
+# runnable: 本片段自包含，test_docs_snippets.py 会真跑一遍
+from typing import Any, Mapping
+
+from apexpilot.agentkit import Message
+from apexpilot.providers import OpenAICompatibleProvider
+
+seen: dict[str, Any] = {}
+
+
+def transport(body: Mapping[str, Any]):
+    seen.update(dict(body))
+    yield 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+    yield "data: [DONE]\n\n"
+
+
+provider = OpenAICompatibleProvider(api_key="sk-x", model="demo", transport=transport)
+# 私有参数原样透传；model / stream 是保留键，改了也不生效；None 不写进请求体
+import asyncio
+
+asyncio.run(provider.ainvoke(
+    [Message.user("hi")],
+    temperature=0.3,
+    enable_thinking=True,
+    thinking_budget=2048,
+    model="hacked",
+    cache=None,
+))
+print(sorted(seen))
+# ['enable_thinking', 'messages', 'model', 'stream', 'stream_options', 'temperature', 'thinking_budget']
+```
+
+#### HTTP 用法
+
+```bash
+# 先起 demo：cd sdk && python -m demo_server
+TOKEN=$(curl -s -X POST localhost:8000/auth/dev-token \
+  -H 'content-type: application/json' -d '{"sub":"alice","scopes":["chat"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST localhost:8000/agent/model-passthrough -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{}'
+# => {"passthrough":{"enable_thinking":true,"thinking_budget":2048,...},
+#     "reserved_untouched":{"model":"demo-model","stream":true},"none_dropped":true}
+```
+
+#### 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `options` | `object` | 否 | 任意关键字参数，非保留键原样进请求体，None 值被丢弃<br>例：`"{\"enable_thinking\": true, \"thinking_budget\": 2048}"` |
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `payload_keys` | `array` | 否 | 实际写进请求体的顶层键 |
+| `reserved_untouched` | `object` | 否 | 保留键的实际取值，证明没被宿主覆盖 |
+| `none_dropped` | `boolean` | 否 | 值为 None 的参数是否没有出现在请求体里 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `ModelError` | 供应商对未知参数报 400 | 传了对面不认的私有参数 |
+
+相关：`model.openai-compat`、`model.reasoning`、`model.name-normalization`
 
 <a id="modelresilience"></a>
 

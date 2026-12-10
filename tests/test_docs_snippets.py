@@ -50,7 +50,15 @@ CONTRACTS: dict[str, dict[str, tuple[str, ...]]] = {
         "ModelChunk": ("delta_text", "finish_reason"),
     },
     "apexpilot.gateway.model": {
-        "ModelGateway": ("ainvoke", "astream", "route", "provider_for", "quota_state"),
+        "ModelGateway": (
+            "ainvoke",
+            "astream",
+            "ainvoke_over",
+            "astream_over",
+            "route",
+            "provider_for",
+            "quota_state",
+        ),
         "ModelRoute": ("name", "provider", "requires_scope"),
         "QuotaGrant": ("limits",),
         "QuotaLimit": ("name", "tokens", "window_seconds"),

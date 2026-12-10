@@ -15,6 +15,7 @@ from apexpilot.agentkit.message import Message
 from apexpilot.agentkit.model import (
     BaseModelProvider,
     ModelChunk,
+    ModelTimeoutError,
     Usage,
 )
 from apexpilot.gateway.model import (
@@ -420,3 +421,93 @@ def test_cumulative_ledger_rolls_over_without_unbounded_growth() -> None:
     for index in range(5):
         ledger.record("alice", "lifetime", 10, float(index))
     assert ledger.used("alice", limit, 100.0) == 50
+
+
+# ------------------------------------------------------- 调用方给的候选序列
+
+
+class TimeoutProvider(BaseModelProvider):
+    """总是超时的 provider；``chunks`` 非空时先吐这些片再超时。"""
+
+    def __init__(self, model_id: str = "slow", *, chunks: tuple[str, ...] = ()) -> None:
+        self._model_id = model_id
+        self._chunks = chunks
+        self.calls = 0
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    async def _astream(
+        self, messages: tuple[Message, ...], *, tools: tuple[Any, ...], **options: Any
+    ) -> AsyncIterator[ModelChunk]:
+        self.calls += 1
+        for text in self._chunks:
+            yield ModelChunk(delta_text=text, usage=None, finish_reason=None)
+        raise ModelTimeoutError("超时")
+
+
+async def test_ainvoke_over_walks_the_given_chain() -> None:
+    """候选序列由宿主排：第一跳炸了要落到第二跳，而不是把异常直接抛给调用方。"""
+    primary = TimeoutProvider("a")
+    secondary = FakeProvider("b", texts=("second",))
+    gw, _, _ = gateway()
+
+    response = await gw.ainvoke_over(
+        who(), [ModelRoute("a", primary), ModelRoute("b", secondary)], HELLO
+    )
+
+    assert (primary.calls, secondary.calls) == (1, 1)
+    assert response.message.text == "second"
+
+
+async def test_ainvoke_over_accepts_routes_not_registered_in_table() -> None:
+    """现造的路由不该为了用这个入口而注册进表——表会随请求增长。"""
+    gw, _, _ = gateway()
+
+    await gw.ainvoke_over(who(), [ModelRoute("ephemeral", FakeProvider())], HELLO)
+
+    assert gw.routes() == (gw.route("smart"),)
+
+
+async def test_ainvoke_over_rejects_empty_chain() -> None:
+    gw, _, _ = gateway()
+
+    with pytest.raises(ValueError, match="不能为空"):
+        await gw.ainvoke_over(who(), [], HELLO)
+
+
+async def test_ainvoke_over_rejects_duplicate_names() -> None:
+    gw, _, _ = gateway()
+
+    with pytest.raises(ValueError, match="唯一"):
+        await gw.ainvoke_over(
+            who(),
+            [ModelRoute("dup", FakeProvider("a")), ModelRoute("dup", FakeProvider("b"))],
+            HELLO,
+        )
+
+
+async def test_astream_over_does_not_switch_route_after_first_chunk() -> None:
+    """已经吐给用户的 chunk 收不回来：出片之后只能中断，不能换路由重来。"""
+    primary = TimeoutProvider("a", chunks=("one",))
+    secondary = FakeProvider("b")
+    gw, _, _ = gateway()
+
+    seen = []
+    with pytest.raises(Exception):
+        async for chunk in gw.astream_over(
+            who(), [ModelRoute("a", primary), ModelRoute("b", secondary)], HELLO
+        ):
+            seen.append(chunk.delta_text)
+
+    assert seen == ["one"]
+    assert secondary.calls == 0
+
+
+async def test_astream_over_raises_before_first_chunk_when_chain_empty() -> None:
+    """错误要在调用那一行抛，不能等调用方开始消费才炸。"""
+    gw, _, _ = gateway()
+
+    with pytest.raises(ValueError, match="不能为空"):
+        gw.astream_over(who(), [], HELLO)

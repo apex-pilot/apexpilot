@@ -245,6 +245,54 @@ class ModelGateway:
         self._precheck(principal, chain[0])
         return self._astream_chain(chain, principal, messages, options)
 
+    async def ainvoke_over(
+        self,
+        principal: Principal,
+        chain: Sequence[ModelRoute],
+        messages: Sequence[Message],
+        **options: Any,
+    ) -> ModelResponse:
+        """按**调用方给定的候选序列**做非流式调用，准入与结算仍在本层。
+
+        与 :meth:`ainvoke` 的分工：那边按路由名展开 ``fallbacks``（装配期的静态链），
+        这里收下宿主已经排好的序列。差别在于「选哪个模型」——按能力过滤、按最近失败
+        回避、按租户套餐挑档，这些是宿主的业务策略，SDK 不该替它决定；而准入、重试、
+        熔断、记账对任何序列都是同一套，所以留在这里。
+
+        序列里的路由不必登记在路由表里：它们通常是宿主按请求现造的。不要为了用这个
+        入口把它们注册进表——那会让路由表随请求增长。
+        """
+        routes = self._explicit_chain(chain)
+        self._precheck(principal, routes[0])
+        return await self._ainvoke_chain(routes, principal, messages, options)
+
+    def astream_over(
+        self,
+        principal: Principal,
+        chain: Sequence[ModelRoute],
+        messages: Sequence[Message],
+        **options: Any,
+    ) -> AsyncIterator[ModelChunk]:
+        """按调用方给定的候选序列做流式调用。
+
+        做成普通函数返回异步生成器，理由同 :meth:`astream`：路由为空、没权限、超配额
+        这些错误必须在 ``gateway.astream_over(...)`` 那一行就抛，不能等调用方开始消费。
+        """
+        routes = self._explicit_chain(chain)
+        self._precheck(principal, routes[0])
+        return self._astream_chain(routes, principal, messages, options)
+
+    def _explicit_chain(self, chain: Sequence[ModelRoute]) -> Tuple[ModelRoute, ...]:
+        """校验调用方给的候选序列。"""
+        routes = tuple(chain)
+        if not routes:
+            raise ValueError("候选序列不能为空：空链会让调用方拿到一个没有失败原因的失败")
+        names = [route.name for route in routes]
+        if len(set(names)) != len(names):
+            # 同名两跳在日志里分不清是哪一跳炸的，计量也会被合并
+            raise ValueError(f"候选序列的路由名必须唯一，当前为 {names}")
+        return routes
+
     # ------------------------------------------------------------------ 韧性
     def _chain(self, name: str) -> Tuple[ModelRoute, ...]:
         """把路由 + 它的 ``fallbacks`` 展成一条候选序列（首个是主路由）。
@@ -517,12 +565,14 @@ class ModelGateway:
             started = self._clock()
             usage = Usage()
             ok = False
+            produced = 0
             try:
                 async for chunk in self._astream_route(route, messages, options):
                     # 供应商通常只在最后一个 chunk 给 usage，也可能中间给几次；
                     # 取最后一次非空值——全程没有就记 0，不能因此报错。
                     if chunk.usage is not None:
                         usage = chunk.usage
+                    produced += 1
                     yield chunk
                 ok = True
             except Exception as exc:
@@ -530,6 +580,12 @@ class ModelGateway:
                 if isinstance(exc, StreamInterruptedError):
                     # 已经吐过 chunk：重试会让前端拼出两段不连续的文本，直接失败
                     raise
+                if produced and index < len(chain) - 1:
+                    # 这一跳已经出过片就不许换路：换了下游会收到两段不连续的文本。
+                    # 是否换路的判断只能在这一层做——单跳内部不知道后面还有没有候选。
+                    raise StreamInterruptedError(
+                        route.name, chunks=produced, kind=classify_error(exc)
+                    ) from exc
                 if index < len(chain) - 1 and (
                     isinstance(exc, RetryExhaustedError) or self._failoverable(exc)
                 ):
