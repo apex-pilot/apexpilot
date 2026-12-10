@@ -32,6 +32,10 @@ from .abi import (
     parse_abi,
 )
 from .app import App, create_app
+from .async_chat import (
+    AsyncChatStore,
+    AsyncInMemoryChatStore,
+)
 from .audit import (
     REQUIRED_ACTIONS,
     Actor,
@@ -246,6 +250,8 @@ __all__ = (
     "ChatError",
     "ChatInvalidError",
     "InMemoryChatStore",
+    "AsyncChatStore",
+    "AsyncInMemoryChatStore",
     "MESSAGE_ROLES",
     "CHAT_DEFAULT_PAGE_SIZE",
     "CHAT_MAX_PAGE_SIZE",

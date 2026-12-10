@@ -2839,3 +2839,74 @@ def test_engine_checkpoint_endpoint() -> None:
     # 默认不写节点检查点：关着时历史为空
     assert payload["node_checkpoints_off"]["versions"] == []
     assert "必须是异步实现" in payload["sync_store_rejected"]
+
+
+def test_tool_tiering_endpoint() -> None:
+    """工具分层：真降级、真省体积、再传一遍不变形、激活后描述恢复。"""
+    client, _ = make_client()
+    token = login(client)
+    auth = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request("POST", "/agent/tool-tiering", headers=auth, body={})
+
+    assert status == 200, payload
+    assert payload["resident_count"] == 2
+    assert payload["deferred_count"] == 4
+    # 延迟工具的 schema 退化为空壳，描述里带「需先查参数」标记
+    deferred = {item["name"]: item for item in payload["tools"] if item["deferred"]}
+    assert set(deferred) == set(payload["deferred_names"])
+    assert all(not item["has_full_schema"] for item in deferred.values())
+    assert all("需先查参数" in item["description"] for item in deferred.values())
+    # 体积真的小了，而且再传一遍不变形
+    assert payload["payload_chars"]["after"] < payload["payload_chars"]["before"]
+    assert payload["idempotent"] is True
+    # 激活的工具升级回完整 schema：描述里不该再挂着延迟标记
+    assert "需先查参数" not in payload["activated_description"]
+
+
+def test_tool_from_schema_endpoint() -> None:
+    """手写 Schema 的工具：裸 dict 构造期报错、dict[str,Any] 看不到真字段、from_schema 完整。"""
+    client, _ = make_client()
+    token = login(client)
+    auth = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request("POST", "/agent/tool-from-schema", headers=auth, body={})
+
+    assert status == 200, payload
+    # 第一种失败：构造期就报，不给「看起来能跑」的机会
+    assert payload["from_function_bare_dict"]["raised"].startswith("UnsupportedTypeError")
+    # 第二种失败：不报错，但模型只看到一个 params
+    assert payload["from_function_typed_dict"]["visible_fields"] == ["params"]
+    # from_schema：字段完整，且必填校验真的在跑
+    assert payload["from_schema"]["visible_fields"] == ["overwrite", "path"]
+    assert payload["invoke"]["ok"]["ok"] is True
+    assert payload["invoke"]["bad_args"]["ok"] is False
+    assert "path" in payload["invoke"]["bad_args"]["error"]
+    # 元信息代理：装饰成工具后函数身份还在，未知属性仍然抛 AttributeError
+    assert payload["proxied"]["callable"] is True
+    assert payload["proxied"]["name"] == "handler"
+    assert payload["proxied"]["has_unknown_attr"] is False
+
+
+def test_tool_incremental_endpoint() -> None:
+    """工具参数一凑齐就产出：第一个调用必须在流结束前到达调用方。"""
+    client, _ = make_client()
+    token = login(client)
+    auth = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request("POST", "/agent/tool-incremental", headers=auth, body={})
+
+    assert status == 200, payload
+    assert payload["events_total"] == 6
+    calls = {item["name"]: item for item in payload["tool_calls"]}
+    # 三片拼起来的参数必须是完整 dict，不是半截字符串
+    assert calls["write_file"]["arguments"] == {"path": "a.py", "content": "print(1)"}
+    assert calls["run_tests"]["arguments"] == {"suite": "unit"}
+    # 关键的时点证据：工具调用片出现在 tail 之前——没等整个流写完就产出了
+    assert payload["early"]["before_stream_end"] is True
+    assert payload["early"]["first_call_chunk_index"] < payload["early"]["tail_chunk_index"]
+    kinds = [item["kind"] for item in payload["timeline"]]
+    # 文本可以先到（工具参数还在拼），但第一个 tool_calls 片必须在 tail 之前
+    assert kinds[-1] == "tail"
+    assert kinds.index("tool_calls") < kinds.index("tail")
+    assert payload["text"] == "准备写文件"

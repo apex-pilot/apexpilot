@@ -205,6 +205,7 @@ from apexpilot.kernel import (
     Settings,
     create_app,
 )
+from apexpilot.kernel.context import TOOL_NAME_MAX, flatten_tool_name
 from apexpilot.kernel.event import Event, EventBus, EventKind
 from apexpilot.kernel.policy_rules import DenyAnonymous, RequireScope, TenantMatch
 
@@ -3098,32 +3099,327 @@ def build(
         )
         arrivals: list[dict[str, Any]] = []
         texts: list[str] = []
+        timeline: list[dict[str, Any]] = []
         async for chunk in provider.astream([Message.user("写个文件再跑测试")]):
-            for call in chunk.delta_tool_calls:
-                arrivals.append(
-                    {
-                        "name": call.name,
-                        "arguments": dict(call.arguments),
-                        "arrived_after_event": state["sent"],
-                    }
-                )
-            if chunk.delta_text:
+            if chunk.delta_tool_calls:
+                # 每个工具调用单独一片：参数在这里已经是完整 dict
+                names = [call.name for call in chunk.delta_tool_calls]
+                timeline.append({"kind": "tool_calls", "names": names})
+                for call in chunk.delta_tool_calls:
+                    arrivals.append({"name": call.name, "arguments": dict(call.arguments)})
+            elif chunk.delta_text:
+                timeline.append({"kind": "text", "text": chunk.delta_text})
                 texts.append(chunk.delta_text)
+            else:
+                # 末尾那一片：只有 finish_reason / usage，用来标记「流结束了」
+                timeline.append({"kind": "tail"})
 
+        # 为什么用「相对 tail 的位置」而不是墙上时间：传输层在独立线程里推进，
+        # 线程可能跑在消费方前面，记时间戳会把「生产者走到哪」当成「消费方何时收到」。
+        # 而「tool_calls 片出现在 tail 之前」是流本身的事实，与调度无关。
+        first_call_at = next(
+            (index for index, item in enumerate(timeline) if item["kind"] == "tool_calls"), None
+        )
+        tail_at = next(
+            (index for index, item in enumerate(timeline) if item["kind"] == "tail"), None
+        )
         _record(meter, request, ok=True)
         return Response.json(
             {
                 "events_total": state["sent"],
+                "chunks_total": len(timeline),
                 "tool_calls": arrivals,
                 "text": "".join(texts),
+                "timeline": timeline,
                 "early": {
-                    "first_arrived_after_event": arrivals[0]["arrived_after_event"]
-                    if arrivals
-                    else None,
-                    "before_stream_end": bool(arrivals)
-                    and arrivals[0]["arrived_after_event"] < state["sent"],
+                    "first_call_chunk_index": first_call_at,
+                    "tail_chunk_index": tail_at,
+                    "before_stream_end": first_call_at is not None
+                    and tail_at is not None
+                    and first_call_at < tail_at,
                 },
                 "note": "判据是真能 json.loads：半截参数解析必然失败，所以不必自己数括号",
+            }
+        )
+
+    async def agent_model_fallback(request: Request) -> Response:
+        """多模型回退：主模型失败切备用；不传谓词就永不回退。
+
+        为什么「不传谓词 = 永不回退」要在面板里明确展示：它是刻意的保守默认 ——
+        构造出来的实例行为与直接用主模型完全一致 vs 让 SDK 替宿主决定「哪些错值得
+        换模型」（限流、超时、内容安全，各家的判定不同），这两件事差着一整个线上事故。
+        """
+        calls: list[str] = []
+        switches: list[dict[str, Any]] = []
+
+        class _Boom(BaseModelProvider):
+            def __init__(self, model_id: str, error: Exception) -> None:
+                self._model_id = model_id
+                self._error = error
+
+            @property
+            def model_id(self) -> str:
+                return self._model_id
+
+            @property
+            def capabilities(self) -> ModelCapabilities:
+                return ModelCapabilities(supports_tools=True, supports_vision=True)
+
+            async def _astream(self, messages: Any, *, tools: Any, **options: Any) -> Any:
+                calls.append(self._model_id)
+                raise self._error
+                yield  # pragma: no cover - 让它是生成器函数
+
+        class _Backup(BaseModelProvider):
+            def __init__(self, model_id: str, text: str) -> None:
+                self._model_id = model_id
+                self._text = text
+
+            @property
+            def model_id(self) -> str:
+                return self._model_id
+
+            @property
+            def capabilities(self) -> ModelCapabilities:
+                return ModelCapabilities(supports_tools=False, supports_streaming=True)
+
+            async def _astream(self, messages: Any, *, tools: Any, **options: Any) -> Any:
+                calls.append(self._model_id)
+                yield ModelChunk(delta_text=self._text, usage=Usage(3, 2))
+
+        primary = _Boom("vendor-a:big", ModelRateLimitedError("演示：主模型限流"))
+        backup = _Backup("vendor-b:small", "备用模型答复")
+
+        provider = FallbackProvider(
+            [primary, backup],
+            should_fallback=lambda exc: isinstance(exc, ModelRateLimitedError),
+            on_fallback=lambda index, model_id, exc: switches.append(
+                {"index": index, "model_id": model_id, "error": str(exc)}
+            ),
+        )
+        response = await provider.ainvoke([Message.user("你好")])
+
+        # 不传谓词：同一个 provider 组合，错误原样上浮，不悄悄换模型
+        calls_before = len(calls)
+        strict = FallbackProvider([primary, backup])
+        try:
+            await strict.ainvoke([Message.user("你好")])
+            strict_raised = None
+        except Exception as exc:  # noqa: BLE001 - 演示要如实转出这个错误
+            strict_raised = f"{type(exc).__name__}: {exc}"
+        strict_calls = calls[calls_before:]
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "model_id": provider.model_id,
+                "text": response.message.text,
+                "calls": calls,
+                "switches": switches,
+                "capabilities_from_primary": {
+                    "supports_tools": provider.capabilities.supports_tools,
+                    "supports_vision": provider.capabilities.supports_vision,
+                },
+                "candidates": len(provider.candidates),
+                "without_predicate": {"raised": strict_raised, "calls": strict_calls},
+                "note": "capabilities 取主模型不取并集：否则上层会以为「支持视觉」，而主模型并不支持",
+            }
+        )
+
+    async def agent_model_idle_timeout(request: Request) -> Response:
+        """空闲超时与总超时分开：两种都用 ModelTimeoutError，但说的是不同的事。
+
+        一个慢但一直在吐字的模型和一个彻底卡死的模型，症状都是「请求不返回」。
+        只看 asyncio.TimeoutError 分不出该重试还是该换模型，所以 SDK 把「连续多久
+        没有新数据」与「整个调用用了多久」拆开，并在错误文本里写清是哪一种。
+        """
+        class _Drip(BaseModelProvider):
+            def __init__(self, model_id: str, gaps: list[float]) -> None:
+                self._model_id = model_id
+                self._gaps = gaps
+
+            @property
+            def model_id(self) -> str:
+                return self._model_id
+
+            async def _astream(self, messages: Any, *, tools: Any, **options: Any) -> Any:
+                for index, gap in enumerate(self._gaps):
+                    await asyncio.sleep(gap)
+                    yield ModelChunk(delta_text=f"片{index}")
+
+        async def _collect(provider: Any) -> tuple[int, str | None]:
+            pieces = 0
+            try:
+                async for _ in provider.astream([Message.user("你好")]):
+                    pieces += 1
+            except ModelTimeoutError as exc:
+                return pieces, str(exc)
+            return pieces, None
+
+        # ① 空闲卡住：第一片正常，第二片迟迟不来
+        idle_pieces, idle_error = await _collect(
+            IdleTimeoutProvider(_Drip("vendor:slow", [0.01, 0.3]), idle_timeout=0.05)
+        )
+        # ② 总时长用尽：每片都不慢，但加起来超了上限
+        total_pieces, total_error = await _collect(
+            IdleTimeoutProvider(
+                _Drip("vendor:chatty", [0.02] * 6), idle_timeout=0.05, total_timeout=0.05
+            )
+        )
+        # ③ 构造期校验：total 小于 idle 的话，idle 形同虚设
+        try:
+            IdleTimeoutProvider(_Drip("vendor:x", []), idle_timeout=0.5, total_timeout=0.1)
+            config_error = None
+        except ValueError as exc:
+            config_error = str(exc)
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "idle": {"pieces": idle_pieces, "error": idle_error},
+                "total": {"pieces": total_pieces, "error": total_error},
+                "config_rejected": config_error,
+                "note": "两种超时都是 ModelTimeoutError，但文本写清是「没有新数据」还是「总时长用尽」",
+            }
+        )
+
+    async def agent_model_reasoning(request: Request) -> Response:
+        """思考内容（reasoning_content）的解析、透出与回传。
+
+        两件事必须同时成立，只做一半就是线上故障：思考内容**不能**混进对话正文
+        （混进去等于把内部推理发给用户），又**必须**在下一轮原样回传（DeepSeek /
+        Qwen3 这类端点在缺少它时直接 400）。
+        """
+        class _Thinker(BaseModelProvider):
+            @property
+            def model_id(self) -> str:
+                return "vendor:thinker"
+
+            async def _astream(self, messages: Any, *, tools: Any, **options: Any) -> Any:
+                yield ModelChunk(delta_reasoning="用户问的是退款，")
+                yield ModelChunk(delta_reasoning="先确认时间范围。")
+                yield ModelChunk(delta_text="7 天内可以全额退款。", usage=Usage(9, 12))
+
+        provider = _Thinker()
+        response = await provider.ainvoke([Message.user("怎么退款")])
+        meta = dict(response.message.meta or {})
+        reasoning = meta.get("reasoning_content")
+
+        # 回传：把带 meta 的回复放进下一轮请求，看适配器有没有真的写回请求体
+        captured: dict[str, Any] = {}
+
+        def capture(body: Mapping[str, Any]) -> Any:
+            captured.update(dict(body))
+            yield 'data: {"choices":[{"delta":{"content":"好的"}}]}\n\n'
+            yield "data: [DONE]\n\n"
+
+        compat = OpenAICompatibleProvider(api_key="sk-demo", model="demo", transport=capture)
+        await compat.ainvoke(
+            [Message.user("怎么退款"), response.message]
+        )
+        assistant = next(
+            (item for item in captured.get("messages", []) if item.get("role") == "assistant"), {}
+        )
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "text": response.message.text,
+                "reasoning": reasoning,
+                "text_contains_reasoning": "先确认时间范围" in response.message.text,
+                "outbound_assistant_message": assistant,
+                "reasoning_echoed": assistant.get("reasoning_content") == reasoning,
+                "note": "思考内容单独放 meta：不进正文，但必须原样回传，否则严格实现的供应商直接 400",
+            }
+        )
+
+    async def agent_model_passthrough(request: Request) -> Response:
+        """供应商私有参数原样透传，同时守住几个不能改的保留键。
+
+        私有参数（enable_thinking / thinking_budget / search_options）没法在 SDK 里
+        枚举 —— 各家的名字和含义都不同，硬编码等于把 SDK 绑死在某几家的当前版本上。
+        但 model / messages / stream / stream_options / tools 的形状必须由适配器保证，
+        让宿主覆盖只会造出无法解析的响应。
+        """
+        captured: dict[str, Any] = {}
+
+        def capture(body: Mapping[str, Any]) -> Any:
+            captured.update(dict(body))
+            yield 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            yield "data: [DONE]\n\n"
+
+        provider = OpenAICompatibleProvider(
+            api_key="sk-demo", model="demo-model", base_url="https://example.com/v1", transport=capture
+        )
+        await provider.ainvoke(
+            [Message.user("hi")],
+            temperature=0.3,
+            top_p=0.9,
+            enable_thinking=True,
+            thinking_budget=2048,
+            search_options={"k": 1},
+            model="hacked",
+            stream=False,
+            stream_options={"x": 1},
+            cache=None,
+        )
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "payload_keys": sorted(captured),
+                "passthrough": {
+                    key: captured.get(key)
+                    for key in ("temperature", "top_p", "enable_thinking", "thinking_budget", "search_options")
+                },
+                "reserved_untouched": {
+                    "model": captured.get("model"),
+                    "stream": captured.get("stream"),
+                    "stream_options": captured.get("stream_options"),
+                },
+                "none_dropped": "cache" not in captured,
+                "note": "保留键不被覆盖、None 不写进请求体——有些供应商把显式 null 当成「清空这个参数」",
+            }
+        )
+
+    def agent_model_normalization(request: Request) -> Response:
+        """工具名清洗与 base_url 规范化——两个「不写就变成线上 400/404」的缺口。
+
+        症状都和真实原因无关：工具名里带中文或超过 64 字符会被严格实现 400；
+        base_url 写成完整端点会拼出 ``.../chat/completions/chat/completions`` 变成 404，
+        而且**宿主的「测试连接」还能通**（那一侧自己剥了一次端点）。
+        """
+        id_cases = [
+            "builtin.read_file",
+            "plugin:acme.crm/lookup v2",
+            "订单查询工具",
+            "1234567890" * 7,
+        ]
+        names = [
+            {"id": item, "flattened": flatten_tool_name(item), "length": len(flatten_tool_name(item))}
+            for item in id_cases
+        ]
+        urls = [
+            "https://openrouter.ai/api/v1/chat/completions",
+            "https://x/v1/",
+            "https://x/openai/completions",
+            "https://x/api/v1",
+        ]
+        normalized = [
+            {"input": item, "output": normalize_base_url(item)} for item in urls
+        ]
+        provider = OpenAICompatibleProvider(
+            api_key="sk-demo", model="m", base_url="https://x/api/v1/chat/completions"
+        )
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "tool_names": names,
+                "base_urls": normalized,
+                "provider_base_url": provider.base_url,
+                "max_name_length": TOOL_NAME_MAX,
+                "note": "补前缀必须在截断之前：反过来会让 64 字符的数字开头名变成 69 字符，撞穿 {1,64} 硬校验",
             }
         )
 
@@ -4852,6 +5148,15 @@ def build(
     router.post("/agent/tool-from-schema", agent_tool_from_schema)
     # 工具参数一凑齐就产出：真解析 SSE 分片，记录产出时点
     router.post("/agent/tool-incremental", agent_tool_incremental)
+    # 模型韧性：多模型回退 / 空闲与总超时分开
+    router.post("/agent/model-fallback", agent_model_fallback)
+    router.post("/agent/model-idle-timeout", agent_model_idle_timeout)
+    # 思考内容的解析、透出与回传
+    router.post("/agent/model-reasoning", agent_model_reasoning)
+    # 供应商私有参数透传（保留键不被覆盖 / None 丢弃）
+    router.post("/agent/model-passthrough", agent_model_passthrough)
+    # 工具名清洗与 base_url 规范化
+    router.post("/agent/model-normalization", agent_model_normalization)
     router.post("/mcp/oauth", mcp_oauth)
     # 插件：列表（已装 + 示例）+ 真实装配（预检 + 回滚）
     router.get("/plugins", plugins_list)

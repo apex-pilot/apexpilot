@@ -3871,14 +3871,20 @@ export const TESTER_REGISTRY: Record<string, TesterHandler> = {
         for (const call of data.tool_calls) {
           emit({
             at: now(),
-            label: `工具 ${call.name} 到达`,
-            detail: `第 ${call.arrived_after_event} 个事件之后 · 参数 ${JSON.stringify(call.arguments)}`,
+            label: `工具 ${call.name} 已就绪`,
+            detail: `参数 ${JSON.stringify(call.arguments)}——到这里已经能执行，不必等整个响应`,
           })
         }
         emit({
           at: now(),
+          label: '它在流里的位置',
+          detail: `chunk 顺序：${data.timeline.map((item) => item.kind).join(' > ')}`,
+          data: data.timeline,
+        })
+        emit({
+          at: now(),
           label: '产出时点',
-          detail: `首个调用在第 ${data.early.first_arrived_after_event} 个事件后到达，全流共 ${data.events_total} 个 · 流结束前就产出=${data.early.before_stream_end}`,
+          detail: `首个工具调用片在第 ${data.early.first_call_chunk_index} 个 chunk，tail 在第 ${data.early.tail_chunk_index} 个——流结束前就产出=${data.early.before_stream_end}`,
         })
         // 两条结论：两个调用都解析出来了、第一个没等流结束
         const ok = data.tool_calls.length === 2 && data.early.before_stream_end

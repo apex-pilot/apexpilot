@@ -638,6 +638,18 @@ export const EXTRA = [
     feature: 'agentkit.engine-checkpoint-async',
     reason: '§9 之外补登记：异步检查点存储与「构造期拒绝同步 store」，异步宿主（SQLAlchemy async）必需；面板真跑内存异步 store',
   },
+  {
+    feature: 'agentkit.tool-tiering',
+    reason: '§9 之外补登记：工具分层下发（常驻 / 延迟 / 已激活），工具一多就是主要 token 开销；面板真跑 apply_tiers 并验幂等与激活',
+  },
+  {
+    feature: 'agentkit.tool-from-schema',
+    reason: '§9 之外补登记：手写 JSON Schema 的工具接入（from_schema）与 from_function 的两种推导失败，宿主接存量工具时必踩',
+  },
+  {
+    feature: 'agentkit.tool-incremental',
+    reason: '§9 之外补登记：工具参数凑齐即产出（增量执行），大参数工具的感知延迟差一秒以上；面板真解析 SSE 分片并记录产出时点',
+  },
 ]
 
 const STATUS_OF_USABLE = new Set(['stable', 'beta', 'wip'])

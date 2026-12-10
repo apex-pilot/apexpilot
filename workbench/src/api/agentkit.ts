@@ -394,12 +394,22 @@ export interface ToolFromSchemaReport {
   note: string
 }
 
-/** 工具参数凑齐即产出：到达时点。 */
+/** 工具参数凑齐即产出：它在流里的位置就是证据。 */
 export interface ToolIncrementalReport {
+  /** SSE 事件数（含尾部 usage） */
   events_total: number
-  tool_calls: { name: string; arguments: Record<string, unknown>; arrived_after_event: number }[]
+  /** 消费方实际收到的 chunk 数 */
+  chunks_total: number
+  tool_calls: { name: string; arguments: Record<string, unknown> }[]
   text: string
-  early: { first_arrived_after_event: number | null; before_stream_end: boolean }
+  /** 收到的 chunk 顺序：tool_calls / text / tail */
+  timeline: { kind: string; names?: string[]; text?: string }[]
+  early: {
+    first_call_chunk_index: number | null
+    tail_chunk_index: number | null
+    /** 工具调用片出现在 tail 之前 = 没等整个流写完 */
+    before_stream_end: boolean
+  }
   note: string
 }
 

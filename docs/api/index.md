@@ -2,9 +2,9 @@
 
 # API 参考（总索引）
 
-共 82 项能力，覆盖 17 个模块。按模块查看明细：
+共 85 项能力，覆盖 17 个模块。按模块查看明细：
 
-- [agentkit](agentkit.md)（14 项）
+- [agentkit](agentkit.md)（17 项）
 - [auth](auth.md)（3 项）
 - [cli](cli.md)（2 项）
 - [connector](connector.md)（2 项）
@@ -38,7 +38,10 @@
 | [agentkit](agentkit.md) | 工具调用序列对比（执行重放的 A 层） | 可用 | 同输入跑两遍，比**模型的工具调用序列**——还是不是按原来的顺序调同样的工具、传同样的参数。基准可以从 tape 里直接读（`tool_sequence_from_chunks`），也可以来自上一次真实执行（`tool_sequence` 读 `AgentEvent` 流）。结论给一个布尔，证据给「首个分歧在第几位、哪种形态、参数路径从什么变成了什么」。 |
 | [agentkit](agentkit.md) | 后台执行与事件级断线续推 | 可用 | 把一次执行的每个节点事件（RUN_START / NODE_START / NODE_END / NODE_ERROR / INTERRUPT / RESUME / RUN_END）按 seq 写进 ExecutionStore，客户端带 Last-Event-ID 重连时从断点接着收，而不是从头重放一遍。 |
 | [agentkit](agentkit.md) | 结构化输出（三级降级） | 可用 | 用 ResponseFormat 声明 JSON Schema，StructuredRunner 按 json_schema → json_object → 提示词兜底三级链拿到结构化结果；失败时带原文和走了哪条路（via / repairs）返回，不静默吞掉。 |
+| [agentkit](agentkit.md) | 手写 Schema 的工具接入 | 可用 | 宿主已有的工具常是「schema 手写在注册表里、handler 只收一个 params dict」。`ToolSpec.from_schema(fn, id=, parameters=, pass_params=True)` 让它们直接接进来，不必改写签名。对照的是 `from_function` 从类型注解推导：注解是裸 dict 时构造期报 `UnsupportedTypeError`，是 `dict[str, Any]` 时 schema 里只有 params 一个字段、模型看不到真正的参数。 |
+| [agentkit](agentkit.md) | 工具参数凑齐即产出 | 可用 | OpenAI 兼容适配器解析 SSE 时，某个工具调用的参数一旦能 `json.loads` 成功就单独产出一片 `ModelChunk(delta_tool_calls=...)`，不等整个响应写完；末尾只补还没产出的（参数始终不完整的走 `__raw_arguments__` 兑底）。 |
 | [agentkit](agentkit.md) | 工具定义与参数校验 | 可用 | 用 @tool 装饰器把 Python 函数变成工具，自动生成 JSON Schema 并按 Schema 校验模型传来的参数。 |
+| [agentkit](agentkit.md) | 工具分层下发 | 可用 | 把完整工具清单转成三层形状：常驻（完整 schema）、延迟（仍在 tools 数组里，但 input_schema 换空壳、description 截断并追「需先查参数」标记）、已激活（被检索过的升级回完整 schema）。入口 `apply_tiers(tools, policy=, activated=)`，返回分层后的清单与延迟名单；下发前必须 `strip_internal` 清掉内部字段。 |
 | [agentkit](agentkit.md) | 引擎事件自动配对成 trace span | 可用 | 一个 EventSink 实现：收到 run_start / node_start / node_end / node_error / run_end 时自动开合 Span，跑完就能拿到一棵完整 span 树。 |
 | [auth](auth.md) | 签发开发令牌 | 可用 | 用 sub / tenant / scopes 换一张 HS256 JWT，签发成功后写入试验台登录态，后续所有面板自动带上。 |
 | [auth](auth.md) | 用量汇总 | 可用 | 读 /usage，展示按路由聚合的调用次数、失败数、token 消耗与总耗时。 |

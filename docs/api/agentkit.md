@@ -2,7 +2,7 @@
 
 # agentkit
 
-共 14 项：可用 14。
+共 17 项：可用 17。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
@@ -18,7 +18,10 @@
 | [工具调用序列对比（执行重放的 A 层）](#agentkitreplay-sequence) | 可用 | 同输入跑两遍，比**模型的工具调用序列**——还是不是按原来的顺序调同样的工具、传同样的参数。基准可以从 tape 里直接读（`tool_sequence_from_chunks`），也可以来自上一次真实执行（`tool_sequence` 读 `AgentEvent` 流）。结论给一个布尔，证据给「首个分歧在第几位、哪种形态、参数路径从什么变成了什么」。 |
 | [后台执行与事件级断线续推](#agentkitstream) | 可用 | 把一次执行的每个节点事件（RUN_START / NODE_START / NODE_END / NODE_ERROR / INTERRUPT / RESUME / RUN_END）按 seq 写进 ExecutionStore，客户端带 Last-Event-ID 重连时从断点接着收，而不是从头重放一遍。 |
 | [结构化输出（三级降级）](#agentkitstructured) | 可用 | 用 ResponseFormat 声明 JSON Schema，StructuredRunner 按 json_schema → json_object → 提示词兜底三级链拿到结构化结果；失败时带原文和走了哪条路（via / repairs）返回，不静默吞掉。 |
+| [手写 Schema 的工具接入](#agentkittool-from-schema) | 可用 | 宿主已有的工具常是「schema 手写在注册表里、handler 只收一个 params dict」。`ToolSpec.from_schema(fn, id=, parameters=, pass_params=True)` 让它们直接接进来，不必改写签名。对照的是 `from_function` 从类型注解推导：注解是裸 dict 时构造期报 `UnsupportedTypeError`，是 `dict[str, Any]` 时 schema 里只有 params 一个字段、模型看不到真正的参数。 |
+| [工具参数凑齐即产出](#agentkittool-incremental) | 可用 | OpenAI 兼容适配器解析 SSE 时，某个工具调用的参数一旦能 `json.loads` 成功就单独产出一片 `ModelChunk(delta_tool_calls=...)`，不等整个响应写完；末尾只补还没产出的（参数始终不完整的走 `__raw_arguments__` 兑底）。 |
 | [工具定义与参数校验](#agentkittool-schema) | 可用 | 用 @tool 装饰器把 Python 函数变成工具，自动生成 JSON Schema 并按 Schema 校验模型传来的参数。 |
+| [工具分层下发](#agentkittool-tiering) | 可用 | 把完整工具清单转成三层形状：常驻（完整 schema）、延迟（仍在 tools 数组里，但 input_schema 换空壳、description 截断并追「需先查参数」标记）、已激活（被检索过的升级回完整 schema）。入口 `apply_tiers(tools, policy=, activated=)`，返回分层后的清单与延迟名单；下发前必须 `strip_internal` 清掉内部字段。 |
 | [引擎事件自动配对成 trace span](#agentkittrace-sink) | 可用 | 一个 EventSink 实现：收到 run_start / node_start / node_end / node_error / run_end 时自动开合 Span，跑完就能拿到一棵完整 span 树。 |
 
 ---
@@ -1067,6 +1070,125 @@ curl -s -X POST localhost:8000/agent/structured -H "authorization: Bearer $TOKEN
 
 相关：`agentkit.agent-run`、`agentkit.tool-schema`
 
+<a id="agentkittool-from-schema"></a>
+
+### 手写 Schema 的工具接入
+
+- 标识：`agentkit.tool-from-schema`
+- 状态：**可用**
+
+**是什么。** 宿主已有的工具常是「schema 手写在注册表里、handler 只收一个 params dict」。`ToolSpec.from_schema(fn, id=, parameters=, pass_params=True)` 让它们直接接进来，不必改写签名。对照的是 `from_function` 从类型注解推导：注解是裸 dict 时构造期报 `UnsupportedTypeError`，是 `dict[str, Any]` 时 schema 里只有 params 一个字段、模型看不到真正的参数。
+
+**解决什么。** 两种失败方式都不体面：一种在启动时直接报错（还算好），另一种**不报错但工具等于白给**——模型看到「传一个对象」，只能瞎猜字段名。把两条路并排展示，才能让人相信「接不进来」不是用法问题。
+
+**不做什么。** 不校验宿主给的 Schema 语义（只要求是含 type/properties 的对象，合法的 JSON Schema 由宿主负责）；不做签名改写（handler 保持原样，调用器在构造期选定）；不隐式做参数类型转换（`ainvoke` 严格按 Schema 校验，`spec(...)` 直接调用不校验）。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.tool import ToolSpec
+
+async def handler(params: dict) -> dict:
+    return {"ok": True, "got": params}
+
+spec = ToolSpec.from_schema(
+    handler,
+    id="legacy.handler",
+    description="手写注册表里的工具",
+    parameters={
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "overwrite": {"type": "boolean"}},
+        "required": ["path"],
+    },
+)
+await spec.ainvoke({"path": "a.py"})   # 走 Schema 校验，失败返回 ToolResult(ok=False)
+spec({"path": "a.py"})                # 直接调底层函数，不校验
+```
+
+#### HTTP 用法
+
+```bash
+POST /agent/tool-from-schema —— 一次给齐三种情形：裸 dict 注解报什么错、dict[str, Any] 推出来的 schema 长什么样、from_schema 接进来后字段是否完整，以及 `ainvoke` 对缺必填字段的拒绝文本。
+```
+
+#### 输入
+
+无输入参数。
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `from_function_bare_dict` | `object` | 否 | 裸 dict 注解时 from_function 抛出的错误类型与原文 |
+| `from_function_typed_dict` | `object` | 否 | dict[str, Any] 注解推出来的 parameters 与「模型能看到的字段」——只有 params 一个 |
+| `from_schema` | `object` | 否 | from_schema 接进来后的完整 parameters 与可见字段（overwrite / path） |
+| `invoke` | `object` | 否 | 正常参数走 ainvoke 的返回值；缺必填字段时返回 ok=false 与错误文本 |
+| `proxied` | `object` | 否 | 元信息代理：callable(spec)、spec.__name__、spec.id，以及未知属性仍然抛 AttributeError |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `UNSUPPORTED_TYPE` | 参数注解不支持生成 JSON Schema | from_function 收到裸 dict（缺 key 类型）时在构造期报错 |
+| `TOOL_ARGUMENT_INVALID` | 工具参数校验失败 | ainvoke 缺必填字段或类型不对；错误按字段列出，不抛异常而是返回 ok=false |
+
+相关：`agentkit.tool-schema`、`agentkit.tool-tiering`
+
+<a id="agentkittool-incremental"></a>
+
+### 工具参数凑齐即产出
+
+- 标识：`agentkit.tool-incremental`
+- 状态：**可用**
+
+**是什么。** OpenAI 兼容适配器解析 SSE 时，某个工具调用的参数一旦能 `json.loads` 成功就单独产出一片 `ModelChunk(delta_tool_calls=...)`，不等整个响应写完；末尾只补还没产出的（参数始终不完整的走 `__raw_arguments__` 兑底）。
+
+**解决什么。** 对大参数工具（写文件、发长消息）来说，「等流结束再执行」和「参数一完整就执行」的感知延迟差一秒以上。判据选「真能 json.loads」而不是数括号：分片拼接过程中的半截参数（比如 path 的值只给了开头一半）解析必然失败，正好区分「还差一半」和「完整了」，不用自己维护括号计数状态机。
+
+**不做什么。** 不猜残缺参数（解析不成功就等下一片，不做尽力而为的补全）；不保证多个工具同时完成时的顺序（按下标递增产出，不按完成先后）；不改上层聚合（BaseModelProvider.ainvoke 本来就是 extend，不受影响）。
+
+#### SDK 用法
+
+```python
+from apexpilot.providers import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(api_key="sk-...", model="gpt-4o-mini")
+async for chunk in provider.astream([Message.user("写个文件再跑测试")]):
+    for call in chunk.delta_tool_calls:
+        # 这里拿到的参数已经是完整 dict，可以立即执行
+        await run_tool(call.name, call.arguments)
+```
+
+#### HTTP 用法
+
+```bash
+POST /agent/tool-incremental —— 用注入的 transport 造一段分片流（第一个工具分三片拼参数），真跑解析并记录每个调用是在第几个 SSE 事件之后到达到调用方。
+```
+
+#### 输入
+
+无输入参数。
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `events_total` | `integer` | 否 | 这段流一共有几个 SSE 事件（含尾部的 finish_reason 与 usage） |
+| `tool_calls` | `array` | 否 | 每个调用的 name、已解析的参数、以及它是在第几个事件之后到达到调用方 |
+| `early` | `object` | 否 | 首个调用到达时的事件序号，以及它是否在流结束前就到（before_stream_end） |
+| `text` | `string` | 否 | 同一段流里的文本增量（工具调用与文本可以交错） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `NONE_RAISED` | 参数不完整不报错 | 解析失败就继续等下一片；直到流结束仍不完整的走 __raw_arguments__ 兑底 |
+| `MODEL_UPSTREAM` | 传输层错误原样上浮 | transport 抛错时不被包成「空响应」，由调用方判断是否重试 |
+
+相关：`model.openai-compat`、`model.stream`
+
 <a id="agentkittool-schema"></a>
 
 ### 工具定义与参数校验
@@ -1123,6 +1245,61 @@ print(echo.schema()["parameters"])
 | `TOOL_ARGUMENT_INVALID` | 实参不符合 Schema（含类型不符与未知参数） | 传 times="2"（字符串） |
 
 相关：`agentkit.agent-run`
+
+<a id="agentkittool-tiering"></a>
+
+### 工具分层下发
+
+- 标识：`agentkit.tool-tiering`
+- 状态：**可用**
+
+**是什么。** 把完整工具清单转成三层形状：常驻（完整 schema）、延迟（仍在 tools 数组里，但 input_schema 换空壳、description 截断并追「需先查参数」标记）、已激活（被检索过的升级回完整 schema）。入口 `apply_tiers(tools, policy=, activated=)`，返回分层后的清单与延迟名单；下发前必须 `strip_internal` 清掉内部字段。
+
+**解决什么。** 工具定义是**每轮都重发**的钱。实测 57 个工具时 input_schema 独占约 70% 的工具开销；接一个 40~80 工具的 MCP 还会翻倍。而它不改变行为、不报错，只表现为「账单变便宜了」或「模型忽然开始查工具定义」——两种都很难和分层这件事挂上钩，所以必须能一次点出来。
+
+**不做什么。** 不做工具检索与激活态存储（检索用什么索引、激活态存哪、何时清理都是产品决策）；不替宿主改 system prompt（那段「没 schema 的工具要先查」的引导语归宿主）；不做按上下文长度自动分层（需要更复杂策略时实现 TierPolicy 协议）。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.tiering import AlwaysOnPolicy, apply_tiers, strip_internal
+
+policy = AlwaysOnPolicy(always_on=frozenset({"builtin.read_file", "builtin.write_file"}))
+tiered, deferred = apply_tiers(tools, policy=policy, activated=["docs.search"])
+payload_tools = strip_internal(tiered)      # 下发给 LLM 之前必须清内部字段
+print(deferred)                             # ['billing__refund', ...]
+```
+
+#### HTTP 用法
+
+```bash
+POST /agent/tool-tiering —— 六个真工具、两个常驻：返回谁被降级、清单小了百分之几、把上一次输出再传一遍是否逐字相同（幂等），以及激活后描述是否恢复。
+```
+
+#### 输入
+
+无输入参数。
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `tools` | `array` | 否 | 分层后的每个工具：name、deferred、has_full_schema、描述（延迟的带「需先查参数」标记） |
+| `deferred_names` | `array` | 否 | 被降级的工具名（扁平化后的形式，如 docs__search） |
+| `payload_chars` | `object` | 否 | 分层前 / 后的清单字符数。省的是每一轮都要付的那部分 |
+| `saved_pct` | `number` | 否 | 体积下降百分比 |
+| `idempotent` | `boolean` | 否 | 把上一次的输出再喂回去，结果是否逐字相同 |
+| `activated_description` | `string` | 否 | 激活名单里的工具升级回完整 schema 后的描述（不应再带延迟标记） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `NONE_RAISED` | 分层本身不抛异常 | 空清单与空名单都只是「不分层」，不报错——空名单等于不分层是刻意的保守默认 |
+| `TOOL_NOT_FOUND` | 名字对不上时工具会「看起来没分层」 | 名单写 id（builtin.read_file）与入参是扁平名（builtin__read_file）时靠 flatten_tool_name 反向匹配，写错则该项常驻 |
+
+相关：`agentkit.tool-schema`
 
 <a id="agentkittrace-sink"></a>
 
