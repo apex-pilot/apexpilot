@@ -4,7 +4,7 @@ module: gateway
 status: stable
 
 description:
-  what: 可替换桶存储的令牌桶限流器，按路由配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。存储与判定各有同步与异步两份：宿主用 redis.asyncio 这类异步客户端时走 AsyncBucketStore + AsyncRateLimitService，规则选择与键计算两份共用同一实现。
+  what: 可替换桶存储的令牌桶限流器，按路由与方法配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。存储与判定各有同步与异步两份：宿主用 redis.asyncio 这类异步客户端时走 AsyncBucketStore + AsyncRateLimitService，规则选择与键计算两份共用同一实现。
   why: 限流最容易被「做出来了但没生效」骗过去：键取 token 而不是 sub，刷新一次凭证就换一个桶；规则按路由配了，请求却走了另一条没配的路径。把键口径与分路由规则写进实现，比在业务函数里各写一份 if 更可靠。这一层没有独立 HTTP 端点，行为由单测钉住。
   notDoing: 不做分布式限流算法（多副本共享额度由宿主实现 BucketStore / AsyncBucketStore，接 Redis 等共享存储）；不做限流后台配置界面；不在 SDK 里决定默认阈值。注意多副本共用存储时宿主必须把时钟换成 time.time——各机器的单调时钟起点不同。
 
@@ -36,6 +36,11 @@ inputs:
     required: true
     description: 命中的路由规则名
     example: chat
+  - name: method
+    type: string
+    required: false
+    description: HTTP 方法。规则可声明 methods 只在指定方法生效（同一路径的高频只读轮询豁免、写操作不豁免）；留空时按方法限定的规则不命中
+    example: GET
   - name: cost
     type: number
     required: false

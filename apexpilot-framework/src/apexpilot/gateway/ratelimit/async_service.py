@@ -55,11 +55,12 @@ class AsyncRateLimitService(_RuleBook):
         ip: str = "",
         tenant: str | None = None,
         route: str = "",
+        method: str = "",
         cost: float | None = None,
     ) -> RateDecision:
         """判一次并扣令牌。超限抛 ``RateLimitedError``（与同步版一致）。"""
         decision = await self.would_allow(
-            principal, ip=ip, tenant=tenant, route=route, cost=cost
+            principal, ip=ip, tenant=tenant, route=route, method=method, cost=cost
         )
         if not decision.allowed:
             raise _rate_limited(decision.key, decision.retry_after)
@@ -72,10 +73,11 @@ class AsyncRateLimitService(_RuleBook):
         ip: str = "",
         tenant: str | None = None,
         route: str = "",
+        method: str = "",
         cost: float | None = None,
     ) -> RateDecision:
         """同上但不抛异常。没配规则 = 放行（返回合法决策，调用方不必多写分支）。"""
-        rule = self.rule_for(route)
+        rule = self.rule_for(route, method)
         if rule is None:
             return RateDecision(allowed=True, key="", rule="none", remaining=float("inf"))
         key = self.key_for(principal, ip=ip, tenant=tenant, rule=rule, route=route)

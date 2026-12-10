@@ -61,6 +61,15 @@ class RateRule:
     routes: tuple[str, ...] = ()
     """空表示「兜底规则」，只在没有更具体规则时使用。"""
 
+    methods: tuple[str, ...] = ()
+    """命中哪些 HTTP 方法；空 = 任意方法。
+
+    同一路径按方法给不同额度是常态：``GET /api/projects/`` 是高频轮询该豁免，
+    ``DELETE /api/projects/{id}`` 是重写操作不能跟着豁免——纯前缀规则会把两者一起放行。
+    在 SDK 里声明比让宿主去拼路由字符串（``"GET /api/x"``）可靠：后者一旦忘了拼，
+    豁免就悄悄覆盖到写操作上。
+    """
+
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("RateRule.name 必须是非空字符串")
@@ -73,13 +82,24 @@ class RateRule:
         for route in self.routes:
             if not route.startswith("/"):
                 raise ValueError(f"RateRule.routes 里的路径必须以 / 开头，当前为 {route!r}")
+        for name in self.methods:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"RateRule.methods 里必须是非空方法名，当前含 {name!r}")
+        # 归一成大写：宿主写 "get" 或 "Get" 都该命中
+        object.__setattr__(self, "methods", tuple(n.strip().upper() for n in self.methods))
 
-    def matches(self, route: str) -> bool:
+    def matches(self, route: str, method: str = "") -> bool:
         """``/api`` 匹配 ``/api`` 与 ``/api/x``，不匹配 ``/apiv2``。
 
         这条边界必须显式判断：``str.startswith("/api")`` 会把 ``/apiv2`` 也算进来，
         于是「给 /api 单独限流」会意外挟持整个 /apiv2 命名空间。
+
+        ``method`` 留空表示「不判方法」——调用方没给方法时，按方法限定的规则**不命中**
+        （退到更宽的规则），而不是无条件命中：豁免类规则若在缺方法时就放行，
+        等于把 DELETE 也一起豁免了。
         """
+        if self.methods and (method or "").strip().upper() not in self.methods:
+            return False
         if not self.routes:
             return False
         for prefix in self.routes:

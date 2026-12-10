@@ -10,7 +10,7 @@
 | [幂等（同键只执行一次）](#gatewayidempotency) | 可用 | 带 `Idempotency-Key` 头的写请求（POST/PUT/PATCH）在进程内只执行一次：首个请求执行并缓存结果，后续同键请求直接重放，响应头标 `x-idempotent-replay: true`。并发同键的后来者等首个结果；等不到回 409 而不是再执行一遍。 |
 | [中间件链（10 层固定序）](#gatewaymiddleware-chain) | 可用 | 十条槽位按 ADR-008 固定顺序装配：Trace / SubdomainPreview（留槽）/ CORS / Idempotency / Identity / TenantContext / QuotaMeter / RateLimit / Audit / UnifiedResponse。没装的槽位直接跳过，装了的层顺序不可能被传入顺序改掉。 |
 | [OpenAPI 生成与漂移检测](#gatewayopenapi) | 可用 | 从路由注册表与真实 ASGI 路由生成 OpenAPI 文档，逐项比对声明与实现，报告新增 / 缺失 / 冲突的操作，并把每次变更记成 ChangeEntry。 |
-| [限流接入层（分路由令牌桶）](#gatewayratelimit) | 可用 | 可替换桶存储的令牌桶限流器，按路由配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。存储与判定各有同步与异步两份：宿主用 redis.asyncio 这类异步客户端时走 AsyncBucketStore + AsyncRateLimitService，规则选择与键计算两份共用同一实现。 |
+| [限流接入层（分路由令牌桶）](#gatewayratelimit) | 可用 | 可替换桶存储的令牌桶限流器，按路由与方法配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。存储与判定各有同步与异步两份：宿主用 redis.asyncio 这类异步客户端时走 AsyncBucketStore + AsyncRateLimitService，规则选择与键计算两份共用同一实现。 |
 | [多租户接入层（解析 / 目录 / 隔离前缀）](#gatewaytenant) | 可用 | 从凭证、请求头或域名解析租户，查租户目录校验状态与套餐，再给出 isolated/shared 两种拓扑下的隔离分域键。挂在中间件链的 TenantContext 槽位。 |
 | [HTTP 接口转工具（ToolBridge）](#gatewaytool-bridge) | 可用 | 把一个已有 HTTP 接口描述成 ToolSpec 交给 Agent：主机白名单、凭证注入、超时重试、响应裁剪四件事在这一层统一处理，最终产物与 @tool / MCP 工具形状一致。 |
 | [统一响应封装](#gatewayunified-response) | 可用 | 纯 ASGI 中间件把业务返回与异常包成 `{"code","message","data","trace_id"}`；`text/event-stream` 与多分片响应原样透传，不改写一个字节。只包 `paths` 显式点名的路径。 |
@@ -384,7 +384,7 @@ print(type(reg).__name__, spec.method, spec.path, spec.summary)
 - 标识：`gateway.ratelimit`
 - 状态：**可用**
 
-**是什么。** 可替换桶存储的令牌桶限流器，按路由配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。存储与判定各有同步与异步两份：宿主用 redis.asyncio 这类异步客户端时走 AsyncBucketStore + AsyncRateLimitService，规则选择与键计算两份共用同一实现。
+**是什么。** 可替换桶存储的令牌桶限流器，按路由与方法配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。存储与判定各有同步与异步两份：宿主用 redis.asyncio 这类异步客户端时走 AsyncBucketStore + AsyncRateLimitService，规则选择与键计算两份共用同一实现。
 
 **解决什么。** 限流最容易被「做出来了但没生效」骗过去：键取 token 而不是 sub，刷新一次凭证就换一个桶；规则按路由配了，请求却走了另一条没配的路径。把键口径与分路由规则写进实现，比在业务函数里各写一份 if 更可靠。这一层没有独立 HTTP 端点，行为由单测钉住。
 
@@ -419,6 +419,7 @@ print(
 |---|---|---|---|
 | `principal_key` | `string` | 是 | 限流键，必须取主体 sub；取 token 会在刷新凭证后换桶<br>例：`"alice"` |
 | `route` | `string` | 是 | 命中的路由规则名<br>例：`"chat"` |
+| `method` | `string` | 否 | HTTP 方法。规则可声明 methods 只在指定方法生效（同一路径的高频只读轮询豁免、写操作不豁免）；留空时按方法限定的规则不命中<br>例：`"GET"` |
 | `cost` | `number` | 否 | 本次消耗，默认 1.0<br>例：`1` |
 
 #### 输出

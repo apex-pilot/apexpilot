@@ -45,10 +45,10 @@ class _RuleBook:
     def rules(self) -> tuple[RateRule, ...]:
         return self._rules
 
-    def rule_for(self, route: str) -> RateRule | None:
+    def rule_for(self, route: str, method: str = "") -> RateRule | None:
         """按最长前缀选规则。没有匹配且没有兜底时返回 ``None``（= 不限流）。"""
         for rule in self._rules:
-            if rule.matches(route):
+            if rule.matches(route, method):
                 return rule
         if self._default is None:
             return None
@@ -130,6 +130,7 @@ class RateLimitService(_RuleBook):
         ip: str = "",
         tenant: str | None = None,
         route: str = "",
+        method: str = "",
         cost: float | None = None,
     ) -> RateDecision:
         """判一次并扣令牌。超限抛 ``RateLimitedError``（与老接口一致）。
@@ -137,7 +138,7 @@ class RateLimitService(_RuleBook):
         需要「不抛异常、只看结果」时用 :meth:`would_allow`。
         """
         decision = self.would_allow(
-            principal, ip=ip, tenant=tenant, route=route, cost=cost
+            principal, ip=ip, tenant=tenant, route=route, method=method, cost=cost
         )
         if not decision.allowed:
             raise _rate_limited(decision.key, decision.retry_after)
@@ -150,10 +151,11 @@ class RateLimitService(_RuleBook):
         ip: str = "",
         tenant: str | None = None,
         route: str = "",
+        method: str = "",
         cost: float | None = None,
     ) -> RateDecision:
         """同上但**不抛异常**。给「被限流也要回结构化结果」的场景用。"""
-        rule = self.rule_for(route)
+        rule = self.rule_for(route, method)
         if rule is None:
             # 没配规则 = 不限流。返回一个合法的「放行」决策，而不是 None：
             # 调用方不该为了「没配置」多写一个分支。
