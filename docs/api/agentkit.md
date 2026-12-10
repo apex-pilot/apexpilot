@@ -395,7 +395,8 @@ POST /agent/engine-events —— 真跑一张两节点图，节点里发两条�
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `business_events` | `array` | 否 | 节点里发出来的业务事件（type 不在引擎 EVENT_TYPES 里的那些），按发送顺序 |
-| `offsets` | `array` | 否 | 每次 emit 的返回值。有 sink 时是 sink 给的 offset |
+| `offsets` | `array` | 否 | 有 sink 那一轮里每次 emit 的返回值。都是 sink 给的 offset |
+| `without_sink_offsets` | `array` | 否 | 同一张图不给 on_event 再跑一轮时，节点里同样的 emit 的返回值，全是 -1 |
 | `no_sink_offset` | `integer` | 否 | 脱离作用域调用 emit 的返回值，恒为 -1（不报错、不丢弃业务） |
 | `sink_failure` | `object` | 否 | sink 抛异常那一次的结果：offset 为 -1，且后续节点照常执行（survived=true） |
 | `after_run_sink_is_none` | `boolean` | 否 | 执行结束后上下文是否已复位。false 说明作用域漏了出栈，会把 sink 泄给下一个请求。 |
@@ -408,7 +409,7 @@ POST /agent/engine-events —— 真跑一张两节点图，节点里发两条�
 | `NONE_RAISED` | emit 不向上抛异常 | sink 内部抛异常时只记 warning 日志并返回 -1，业务执行继续 |
 | `ENGINE_NODE_ERROR` | 节点自身抛出的异常仍然照常向上冒 | emit 的兜底只包住 sink 调用，节点里的业务错误不会被吞掉 |
 
-相关：`agentkit.trace-sink`、`agentkit.engine-async`
+相关：`agentkit.trace-sink`
 
 <a id="agentkitrecall"></a>
 

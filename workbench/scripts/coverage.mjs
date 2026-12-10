@@ -622,6 +622,10 @@ export const EXTRA = [
     feature: 'mcp.extensions',
     reason: 'Q-27 上收的 MCP 扩展面：resources/prompts/sampling/分页有 13 条单测，但 /mcp/client/probe 只演示 tools 链路，故按 cli 型 manifest 单列，commands 实跑方法自检与 tests/test_mcp_extensions.py',
   },
+  {
+    feature: 'agentkit.engine-events',
+    reason: '§9 之外补登记：引擎执行期业务事件出口（emit / event_scope），此前只在 engine/events.py 内部、没有对外说明；面板真跑两节点图并验无 sink / sink 故障 / 作用域复位',
+  },
 ]
 
 const STATUS_OF_USABLE = new Set(['stable', 'beta', 'wip'])

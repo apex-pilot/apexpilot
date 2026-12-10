@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import itertools
 import json
 import os
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
+import warnings
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -55,6 +57,8 @@ from apexpilot.agentkit import (
 from apexpilot.agentkit.cache import CachePolicy, CachingProvider
 from apexpilot.agentkit.checkpoint import (
     AlreadyResumedError,
+    AsyncMemoryCheckpointStore,
+    AsyncMemoryInterruptStore,
     InterruptStatus,
     MemoryCheckpointStore,
     MemoryInterruptStore,
@@ -71,15 +75,19 @@ from apexpilot.agentkit.context import (
 )
 from apexpilot.agentkit.engine import (
     EVENT_TYPES,
+    AsyncEngine,
     Engine,
+    EngineError,
     MemoryRunControlStore,
     NodeInterrupt,
     NodeRegistry,
     RouterRegistry,
     check_cancelled,
     current_event_sink,
+    current_runtime,
     emit,
     event_scope,
+    runtime_get,
 )
 from apexpilot.agentkit.mcp import MCPClient, OAuthClient, OAuthError, OAuthToken, StdioTransport
 from apexpilot.agentkit.message import Message, Role, ToolCall
@@ -2547,6 +2555,8 @@ def build(
         )
         run_id = f"events-{uuid.uuid4().hex[:8]}"
         result = Engine(graph, registry, RouterRegistry()).run(run_id=run_id, on_event=sink)
+        # 第一轮：有 sink，节点里 emit 拿到的是 sink 给的 offset
+        with_sink_offsets = list(offsets)
 
         # 没有 sink：返回 -1 而不是抛错；业务不受影响（没人听，所以只是没人听）
         no_sink_offset = emit("tool_started", {"tool": "nobody_listens"})
@@ -2557,8 +2567,10 @@ def build(
 
         with event_scope(explosive):
             boom_offset = emit("tool_started", {"tool": "boom"})
-        # 同一张图在「观察者故障」之后照常跑完第二轮
+        # 同一张图在「观察者故障」之后照常跑完第二轮；这一轮不给 on_event，
+        # 节点里同样的 emit 拿到 -1 —— 两轮的差值就是「有没有 sink」的全部区别
         second = Engine(graph, registry, RouterRegistry()).run(run_id=f"{run_id}-2")
+        without_sink_offsets = offsets[len(with_sink_offsets) :]
 
         # 执行结束后上下文必须复位，否则 sink 会泄给下一个请求
         after_run_sink_is_none = current_event_sink() is None
@@ -2583,16 +2595,269 @@ def build(
                 "business_events": [
                     {"type": t, "payload": p} for t, p in received if t not in engine_types
                 ],
-                "offsets": offsets,
+                "offsets": with_sink_offsets,
+                "without_sink_offsets": without_sink_offsets,
                 "no_sink_offset": no_sink_offset,
                 "sink_failure": {
                     "offset": boom_offset,
-                    "survived": second.status == "completed",
+                    "survived": second.status == "done",
                     "error": "RuntimeError: 演示：观察者故障",
                 },
                 "after_run_sink_is_none": after_run_sink_is_none,
                 "manual_scope_types": manual,
                 "note": "emit 与引擎内部 _emit 同一条兜底：sink 故障只记日志、返回 -1",
+            }
+        )
+
+    async def agent_engine_async(request: Request) -> Response:
+        """同一张图、同一个 async 节点函数，分别交给 AsyncEngine 与同步 Engine。
+
+        为什么要连「同步引擎跑异步节点」也跑一遍：它**不报错**。同步引擎拿到的是
+        一个协程对象，当成节点返回值继续往下走，下游只能算出一个错答案，唯一的
+        信号是一条 ``RuntimeWarning: coroutine ... was never awaited``。这类静默
+        失败只有把两条路径并排放才能看出来。
+        """
+        awaited: list[float] = []
+
+        async def fetch_node(config: Any, state: Any) -> dict[str, Any]:
+            started = time.perf_counter()
+            await asyncio.sleep(0.05)  # 真实的 await：没 await 过就看不到这 50ms
+            awaited.append(round(time.perf_counter() - started, 3))
+            return {"docs": ["退款政策", "发票规则"]}
+
+        def render_node(config: Any, state: Any) -> dict[str, Any]:
+            return {"answer": f"共 {len(state.get('docs', []) or [])} 条"}
+
+        registry = NodeRegistry(app_id="demo.async")
+        registry.register(NodeDecl(type="fetch", versions=(1,)), fetch_node)
+        registry.register(NodeDecl(type="render", versions=(1,)), render_node)
+        graph = GraphSpec(
+            id="demo-async",
+            nodes=(
+                NodeSpec(id="fetch", type="fetch"),
+                NodeSpec(id="render", type="render"),
+            ),
+            edges=(EdgeSpec(source="fetch", target="render", router=None),),
+            entry="fetch",
+        )
+
+        started = time.perf_counter()
+        async_result = await AsyncEngine(graph, registry, RouterRegistry()).arun(run_id="async-ok")
+        async_elapsed = round(time.perf_counter() - started, 3)
+
+        # 同步引擎跑同一张图：状态是 done，但结果是错的——节点返回的协程没人 await
+        sync_engine = Engine(graph, registry, RouterRegistry())
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            sync_result = sync_engine.run(run_id="sync-bad")
+            # 「协程从未被 await」这条警告是 GC 时发的，不主动收一次就可能在
+            # 这时候还没出现——那样面板上就看不到唯一的信号了
+            gc.collect()
+        warnings_seen = [str(item.message) for item in caught]
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "graph": {"id": graph.id, "nodes": 2},
+                "async": {
+                    "status": async_result.status,
+                    "state": _jsonable_state(async_result.state),
+                    "elapsed_s": async_elapsed,
+                    "awaited_s": awaited,
+                    "engine": "AsyncEngine.arun()",
+                },
+                "sync": {
+                    "status": sync_result.status,
+                    "state": _jsonable_state(sync_result.state),
+                    "engine": "Engine.run()",
+                    "warnings": warnings_seen,
+                    "silently_wrong": "answer" not in sync_result.state
+                    or sync_result.state.get("answer") != async_result.state.get("answer"),
+                },
+                "note": "异步节点只有 AsyncEngine 会 await；同步引擎不报错但算错，唯一信号是 RuntimeWarning",
+            }
+        )
+
+    def agent_engine_runtime(request: Request) -> Response:
+        """真跑一张图：节点从 runtime 里取外部依赖，并证明它不进 state。
+
+        runtime 是**每次运行**的外部依赖（数据库连接、会话对象、取消句柄）——
+        放进 state 第一次落检查点就会失败，即便能序列化，恢复出来的也是上一条
+        进程的连接。所以它走上下文，节点用 ``runtime_get`` 取。
+        """
+        class FakeDB:
+            """不可序列化的外部依赖。演示用它替换真实连接。"""
+
+            def __init__(self) -> None:
+                self.queries: list[str] = []
+
+            def find(self, key: str) -> list[dict[str, Any]]:
+                self.queries.append(key)
+                return [{"title": "退款政策", "version": 3}]
+
+        db = FakeDB()
+
+        def lookup_node(config: Any, state: Any) -> dict[str, Any]:
+            handle = runtime_get("db")
+            if handle is None:
+                # 缺省是 None 而不是抛错：节点自己决定缺了怎么办
+                return {"rows": [], "db_present": False}
+            return {"rows": handle.find(config.get("key") or "退款"), "db_present": True}
+
+        def context_node(config: Any, state: Any) -> dict[str, Any]:
+            # 对照：config 是构造期定型、每次运行都一样的
+            return {
+                "config_key": config.get("key"),
+                "session_from_runtime": runtime_get("session_id"),
+                "missing_is_none": runtime_get("nope") is None,
+            }
+
+        registry = NodeRegistry(app_id="demo.runtime")
+        registry.register(NodeDecl(type="lookup", versions=(1,)), lookup_node)
+        registry.register(NodeDecl(type="ctx", versions=(1,)), context_node)
+        graph = GraphSpec(
+            id="demo-runtime",
+            nodes=(
+                NodeSpec(id="lookup", type="lookup", config={"key": "发票"}),
+                NodeSpec(id="ctx", type="ctx", config={"key": "发票"}),
+            ),
+            edges=(EdgeSpec(source="lookup", target="ctx", router=None),),
+            entry="lookup",
+        )
+        engine = Engine(graph, registry, RouterRegistry())
+
+        # 带 runtime：节点取到真依赖
+        with_run = engine.run(run_id="runtime-with", runtime={"db": db, "session_id": "s-42"})
+        # 不带 runtime：同一个节点函数照样跑，但拿到的是缺省值
+        without_run = engine.run(run_id="runtime-without")
+
+        # 检查点里只存 state，runtime 不在其中——这也是「恢复时必须重传 runtime」的原因
+        checkpoint_store = MemoryCheckpointStore()
+        tracing_engine = Engine(
+            graph,
+            registry,
+            RouterRegistry(),
+            checkpoints=checkpoint_store,
+            interrupts=MemoryInterruptStore(),
+            thread_id="runtime-ckpt",
+            node_checkpoints=True,
+        )
+        tracing_engine.run(
+            run_id="runtime-ckpt", runtime={"db": FakeDB(), "session_id": "s-42"}
+        )
+        history = checkpoint_store.history("runtime-ckpt")
+        checkpoint_keys = sorted({key for item in history for key in item.state})
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "graph": {"id": graph.id, "nodes": 2},
+                "with_runtime": {
+                    "status": with_run.status,
+                    "state": _jsonable_state(with_run.state),
+                    "db_queries": db.queries,
+                },
+                "without_runtime": {
+                    "status": without_run.status,
+                    "state": _jsonable_state(without_run.state),
+                },
+                "checkpoint": {
+                    "thread_id": "runtime-ckpt",
+                    "versions": [item.version for item in history],
+                    "state_keys": checkpoint_keys,
+                    "runtime_keys_present": sorted(
+                        key for key in ("db", "session_id") if key in checkpoint_keys
+                    ),
+                },
+                "note": "runtime 进上下文不进 state；恢复时要重新传——检查点里只有 state 的键",
+            }
+        )
+
+    async def agent_engine_checkpoint(request: Request) -> Response:
+        """AsyncEngine + 异步检查点存储：什么时候写、以及同步 store 为什么构造期就被拒。
+
+        异步宿主（SQLAlchemy async engine 那类）的库访问是 ``await`` 的。同步 store
+        塞进 ``AsyncEngine`` 会在 ``await`` 里做同步 IO——单机看不出问题，多会话
+        并发时表现为「一个慢查询卡住所有对话」。所以 AsyncEngine 只收异步 store，
+        类型不对在构造期报错，不在运行期判。
+        """
+        async def load_node(config: Any, state: Any) -> dict[str, Any]:
+            await asyncio.sleep(0.01)
+            return {"loaded": ["doc-1", "doc-2"]}
+
+        def merge_node(config: Any, state: Any) -> dict[str, Any]:
+            return {"merged": len(state.get("loaded", []))}
+
+        registry = NodeRegistry(app_id="demo.async-ckpt")
+        registry.register(NodeDecl(type="load", versions=(1,)), load_node)
+        registry.register(NodeDecl(type="merge", versions=(1,)), merge_node)
+        graph = GraphSpec(
+            id="demo-async-ckpt",
+            nodes=(
+                NodeSpec(id="load", type="load"),
+                NodeSpec(id="merge", type="merge"),
+            ),
+            edges=(EdgeSpec(source="load", target="merge", router=None),),
+            entry="load",
+        )
+
+        store = AsyncMemoryCheckpointStore()
+        interrupts = AsyncMemoryInterruptStore()
+        engine = AsyncEngine(
+            graph,
+            registry,
+            RouterRegistry(),
+            checkpoints=store,
+            interrupts=interrupts,
+            thread_id="ckpt-on",
+            node_checkpoints=True,
+        )
+        result = await engine.arun(run_id="ckpt-on")
+        versions = [item.version for item in store.history("ckpt-on")]
+        latest_version = (await store.latest("ckpt-on")).version
+
+        # 默认不写节点检查点：node_checkpoints 关着时历史为空
+        plain_store = AsyncMemoryCheckpointStore()
+        plain_engine = AsyncEngine(
+            graph,
+            registry,
+            RouterRegistry(),
+            checkpoints=plain_store,
+            interrupts=AsyncMemoryInterruptStore(),
+            thread_id="ckpt-off",
+        )
+        await plain_engine.arun(run_id="ckpt-off")
+        plain_versions = [item.version for item in plain_store.history("ckpt-off")]
+
+        # 同步 store 进 AsyncEngine：构造期就报错
+        try:
+            AsyncEngine(
+                graph,
+                registry,
+                RouterRegistry(),
+                checkpoints=MemoryCheckpointStore(),
+                interrupts=MemoryInterruptStore(),
+            )
+            sync_rejected = None
+        except EngineError as exc:
+            sync_rejected = str(exc)
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "graph": {"id": graph.id, "nodes": 2},
+                "status": result.status,
+                "state": _jsonable_state(result.state),
+                "store": {
+                    "table": store.table,
+                    "interrupts_table": interrupts.table,
+                    "versions": versions,
+                    "latest_version": latest_version,
+                    "history_count": len(versions),
+                },
+                "node_checkpoints_off": {"versions": plain_versions},
+                "sync_store_rejected": sync_rejected,
+                "note": "AsyncEngine 只收异步 store：同步的构造期报 EngineError，不在运行期判",
             }
         )
 
@@ -4309,6 +4574,12 @@ def build(
     router.post("/agent/trace-sink", agent_trace_sink)
     # 引擎执行期发业务事件：节点里 emit，宿主 sink 收；含无 sink / sink 故障 / 作用域复位
     router.post("/agent/engine-events", agent_engine_events)
+    # 异步节点：同一张图交给 AsyncEngine 与同步 Engine，看后者的静默出错
+    router.post("/agent/engine-async", agent_engine_async)
+    # 运行时上下文：节点从 runtime 取外部依赖，并证明它不进 state / 检查点
+    router.post("/agent/engine-runtime", agent_engine_runtime)
+    # 异步检查点存储：node_checkpoints 决定写不写；同步 store 构造期被拒
+    router.post("/agent/engine-checkpoint", agent_engine_checkpoint)
     router.post("/mcp/oauth", mcp_oauth)
     # 插件：列表（已装 + 示例）+ 真实装配（预检 + 回滚）
     router.get("/plugins", plugins_list)
@@ -4593,6 +4864,25 @@ def _demo_history(turns: int) -> list[Message]:
         history.append(Message.user(f"第 {index} 轮：继续按方案 A 推进，审计日志必须保留。"))
         history.append(Message.assistant(f"已按方案 A 处理第 {index} 轮，审计日志已保留。"))
     return history
+
+
+def _jsonable_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    """把图状态转成能过 JSON 的形状。
+
+    为什么需要：``Engine.run()`` 在节点是 ``async def`` 时会把节点返回的**协程对象**
+    直接当成状态更新，那个值不可序列化。演示要如实展示这种「静默出错」，
+    而不是让 ``json.dumps`` 在响应生成时先炸掉——那会把一个「算错了」的现场
+    变成「500 报错」，两种症状完全不同。
+    """
+    out: dict[str, Any] = {}
+    for key, value in dict(state).items():
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError):
+            out[key] = f"<{type(value).__name__} 不可序列化>"
+        else:
+            out[key] = value
+    return out
 
 
 def _as_object(payload: Any) -> Mapping[str, Any]:

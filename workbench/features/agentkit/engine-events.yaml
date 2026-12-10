@@ -34,7 +34,10 @@ outputs:
     description: 节点里发出来的业务事件（type 不在引擎 EVENT_TYPES 里的那些），按发送顺序
   - name: offsets
     type: array
-    description: 每次 emit 的返回值。有 sink 时是 sink 给的 offset
+    description: 有 sink 那一轮里每次 emit 的返回值。都是 sink 给的 offset
+  - name: without_sink_offsets
+    type: array
+    description: 同一张图不给 on_event 再跑一轮时，节点里同样的 emit 的返回值，全是 -1
   - name: no_sink_offset
     type: integer
     description: 脱离作用域调用 emit 的返回值，恒为 -1（不报错、不丢弃业务）
@@ -59,4 +62,3 @@ tester:
 
 related:
   - agentkit.trace-sink
-  - agentkit.engine-async

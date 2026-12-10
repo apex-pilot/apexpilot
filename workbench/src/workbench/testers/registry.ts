@@ -3545,7 +3545,7 @@ export const TESTER_REGISTRY: Record<string, TesterHandler> = {
         emit({
           at: now(),
           label: 'emit 的返回值',
-          detail: `offsets=${data.offsets.join(', ')} · 无 sink 时=${data.no_sink_offset}`,
+          detail: `有 sink=${data.offsets.join(', ')} · 同一张图没 sink=${data.without_sink_offsets.join(', ')} · 脱离作用域=${data.no_sink_offset}`,
         })
         emit({
           at: now(),
@@ -3555,6 +3555,9 @@ export const TESTER_REGISTRY: Record<string, TesterHandler> = {
         // 四条结论缺一不可：真发了、没 sink 不炸、故障不毁业务、作用域收干净
         const ok =
           types.length === 2 &&
+          data.offsets.length === 2 &&
+          data.offsets.every((offset) => offset > 0) &&
+          data.without_sink_offsets.every((offset) => offset === -1) &&
           data.no_sink_offset === -1 &&
           data.sink_failure.offset === -1 &&
           data.sink_failure.survived &&

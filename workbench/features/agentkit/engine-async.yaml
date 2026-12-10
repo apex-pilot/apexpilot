@@ -1,0 +1,56 @@
+feature: agentkit.engine-async
+title: 异步节点与 AsyncEngine
+module: agentkit
+status: stable
+
+description:
+  what: `AsyncEngine.arun()` 是 `Engine.run()` 的协程版：节点以 `await` 调用，`async def` 与普通函数都能注册（先看返回值是否 awaitable，再决定 await 不 await）。同步引擎跑同一个 `async def` 节点**不报错**——它拿到的是一个协程对象，当成状态更新继续往下走，最终算出一个错答案，唯一的信号是一条 `RuntimeWarning: coroutine ... was never awaited`。
+  why: 异步宿主的节点要 `await` 数据库、`await` 模型。把它塞进同步引擎不会失败得很响，而是静默算错——这类故障最难查：状态是 `done`、没有异常、只有一条容易被日志淹掉的 RuntimeWarning。所以「异步节点必须交给异步引擎」要能一次点出来，而不是靠人记住。
+  notDoing: 不做 `asyncio.run` 之外的事件循环管理（宿主决定跑在哪个 loop）；不把同步节点改造成异步（同步节点在 AsyncEngine 里直接调用，不额外包一层线程）；不做并发调度策略（那是图分支的事）。
+
+usage:
+  sdk: |
+    import asyncio
+    from apexpilot.agentkit.engine import AsyncEngine, Engine
+
+    async def fetch_node(config, state):
+        await asyncio.sleep(0.05)        # 真实的 await
+        return {"docs": ["退款政策"]}
+
+    engine = AsyncEngine(graph, registry, RouterRegistry())
+    result = await engine.arun(run_id="async-ok")
+
+    # 反例：同一个节点函数交给同步引擎 —— 状态是 done，但下游拿到的是协程对象
+    Engine(graph, registry, RouterRegistry()).run(run_id="sync-bad")
+
+  http: |
+    POST /agent/engine-async —— 同一张图、同一个 `async def` 节点函数跑两遍（AsyncEngine / 同步 Engine），并排返回两者的状态、耗时与 RuntimeWarning。
+
+inputs: []
+
+outputs:
+  - name: async
+    type: object
+    description: AsyncEngine 那一轮：status、state（answer 为「共 2 条」）、总耗时、以及节点里那次 await 的实测秒数
+  - name: sync
+    type: object
+    description: 同步 Engine 跑同一张图：status 同样是 done，但 answer 与异步那轮不同（silently_wrong=true），附捕获到的 RuntimeWarning 文本
+  - name: graph
+    type: object
+    description: 图标识与节点数，证明两轮用的是同一张图
+
+errors:
+  - code: ENGINE_NODE_ERROR
+    message: 节点抛错时照常上报
+    trigger: 异步节点内部 `raise` 与同步节点一致处理（await 不改变错误语义）
+  - code: COROUTINE_NEVER_AWAITED
+    message: 同步引擎不会报这个错，只发 RuntimeWarning
+    trigger: `async def` 节点交给 `Engine.run()`；状态照常变 done，结果已错
+
+tester:
+  type: form
+  preset: agentkit.engine-async
+
+related:
+  - agentkit.engine-events
+  - agentkit.engine-checkpoint-async

@@ -2746,3 +2746,96 @@ def test_agent_run_still_reports_scripted_when_unconfigured() -> None:
     assert status == 200, payload
     assert payload["provider"] == "scripted"
     assert "假供应商" in payload["note"]
+
+
+def test_engine_business_events_endpoint() -> None:
+    """引擎执行期发业务事件：真跑图，并把三件「不报错但会踩」的事一次验掉。
+
+    - 没有 sink 时 ``emit`` 返回 -1（而不是抛错）；
+    - sink 自己抛异常只影响事件通道，业务照常跑完；
+    - 执行结束后上下文复位（否则 sink 会泄给下一个请求）。
+    """
+    client, _ = make_client()
+    token = login(client)
+    auth = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request("POST", "/agent/engine-events", headers=auth, body={})
+
+    assert status == 200, payload
+    assert payload["status"] == "done"
+    # 节点里发的两条业务事件，按发送顺序，payload 原样带出
+    assert [item["type"] for item in payload["business_events"]] == ["tool_started", "llm_call"]
+    assert payload["business_events"][0]["payload"]["tool"] == "search_docs"
+    # sink 给的 offset 必须为正：说明事件真的交给了 sink，而不是被丢掉
+    assert len(payload["offsets"]) == 2
+    assert all(offset > 0 for offset in payload["offsets"])
+    # 同一张图不给 on_event 再跑一轮：节点里同样的 emit 全部拿到 -1
+    assert payload["without_sink_offsets"] == [-1, -1]
+    # 引擎自己发的生命周期事件也走同一个 sink，业务事件不该混在里面
+    assert "run_start" in payload["engine_events"]
+
+    assert payload["no_sink_offset"] == -1
+    assert payload["sink_failure"]["offset"] == -1
+    assert payload["sink_failure"]["survived"] is True
+    assert payload["after_run_sink_is_none"] is True
+    # 宿主自己跑循环：手工 event_scope 里 emit 也能被收走
+    assert payload["manual_scope_types"] == ["view"]
+
+
+def test_engine_async_endpoint() -> None:
+    """异步节点只有 AsyncEngine 会 await；同步引擎跑同一张图不报错但算错。"""
+    client, _ = make_client()
+    token = login(client)
+    auth = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request("POST", "/agent/engine-async", headers=auth, body={})
+
+    assert status == 200, payload
+    assert payload["async"]["status"] == "done"
+    assert payload["async"]["state"]["answer"] == "共 2 条"
+    # 节点里那段 await 必须真的发生过：耗时里看得到
+    assert payload["async"]["awaited_s"]
+    assert payload["async"]["awaited_s"][0] >= 0.05
+
+    # 同一张图、同一个 async 节点函数交给同步引擎：状态是 done，结果是错的
+    assert payload["sync"]["status"] == "done"
+    assert payload["sync"]["silently_wrong"] is True
+    assert payload["sync"]["state"]["answer"] != payload["async"]["state"]["answer"]
+
+
+def test_engine_runtime_endpoint() -> None:
+    """runtime 是每次运行的外部依赖：进上下文、不进 state，缺省是 None。"""
+    client, _ = make_client()
+    token = login(client)
+    auth = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request("POST", "/agent/engine-runtime", headers=auth, body={})
+
+    assert status == 200, payload
+    # 带 runtime：节点取到真依赖，并且真的用了它
+    assert payload["with_runtime"]["state"]["db_present"] is True
+    assert payload["with_runtime"]["db_queries"] == ["发票"]
+    # 不带 runtime：同一个节点函数照样跑，缺省是 None
+    assert payload["without_runtime"]["state"]["db_present"] is False
+    assert payload["without_runtime"]["state"]["session_from_runtime"] is None
+    # config 是构造期定型：两次运行取到的都一样（runtime 才是每次不同的那个）
+    assert payload["with_runtime"]["state"]["config_key"] == "发票"
+    assert payload["without_runtime"]["state"]["config_key"] == "发票"
+    # 检查点里只有 state 的键——runtime 不在其中，恢复时要重新传
+    assert payload["checkpoint"]["runtime_keys_present"] == []
+
+
+def test_engine_checkpoint_endpoint() -> None:
+    """异步检查点存储：node_checkpoints 决定写不写；同步 store 构造期就被拒。"""
+    client, _ = make_client()
+    token = login(client)
+    auth = {"authorization": f"Bearer {token}"}
+
+    status, _, payload = client.request("POST", "/agent/engine-checkpoint", headers=auth, body={})
+
+    assert status == 200, payload
+    assert payload["store"]["versions"] == [1, 2]
+    assert payload["store"]["latest_version"] == 2
+    # 默认不写节点检查点：关着时历史为空
+    assert payload["node_checkpoints_off"]["versions"] == []
+    assert "必须是异步实现" in payload["sync_store_rejected"]

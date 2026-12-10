@@ -1,0 +1,61 @@
+feature: agentkit.engine-checkpoint-async
+title: 异步检查点存储
+module: agentkit
+status: stable
+
+description:
+  what: 异步宿主（SQLAlchemy async engine 那类）的库访问是 `await` 的。AsyncEngine 只接受异步检查点存储（`AsyncCheckpointStore` / `AsyncInterruptStore`，含内存与 SQL 两套实现），类型不对在**构造期**报 `EngineError`；`node_checkpoints=True` 才按节点写版本，默认不写。
+  why: 把同步 store 塞进 AsyncEngine，会在 `await` 里做同步 IO——单机看不出问题，多会话并发时表现为「一个慢查询卡住所有对话」。同步与异步 store 的方法名完全一致（`save` / `load` / `latest`），`isinstance` 分不出来，只能在构造期看那个方法是不是协程函数。至于「默认不写节点检查点」：写检查点是有成本的，不声明就当没有。
+  notDoing: 不替宿主做 `to_thread` 包装（那会把同步 IO 藏起来，正是要避免的事）；不合并同步与异步两套协议（二者语义相同、类型不同，宿主按自己的库选一套）；不保证跨进程一致性（那是存储实现的事）。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit.engine import AsyncEngine
+    from apexpilot.agentkit.checkpoint import AsyncMemoryCheckpointStore, AsyncMemoryInterruptStore
+
+    store = AsyncMemoryCheckpointStore()
+    engine = AsyncEngine(
+        graph, registry, RouterRegistry(),
+        checkpoints=store, interrupts=AsyncMemoryInterruptStore(),
+        thread_id="chat-1", node_checkpoints=True,
+    )
+    await engine.arun(run_id="chat-1-turn-3")
+    latest = await store.latest("chat-1")
+
+    # 同步 store 会被拒（构造期，不是运行期）
+    AsyncEngine(graph, registry, RouterRegistry(),
+                checkpoints=MemoryCheckpointStore(),
+                interrupts=MemoryInterruptStore())
+
+  http: |
+    POST /agent/engine-checkpoint —— 真跑一张两节点异步图：开 node_checkpoints 看版本递增、关掉看历史为空，并把「传同步 store」的构造期报错文本原样返回。
+
+inputs: []
+
+outputs:
+  - name: store
+    type: object
+    description: 内存异步 store 的表名、版本列表（[1, 2]）、最新版本号与历史条数
+  - name: node_checkpoints_off
+    type: object
+    description: 不写 node_checkpoints 时的版本列表，应为空——默认不写是有意的
+  - name: sync_store_rejected
+    type: string
+    description: 把同步 store 传给 AsyncEngine 时的 EngineError 原文（构造期拦下）
+
+errors:
+  - code: ENGINE_ERROR
+    message: 必须是异步实现（AsyncCheckpointStore / AsyncInterruptStore）
+    trigger: 给 AsyncEngine 传同步 store；在构造期报错，不等到第一个节点
+  - code: ENGINE_ERROR
+    message: checkpoints 与 interrupts 必须同时提供或同时省略
+    trigger: 只给一半会导致「能存不能恢复」，所以构造期就拒
+
+tester:
+  type: form
+  preset: agentkit.engine-checkpoint
+
+related:
+  - agentkit.engine-async
+  - agentkit.approval
+  - agentkit.engine-runtime

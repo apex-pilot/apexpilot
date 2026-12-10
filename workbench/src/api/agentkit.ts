@@ -282,8 +282,10 @@ export interface EngineEventsReport {
   engine_events: string[]
   /** 节点里 emit 的业务事件，按发送顺序 */
   business_events: BusinessEventDto[]
-  /** 每次 emit 的返回值（sink 给的 offset） */
+  /** 有 sink 那一轮里每次 emit 的返回值（sink 给的 offset） */
   offsets: number[]
+  /** 同一张图不给 on_event 再跑一轮时，节点里同样的 emit 的返回值，全是 -1 */
+  without_sink_offsets: number[]
   /** 脱离作用域调用 emit 的返回值，恒为 -1 */
   no_sink_offset: number
   /** sink 抛异常那一次：offset 为 -1，且后续节点照常跑完 */
