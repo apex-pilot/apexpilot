@@ -29,12 +29,17 @@ from .errors import (
     ModelGatewayError,
     ModelRouteNotFoundError,
     ModelScopeForbiddenError,
-    QuotaExceededError,
     RetryExhaustedError,
     StreamInterruptedError,
 )
 from .provider import GatewayProvider
-from .quota import MemoryQuotaLedger, QuotaGrant, QuotaLedger, QuotaPolicy
+from .quota import (
+    MemoryQuotaLedger,
+    QuotaLedger,
+    QuotaPolicy,
+    check_quota,
+    record_usage,
+)
 from .resilience import (
     RETRYABLE_KINDS,
     BreakerPolicy,
@@ -490,25 +495,9 @@ class ModelGateway:
         if route.requires_scope and not principal.has_scope(route.requires_scope):
             raise ModelScopeForbiddenError(route.requires_scope, principal.subject_id)
 
-        if self._quota_policy is None or self._ledger is None:
-            return
-        grant: QuotaGrant = self._quota_policy.grant_for(principal)
-        if not grant:
-            return
-
-        now = self._clock()
-        for limit in grant.limits:
-            used = self._ledger.used(principal.subject_id, limit, now)
-            if used >= limit.tokens:
-                raise QuotaExceededError(
-                    f"主体 {principal.subject_id!r} 超出配额 {limit.name!r}："
-                    f"已用 {used} / 上限 {limit.tokens} token",
-                    limit_name=limit.name,
-                    # 累计口径永不恢复，给 retry_after 会诱导调用方白白重试
-                    retry_after=None if limit.is_cumulative else limit.window_seconds,
-                    used=used,
-                    limit_tokens=limit.tokens,
-                )
+        check_quota(
+            self._quota_policy, self._ledger, principal, now=self._clock()
+        )
 
     def _settle(
         self,
@@ -523,14 +512,9 @@ class ModelGateway:
         now = self._clock()
         duration = max(0.0, now - started)
 
-        # 注意条件里没有 ok：失败的调用只要报出了 usage 就照样记账。
-        # token 已经花掉、供应商也已经收费——不记的话配额会被"故意失败"刷穿。
-        # 真正没花钱的场景（异常早于 provider 返回任何 usage）自然就是 0，不进账本。
-        if usage.total_tokens > 0 and self._quota_policy and self._ledger:
-            grant = self._quota_policy.grant_for(principal)
-            # 每档限额各记一条：不同 limit 是不同的账本桶，只记一档会让另一档失效
-            for limit in grant.limits:
-                self._ledger.record(principal.subject_id, limit.name, usage.total_tokens, now)
+        record_usage(
+            self._quota_policy, self._ledger, principal, usage, now=now
+        )
 
         if self._meter is not None:
             self._meter.record_usage(

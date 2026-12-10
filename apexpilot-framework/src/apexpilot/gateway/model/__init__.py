@@ -31,6 +31,8 @@ from .errors import (
 from .provider import GatewayProvider
 from .quota import (
     MemoryQuotaLedger,
+    check_quota,
+    record_usage,
     QuotaGrant,
     QuotaLedger,
     QuotaLimit,
@@ -48,6 +50,8 @@ from .resilience import (
 from .service import ModelGateway, ModelRoute, QuotaSnapshot
 
 __all__ = (
+    "check_quota",
+    "record_usage",
     "BreakerOpenError",
     "BreakerPolicy",
     "BreakerState",

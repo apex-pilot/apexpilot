@@ -624,6 +624,17 @@ principal = Principal(subject_id="alice", tenant_id="acme")
 # print(response.message.text)  # 主候选失败时自动落到第二跳
 ```
 
+### 单独使用的准入与结算
+
+- 标识：`model.quota-standalone`
+- 状态：**可用**
+
+**是什么。** `check_quota(policy, ledger, principal, now=...)` 与 `record_usage(policy, ledger, principal, usage, now=...)` 两个函数，就是 `ModelGateway` 准入与结算用的那两份判断，可以脱离网关单独调用。
+
+**解决什么。** 宿主的调用路径常常带逐跳补救（压缩上下文、摘图、剥离思考内容），此时没法把整条调用交给网关；但「调用前查额度、调用后记账」这两条规则不该因此各写一份——两份实现迟早对不上，而 quota 对不上的表现是「额度被悄悄放开」。`subject=` 还给了「账记在租户头上、身份仍是用户」的部署一个口子：判定与结算用同一个键，scope 检查、审计与计量里的主体不受影响。
+
+**不做什么。** 不合并成「一次调用同时结两个主体的账」（一个调用记给谁由宿主的调用点决定，SDK 不替它猜）；不做异步账本（协议必须同步，流式生成器的 `finally` 里不能 await）；不内置任何默认额度。
+
 ### 配额状态
 
 - 标识：`model.quota`

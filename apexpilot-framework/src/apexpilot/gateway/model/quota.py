@@ -18,10 +18,14 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Deque, Dict, Iterable, Optional, Protocol, Tuple, runtime_checkable
 
+from ...agentkit.model import Usage
 from ...kernel.policy import Principal
+from .errors import QuotaExceededError
 
 __all__ = (
     "MemoryQuotaLedger",
+    "check_quota",
+    "record_usage",
     "QuotaGrant",
     "QuotaLedger",
     "QuotaLimit",
@@ -114,6 +118,65 @@ class QuotaLedger(Protocol):
     def used(self, subject: str, limit: QuotaLimit, now: float) -> int: ...
 
     def record(self, subject: str, limit_name: str, tokens: int, now: float) -> None: ...
+
+
+def check_quota(
+    policy: Optional[QuotaPolicy],
+    ledger: Optional[QuotaLedger],
+    principal: Principal,
+    *,
+    now: float,
+    subject: Optional[str] = None,
+) -> None:
+    """配额准入。没配策略或账本时什么都不做（默认不受限）。
+
+    ``subject`` 是账本键，缺省取 ``principal.subject_id``。给「账要记在租户头上、
+    但身份仍是用户」的部署留的口子：调用方显式传租户 ID 进来，判定与结算用同一个键，
+    而 scope 检查、审计与计量里的身份不受影响。
+
+    顺序上必须在**调用之前**：调用之后才知道用量，那时 token 已经花掉，检查也就没有意义。
+    """
+    if policy is None or ledger is None:
+        return
+    grant = policy.grant_for(principal)
+    if not grant:
+        return
+    key = subject or principal.subject_id
+    for limit in grant.limits:
+        used = ledger.used(key, limit, now)
+        if used >= limit.tokens:
+            raise QuotaExceededError(
+                f"主体 {key!r} 超出配额 {limit.name!r}："
+                f"已用 {used} / 上限 {limit.tokens} token",
+                limit_name=limit.name,
+                # 累计口径永不恢复，给 retry_after 会诱导调用方白白重试
+                retry_after=None if limit.is_cumulative else limit.window_seconds,
+                used=used,
+                limit_tokens=limit.tokens,
+            )
+
+
+def record_usage(
+    policy: Optional[QuotaPolicy],
+    ledger: Optional[QuotaLedger],
+    principal: Principal,
+    usage: Usage,
+    *,
+    now: float,
+    subject: Optional[str] = None,
+) -> None:
+    """把一次调用的用量记进账本。**同步**——流式生成器的 ``finally`` 里不能 await。
+
+    条件里没有「成功与否」：失败的调用只要报出了 usage 就照样记账。token 已经花掉、
+    供应商也已经收费——不记的话配额会被「故意失败」刷穿。真正没花钱的场景自然就是 0。
+    """
+    if usage.total_tokens <= 0 or policy is None or ledger is None:
+        return
+    grant = policy.grant_for(principal)
+    key = subject or principal.subject_id
+    # 每档限额各记一条：不同 limit 是不同的账本桶，只记一档会让另一档失效
+    for limit in grant.limits:
+        ledger.record(key, limit.name, usage.total_tokens, now)
 
 
 class MemoryQuotaLedger:
