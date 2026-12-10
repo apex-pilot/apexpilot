@@ -3522,6 +3522,63 @@ export const TESTER_REGISTRY: Record<string, TesterHandler> = {
     },
   },
 
+  'agentkit.engine-events': {
+    label: '节点里发业务事件',
+    apiModule: 'src/api/agentkit.ts · agentkitApi.engineEvents',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      emit({
+        at: now(),
+        label: 'agentkitApi.engineEvents()',
+        detail: '两节点图，节点里 emit 业务事件；再看无 sink / sink 故障 / 作用域复位',
+      })
+      try {
+        const data = await agentkitApi.engineEvents()
+        const types = data.business_events.map((item) => item.type)
+        emit({
+          at: now(),
+          label: '业务事件',
+          detail: `${types.length} 条：${types.join(' / ')}`,
+          data: data.business_events,
+        })
+        emit({
+          at: now(),
+          label: 'emit 的返回值',
+          detail: `offsets=${data.offsets.join(', ')} · 无 sink 时=${data.no_sink_offset}`,
+        })
+        emit({
+          at: now(),
+          label: '观察者故障与上下文复位',
+          detail: `故障时 offset=${data.sink_failure.offset}、业务仍跑完=${data.sink_failure.survived} · 执行后 sink 已复位=${data.after_run_sink_is_none}`,
+        })
+        // 四条结论缺一不可：真发了、没 sink 不炸、故障不毁业务、作用域收干净
+        const ok =
+          types.length === 2 &&
+          data.no_sink_offset === -1 &&
+          data.sink_failure.offset === -1 &&
+          data.sink_failure.survived &&
+          data.after_run_sink_is_none
+        return {
+          ok,
+          durationMs: performance.now() - started,
+          data,
+          error: ok ? undefined : '四条结论没有同时成立——看上面每一行说的是哪条',
+          errorCode: ok ? undefined : 'emit_semantics',
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
   'mcp.oauth': {
     label: 'PKCE + 令牌刷新',
     apiModule: 'src/api/mcp.ts · mcpApi.oauth',

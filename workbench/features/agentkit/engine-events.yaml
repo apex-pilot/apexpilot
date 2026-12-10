@@ -1,0 +1,62 @@
+feature: agentkit.engine-events
+title: 引擎执行期发业务事件
+module: agentkit
+status: stable
+
+description:
+  what: 执行期间把 sink 放进上下文，节点与工具调 `emit(event_type, payload)` 就能发事件，返回值是 sink 给的 offset（`-1` 表示没有 sink 或 sink 抛了异常）。事件类型不限于引擎自己会发的那 9 种——`tool_started` / `llm_call` / `view` 这类业务事件走同一条通道。
+  why: 引擎只发 run / node 级生命周期事件，业务事件（「正在调用哪个工具」「模型开始输出了」）没有出口。让业务代码自己持有 sink 又不现实——节点与工具的签名是业务定的（本项目是 `(config, state)`），sink 要一路穿过所有调用层，加参数等于改所有节点。放进上下文后，深层代码拿得到，签名一个都不用改；不注入时零开销。
+  notDoing: 不校验事件类型（业务方想发什么就发什么）；不做去重与顺序保证（那是存储层的事）；不替宿主决定事件存到哪、推给谁。`emit` 吞掉 sink 异常只记日志——观察者故障不该毁掉业务执行，这条兜底不能交给每个宿主自己写。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit.engine import emit, event_scope, current_event_sink
+
+    def my_node(config, state):
+        offset = emit("tool_started", {"tool": "search", "args": {"q": "退款政策"}})
+        return {"plan": ["查文档"]}
+
+    sink = lambda event_type, payload, checkpoint=None: store.append(event_type, payload)
+    engine.run(on_event=sink)          # 引擎在 run 期间建立作用域，节点里 emit 直接可用
+
+    # 宿主自己跑循环（不经引擎）时，手工包一层
+    with event_scope(sink):
+        emit("view", {"page": "settings"})
+
+  http: |
+    POST /agent/engine-events —— 真跑一张两节点图，节点里发两条业务事件；响应同时给出没有 sink 时的 -1、sink 抛异常「不中断执行」、执行结束后上下文已复位、以及手工 event_scope 也能发。
+
+inputs: []
+
+outputs:
+  - name: business_events
+    type: array
+    description: 节点里发出来的业务事件（type 不在引擎 EVENT_TYPES 里的那些），按发送顺序
+  - name: offsets
+    type: array
+    description: 每次 emit 的返回值。有 sink 时是 sink 给的 offset
+  - name: no_sink_offset
+    type: integer
+    description: 脱离作用域调用 emit 的返回值，恒为 -1（不报错、不丢弃业务）
+  - name: sink_failure
+    type: object
+    description: sink 抛异常那一次的结果：offset 为 -1，且后续节点照常执行（survived=true）
+  - name: after_run_sink_is_none
+    type: boolean
+    description: 执行结束后上下文是否已复位。false 说明作用域漏了出栈，会把 sink 泄给下一个请求。
+
+errors:
+  - code: NONE_RAISED
+    message: emit 不向上抛异常
+    trigger: sink 内部抛异常时只记 warning 日志并返回 -1，业务执行继续
+  - code: ENGINE_NODE_ERROR
+    message: 节点自身抛出的异常仍然照常向上冒
+    trigger: emit 的兜底只包住 sink 调用，节点里的业务错误不会被吞掉
+
+tester:
+  type: form
+  preset: agentkit.engine-events
+
+related:
+  - agentkit.trace-sink
+  - agentkit.engine-async

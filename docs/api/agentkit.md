@@ -2,17 +2,17 @@
 
 # agentkit
 
-共 10 项：可用 10。
+共 11 项：可用 11。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [单 Agent 运行](#agentkitagent-run) | 可用 | 给定角色设定、模型与工具集，跑一轮 ReAct 循环：问模型 → 执行工具 → 回填结果 → 再问，直到模型给出不含工具调用的答复，或撞上 `max_steps` 预算。轨迹里每一步都可观察（`model_start` / `tool_call` / `tool_result` / `text_delta` / `step_end` / `final`）。 |
 | [人工审批与检查点中断恢复](#agentkitapproval) | 可用 | 执行到敏感节点时抛 NodeInterrupt 落下检查点与待审批记录；批准后带 fencing token 从检查点恢复，同一条审批第二次恢复必须被拒。响应里给出 side_effects.commit_executions（副作用实际执行次数）与 resume_again.rejected。 |
 | [上下文压缩（失败降级）](#agentkitcompress) | 可用 | 历史超过阈值时，把最早的一段对话压成**一条摘要**再发给模型；最近几条保留原文。摘要失败（超时 / 供应商 500 / 返回空）一律降级为截断，调用方永远拿到一个可用的历史。 |
+| [引擎执行期发业务事件](#agentkitengine-events) | 可用 | 执行期间把 sink 放进上下文，节点与工具调 `emit(event_type, payload)` 就能发事件，返回值是 sink 给的 offset（`-1` 表示没有 sink 或 sink 抛了异常）。事件类型不限于引擎自己会发的那 9 种——`tool_started` / `llm_call` / `view` 这类业务事件走同一条通道。 |
 | [检索式注入（按 query 捞原话）](#agentkitrecall) | 可用 | 从早期历史里按 query 捞出最相关的几条**原话**，拼成一条可插入的消息（带「【相关历史片段】」前缀）。默认用字符 bigram 覆盖率打分，零依赖；要向量相似度就注入自己的 `scorer`。 |
 | [执行重放（模型响应 tape）](#agentkitreplay) | 可用 | 把一次模型调用的完整响应录成 tape（单文件 JSON，按请求内容哈希索引），之后用**同一份请求**放回来，逐 chunk 一致。`record` 打真实模型并落盘，`replay` 的 provider 是 `None`——回放这条路径上没有任何供应商可打，所以 CI 里不需要 API key。 |
 | [工具调用序列对比（执行重放的 A 层）](#agentkitreplay-sequence) | 可用 | 同输入跑两遍，比**模型的工具调用序列**——还是不是按原来的顺序调同样的工具、传同样的参数。基准可以从 tape 里直接读（`tool_sequence_from_chunks`），也可以来自上一次真实执行（`tool_sequence` 读 `AgentEvent` 流）。结论给一个布尔，证据给「首个分歧在第几位、哪种形态、参数路径从什么变成了什么」。 |
-| [节点与工具发业务事件](#agentkit-business-events) | 可用 | 执行期间 sink 在上下文里，节点与工具调 `emit(type, payload)` 就能发业务事件（`tool_started` / `llm_call` / `view` …），返回值是存储 offset。没 sink 返回 -1，sink 抛异常只记日志——观察者故障不毁业务执行。 |
 | [后台执行与事件级断线续推](#agentkitstream) | 可用 | 把一次执行的每个节点事件（RUN_START / NODE_START / NODE_END / NODE_ERROR / INTERRUPT / RESUME / RUN_END）按 seq 写进 ExecutionStore，客户端带 Last-Event-ID 重连时从断点接着收，而不是从头重放一遍。 |
 | [结构化输出（三级降级）](#agentkitstructured) | 可用 | 用 ResponseFormat 声明 JSON Schema，StructuredRunner 按 json_schema → json_object → 提示词兜底三级链拿到结构化结果；失败时带原文和走了哪条路（via / repairs）返回，不静默吞掉。 |
 | [工具定义与参数校验](#agentkittool-schema) | 可用 | 用 @tool 装饰器把 Python 函数变成工具，自动生成 JSON Schema 并按 Schema 校验模型传来的参数。 |
@@ -350,6 +350,66 @@ curl -s -X POST localhost:8000/agent/compress -H "authorization: Bearer $TOKEN" 
 
 相关：`agentkit.agent-run`、`agentkit.recall`
 
+<a id="agentkitengine-events"></a>
+
+### 引擎执行期发业务事件
+
+- 标识：`agentkit.engine-events`
+- 状态：**可用**
+
+**是什么。** 执行期间把 sink 放进上下文，节点与工具调 `emit(event_type, payload)` 就能发事件，返回值是 sink 给的 offset（`-1` 表示没有 sink 或 sink 抛了异常）。事件类型不限于引擎自己会发的那 9 种——`tool_started` / `llm_call` / `view` 这类业务事件走同一条通道。
+
+**解决什么。** 引擎只发 run / node 级生命周期事件，业务事件（「正在调用哪个工具」「模型开始输出了」）没有出口。让业务代码自己持有 sink 又不现实——节点与工具的签名是业务定的（本项目是 `(config, state)`），sink 要一路穿过所有调用层，加参数等于改所有节点。放进上下文后，深层代码拿得到，签名一个都不用改；不注入时零开销。
+
+**不做什么。** 不校验事件类型（业务方想发什么就发什么）；不做去重与顺序保证（那是存储层的事）；不替宿主决定事件存到哪、推给谁。`emit` 吞掉 sink 异常只记日志——观察者故障不该毁掉业务执行，这条兜底不能交给每个宿主自己写。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.engine import emit, event_scope, current_event_sink
+
+def my_node(config, state):
+    offset = emit("tool_started", {"tool": "search", "args": {"q": "退款政策"}})
+    return {"plan": ["查文档"]}
+
+sink = lambda event_type, payload, checkpoint=None: store.append(event_type, payload)
+engine.run(on_event=sink)          # 引擎在 run 期间建立作用域，节点里 emit 直接可用
+
+# 宿主自己跑循环（不经引擎）时，手工包一层
+with event_scope(sink):
+    emit("view", {"page": "settings"})
+```
+
+#### HTTP 用法
+
+```bash
+POST /agent/engine-events —— 真跑一张两节点图，节点里发两条业务事件；响应同时给出没有 sink 时的 -1、sink 抛异常「不中断执行」、执行结束后上下文已复位、以及手工 event_scope 也能发。
+```
+
+#### 输入
+
+无输入参数。
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `business_events` | `array` | 否 | 节点里发出来的业务事件（type 不在引擎 EVENT_TYPES 里的那些），按发送顺序 |
+| `offsets` | `array` | 否 | 每次 emit 的返回值。有 sink 时是 sink 给的 offset |
+| `no_sink_offset` | `integer` | 否 | 脱离作用域调用 emit 的返回值，恒为 -1（不报错、不丢弃业务） |
+| `sink_failure` | `object` | 否 | sink 抛异常那一次的结果：offset 为 -1，且后续节点照常执行（survived=true） |
+| `after_run_sink_is_none` | `boolean` | 否 | 执行结束后上下文是否已复位。false 说明作用域漏了出栈，会把 sink 泄给下一个请求。 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `NONE_RAISED` | emit 不向上抛异常 | sink 内部抛异常时只记 warning 日志并返回 -1，业务执行继续 |
+| `ENGINE_NODE_ERROR` | 节点自身抛出的异常仍然照常向上冒 | emit 的兜底只包住 sink 调用，节点里的业务错误不会被吞掉 |
+
+相关：`agentkit.trace-sink`、`agentkit.engine-async`
+
 <a id="agentkitrecall"></a>
 
 ### 检索式注入（按 query 捞原话）
@@ -685,59 +745,6 @@ done
 | `HTTP_403` | 没有 chat scope | 换成不带 chat scope 的 token 后点运行 |
 
 相关：`agentkit.replay`、`agentkit.compress`
-
-<a id="agentkit-business-events"></a>
-
-### 节点与工具发业务事件
-
-- 标识：`agentkit.engine.events.emit`
-- 状态：**可用**
-
-**是什么。** 执行期间把 sink 放进上下文，节点与工具调 `emit(event_type, payload)` 就能发事件，返回值是 sink 给的 offset（`-1` 表示没存储）。事件类型不限于引擎那 9 种——`tool_started` / `llm_call` / `view` 这类业务事件同样走这条通道，怎么存、怎么推由宿主的 sink 决定。
-
-**解决什么。** 引擎只发 run/node 级生命周期事件，业务事件（「正在调用哪个工具」「模型开始输出了」）没有出口。让业务代码自己持有 sink 又不现实：节点与工具的签名是业务定的，sink 要一路穿过所有调用层。放进上下文后，深层代码拿得到，签名一个都不用改。
-
-**不做什么。** 不校验事件类型（业务方想发什么类型就发什么）；不做去重与顺序保证（那是存储层的事）；`emit` 吞掉 sink 异常只记日志——观察者故障不该毁掉业务执行，这条兜底不能交给每个宿主自己写。
-
-#### SDK 用法
-
-```python
-from apexpilot.agentkit.engine.events import current_event_sink, emit, event_scope
-
-def my_node(config, state):
-    emit("tool_started", {"tool": "search", "args": {"q": "x"}})
-    return {"done": True}
-
-# 引擎 run() 期间不需要额外做什么，上下文里已经有 sink：
-engine.run(on_event=my_sink)
-
-# 宿主自己跑循环（不经引擎）时手工包一层：
-with event_scope(my_sink):
-    emit("custom.event", {"n": 1})
-```
-
-#### 输入
-
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `event_type` | `string` | 是 | 事件类型。引擎自身的类型见 `EVENT_TYPES`，业务自定义类型不受限制<br>例：`tool_started` |
-| `payload` | `object` | 是 | 事件内容（`Mapping`），接收方不保证可修改<br>例：`{"tool": "search"}` |
-| `checkpoint` | `object \| null` | 否 | 非空时表示这条事件应与一个状态快照原子落库<br>例：`{"stack": [], "state": {}}` |
-
-#### 输出
-
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| 返回值 | `integer` | 是 | 该事件在存储里的 offset；`-1` 表示没有 sink 或 sink 处理失败 |
-
-#### 错误
-
-| 场景 | 行为 | 怎么复现 |
-|---|---|---|
-| 不在执行上下文里（没有 sink） | 返回 `-1`，不抛 | `emit(...)` 直接调，不包 `event_scope` |
-| sink 自己抛异常 | 记警告日志后返回 `-1`，**业务继续执行** | 跑 tests/test_engine_business_events.py 的 `test_sink_failure_does_not_break_execution` |
-
-相关：`agentkit.stream`、`agentkit.trace_sink`
 
 <a id="agentkitstream"></a>
 

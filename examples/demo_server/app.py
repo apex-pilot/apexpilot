@@ -70,12 +70,16 @@ from apexpilot.agentkit.context import (
     Priority as CtxPriority,
 )
 from apexpilot.agentkit.engine import (
+    EVENT_TYPES,
     Engine,
     MemoryRunControlStore,
     NodeInterrupt,
     NodeRegistry,
     RouterRegistry,
     check_cancelled,
+    current_event_sink,
+    emit,
+    event_scope,
 )
 from apexpilot.agentkit.mcp import MCPClient, OAuthClient, OAuthError, OAuthToken, StdioTransport
 from apexpilot.agentkit.message import Message, Role, ToolCall
@@ -2503,6 +2507,95 @@ def build(
             }
         )
 
+    def agent_engine_events(request: Request) -> Response:
+        """真跑一张两节点图，节点里 ``emit`` 业务事件，并逐条证明 emit 的语义。
+
+        为什么一次要给足四个结论：「有 sink 时能发」是最容易验的一条，真正会踩的是
+        另外三件——没有 sink 时是 -1 还是报错、sink 自己抛异常会不会连累业务、
+        执行结束后上下文有没有复位。这三件都不报错，只表现为「事件时有时无」
+        和「下一个请求收到上一个请求的事件」。
+        """
+        received: list[tuple[str, Mapping[str, Any]]] = []
+
+        def sink(event_type: str, payload: Mapping[str, Any], checkpoint: Any = None) -> int:
+            received.append((event_type, dict(payload)))
+            return len(received)
+
+        offsets: list[int] = []
+
+        def plan_node(config: Any, state: Any) -> dict[str, Any]:
+            offsets.append(
+                emit("tool_started", {"tool": "search_docs", "args": {"q": "退款政策"}})
+            )
+            return {"plan": ["查文档"]}
+
+        def write_node(config: Any, state: Any) -> dict[str, Any]:
+            offsets.append(emit("llm_call", {"model": "demo-model", "tokens": 42}))
+            return {"draft": "退款政策摘要"}
+
+        registry = NodeRegistry(app_id="demo.events")
+        registry.register(NodeDecl(type="plan", versions=(1,)), plan_node)
+        registry.register(NodeDecl(type="write", versions=(1,)), write_node)
+        graph = GraphSpec(
+            id="demo-events",
+            nodes=(
+                NodeSpec(id="plan", type="plan"),
+                NodeSpec(id="write", type="write"),
+            ),
+            edges=(EdgeSpec(source="plan", target="write", router=None),),
+            entry="plan",
+        )
+        run_id = f"events-{uuid.uuid4().hex[:8]}"
+        result = Engine(graph, registry, RouterRegistry()).run(run_id=run_id, on_event=sink)
+
+        # 没有 sink：返回 -1 而不是抛错；业务不受影响（没人听，所以只是没人听）
+        no_sink_offset = emit("tool_started", {"tool": "nobody_listens"})
+
+        # sink 自己炸了：只该影响事件通道，不该影响业务
+        def explosive(event_type: str, payload: Mapping[str, Any], checkpoint: Any = None) -> int:
+            raise RuntimeError("演示：观察者故障")
+
+        with event_scope(explosive):
+            boom_offset = emit("tool_started", {"tool": "boom"})
+        # 同一张图在「观察者故障」之后照常跑完第二轮
+        second = Engine(graph, registry, RouterRegistry()).run(run_id=f"{run_id}-2")
+
+        # 执行结束后上下文必须复位，否则 sink 会泄给下一个请求
+        after_run_sink_is_none = current_event_sink() is None
+
+        # 宿主自己跑循环（不经引擎）：手工包一层，节点与工具同样能发
+        manual: list[str] = []
+
+        def manual_sink(event_type: str, payload: Mapping[str, Any], checkpoint: Any = None) -> int:
+            manual.append(event_type)
+            return len(manual)
+
+        with event_scope(manual_sink):
+            emit("view", {"page": "settings"})
+
+        engine_types = set(EVENT_TYPES)
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "run_id": run_id,
+                "status": result.status,
+                "engine_events": [t for t, _ in received if t in engine_types],
+                "business_events": [
+                    {"type": t, "payload": p} for t, p in received if t not in engine_types
+                ],
+                "offsets": offsets,
+                "no_sink_offset": no_sink_offset,
+                "sink_failure": {
+                    "offset": boom_offset,
+                    "survived": second.status == "completed",
+                    "error": "RuntimeError: 演示：观察者故障",
+                },
+                "after_run_sink_is_none": after_run_sink_is_none,
+                "manual_scope_types": manual,
+                "note": "emit 与引擎内部 _emit 同一条兜底：sink 故障只记日志、返回 -1",
+            }
+        )
+
     async def mcp_oauth(request: Request) -> Response:
         """真跑 PKCE 流程与令牌刷新；**只有 token 端点那一跳**被注入的 transport 顶替。
 
@@ -4214,6 +4307,8 @@ def build(
     router.post("/knowledge/hybrid", knowledge_hybrid)
     router.post("/memory/ttl", memory_ttl)
     router.post("/agent/trace-sink", agent_trace_sink)
+    # 引擎执行期发业务事件：节点里 emit，宿主 sink 收；含无 sink / sink 故障 / 作用域复位
+    router.post("/agent/engine-events", agent_engine_events)
     router.post("/mcp/oauth", mcp_oauth)
     # 插件：列表（已装 + 示例）+ 真实装配（预检 + 回滚）
     router.get("/plugins", plugins_list)

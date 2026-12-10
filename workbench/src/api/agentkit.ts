@@ -270,6 +270,31 @@ export interface TraceSinkResult {
   note: string
 }
 
+/** 一次执行里发出来的业务事件。`type` 不在引擎的 9 种生命周期事件里。 */
+export interface BusinessEventDto {
+  type: string
+  payload: Record<string, unknown>
+}
+
+export interface EngineEventsReport {
+  run_id: string
+  /** 引擎自己发的生命周期事件（run_start / node_start / node_end / run_end） */
+  engine_events: string[]
+  /** 节点里 emit 的业务事件，按发送顺序 */
+  business_events: BusinessEventDto[]
+  /** 每次 emit 的返回值（sink 给的 offset） */
+  offsets: number[]
+  /** 脱离作用域调用 emit 的返回值，恒为 -1 */
+  no_sink_offset: number
+  /** sink 抛异常那一次：offset 为 -1，且后续节点照常跑完 */
+  sink_failure: { offset: number; survived: boolean; error: string }
+  /** 执行结束后上下文是否已复位。false 意味着 sink 会泄给下一个请求 */
+  after_run_sink_is_none: boolean
+  /** 宿主手工 event_scope 包出来的事件类型 */
+  manual_scope_types: string[]
+  note: string
+}
+
 export const agentkitApi = {
   /** 真跑一次 `compress_history`。同样的输入连点两次，第二次会命中缓存。 */
   compress(options: CompressOptions = {}) {
@@ -376,6 +401,21 @@ export const agentkitApi = {
    */
   traceSink() {
     return demoCall<TraceSinkResult>('/agent/trace-sink', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: '{}',
+    })
+  },
+
+  /**
+   * 真跑一张两节点图，节点里 `emit` 业务事件，宿主 sink 收。
+   *
+   * 面板上要看四个数字，缺一个这次演示就不完整：`offsets`（sink 真收到了）、
+   * `no_sink_offset`（没 sink 时是 -1 而不是报错）、`sink_failure.survived`
+   * （观察者故障不毁业务）、`after_run_sink_is_none`（作用域收干净了）。
+   */
+  engineEvents() {
+    return demoCall<EngineEventsReport>('/agent/engine-events', {
       method: 'POST',
       headers: JSON_HEADERS,
       body: '{}',
