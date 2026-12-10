@@ -4,7 +4,7 @@ module: agentkit
 status: stable
 
 description:
-  what: `run(runtime={...})` 把「这次运行才成立的外部依赖」（数据库连接、模型客户端、会话对象、取消句柄）放进上下文，节点用 `runtime_get(key, default)` 取；缺省返回 `None` 而不是抛错。它**不进 state、不进检查点**，恢复时要重新传。
+  what: 参数 run(runtime={...}) 把「这次运行才成立的外部依赖」（数据库连接、模型客户端、会话对象、取消句柄）放进上下文，节点用 `runtime_get(key, default)` 取；缺省返回 `None` 而不是抛错。它**不进 state、不进检查点**，恢复时要重新传。
   why: 三层的东西必须分开：state 每次运行给、要过检查点；`NodeSpec.config` 构造期定型、每次运行都一样；runtime 每次运行不同、且多半不可序列化。把连接对象塞进 state，第一次落检查点就会失败；即便能序列化，恢复出来的也是**上一条进程**的连接。放进上下文则不必改任何节点签名。
   notDoing: 不做依赖注入容器（取值由节点自己做，SDK 只提供读写）；不校验 key 是否存在（缺省即 None，节点自己决定缺了怎么办）；不参与检查点序列化与恢复（恢复时必须由调用方重新传）。
 
@@ -39,7 +39,7 @@ outputs:
 errors:
   - code: NONE_RAISED
     message: 取不到的 runtime 键不报错
-    trigger: `runtime_get("nope")` 返回 None——由节点决定缺了怎么办，SDK 不替它抛
+    trigger: 调 runtime_get("nope") 返回 None——由节点决定缺了怎么办，SDK 不替它抛
   - code: ENGINE_CHECKPOINT_ERROR
     message: 把不可序列化对象放进 state 时落检查点失败
     trigger: 这是 runtime 存在的理由：连接对象进 state 会在第一次落检查点时报错

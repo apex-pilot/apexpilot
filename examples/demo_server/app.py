@@ -118,7 +118,8 @@ from apexpilot.agentkit.sandbox import (
     SandboxRegistry,
 )
 from apexpilot.agentkit.structured import ResponseFormat, StructuredRunner
-from apexpilot.agentkit.tool import register_tools, tool, validate_arguments
+from apexpilot.agentkit.tiering import AlwaysOnPolicy, apply_tiers, strip_internal
+from apexpilot.agentkit.tool import ToolSpec, register_tools, tool, validate_arguments
 from apexpilot.gateway.a2a import (
     A2ARole,
     A2AServer,
@@ -2861,6 +2862,271 @@ def build(
             }
         )
 
+    def agent_tool_tiering(request: Request) -> Response:
+        """真跑 ``apply_tiers``：工具清单从「全量 schema」变成「常驻完整 + 延迟空壳」。
+
+        为什么值得单独做个面板：分层省的是**每一轮**都重发的 ``input_schema``。
+        它不改变行为、也不报错，只表现为「账单变便宜了」或者「模型忽然开始查工具
+        定义」——两种都不容易和分层这件事挂上钩。这里把三件事一次摆出来：
+        谁被降级了、清单小了百分之几、以及把上一次的输出再传一遍会不会变形。
+        """
+        @tool(id="builtin.read_file", description="读文件内容。支持指定编码与行号区间，返回原文与行数。")
+        def read_file(path: str, encoding: str = "utf-8", start: int = 0, end: int = -1) -> str:
+            return ""
+
+        @tool(id="builtin.write_file", description="写文件。支持追加、指定编码与原子替换。")
+        def write_file(path: str, content: str, append: bool = False, encoding: str = "utf-8") -> str:
+            return ""
+
+        @tool(id="docs.search", description="在知识库里检索。BM25 与向量两路召回，可指定 top_k 与最小分数。")
+        def search(query: str, top_k: int = 5, min_score: float = 0.0) -> str:
+            return ""
+
+        @tool(id="billing.refund", description="发起退款。需要订单号、金额与原因，会走审批。")
+        def refund(order_id: str, amount: float, reason: str, notify: bool = True) -> str:
+            return ""
+
+        @tool(id="crm.upsert_contact", description="新建或更新客户联系人。字段较多，包含来源与标签。")
+        def upsert_contact(email: str, name: str, phone: str = "", source: str = "manual", tag: str = "") -> str:
+            return ""
+
+        @tool(id="ops.restart", description="重启一个服务实例。危险动作，需审批与审计。")
+        def restart(service: str, reason: str, dry_run: bool = True) -> str:
+            return ""
+
+        specs = [read_file, write_file, search, refund, upsert_contact, restart]
+        policy = AlwaysOnPolicy(always_on=frozenset({"builtin.read_file", "builtin.write_file"}))
+
+        full = [spec.schema() for spec in specs]
+        tiered, deferred = apply_tiers(specs, policy=policy)
+        clean = strip_internal(tiered)
+        # 幂等：把上一次的输出再喂回去，结果应当逐字相同
+        again, _ = apply_tiers(list(tiered), policy=policy)
+        idempotent = json.dumps(strip_internal(again), ensure_ascii=False) == json.dumps(
+            clean, ensure_ascii=False
+        )
+        # 激活：被检索过的工具升级回完整 schema
+        activated, _ = apply_tiers(specs, policy=policy, activated=["docs.search"])
+        activated_desc = next(
+            item["description"] for item in strip_internal(activated) if item["name"] == "docs__search"
+        )
+
+        before = len(json.dumps(full, ensure_ascii=False))
+        after = len(json.dumps(clean, ensure_ascii=False))
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "tools": [
+                    {
+                        "name": item["name"],
+                        "deferred": bool(item.get("_deferred")),
+                        "has_full_schema": bool((item.get("parameters") or {}).get("properties")),
+                        "description": item["description"],
+                    }
+                    for item in tiered
+                ],
+                "deferred_names": deferred,
+                "resident_count": len(tiered) - len(deferred),
+                "deferred_count": len(deferred),
+                "payload_chars": {"before": before, "after": after},
+                "saved_pct": round((1 - after / before) * 100, 1) if before else 0.0,
+                "idempotent": idempotent,
+                "activated_description": activated_desc,
+                "note": "延迟工具不从 tools 数组里消失，只把 input_schema 换成空壳——名字还在，参数不占体积",
+            }
+        )
+
+    async def agent_tool_from_schema(request: Request) -> Response:
+        """手写 Schema 的工具怎么接进来——以及为什么没法靠函数签名推导。
+
+        两种「推导不出来」是不同症状，面板要分开给：
+
+        - 注解是裸 ``dict``：构造期直接 ``UnsupportedTypeError``；
+        - 注解是 ``dict[str, Any]``：schema 里只有 ``params`` 一个字段，
+          模型看不到 ``path`` / ``overwrite``——不报错，但工具等于白给。
+        """
+        async def handler(params: dict) -> dict[str, Any]:
+            return {"ok": True, "got": params}
+
+        async def handler_typed(params: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True, "got": params}
+
+        try:
+            ToolSpec.from_function(handler, id="legacy.handler", description="手写注册表里的工具")
+            bare_error = None
+        except Exception as exc:  # noqa: BLE001 - 演示要如实转出这个错误
+            bare_error = f"{type(exc).__name__}: {exc}"
+
+        inferred = ToolSpec.from_function(
+            handler_typed, id="legacy.handler", description="手写注册表里的工具"
+        )
+        explicit = ToolSpec.from_schema(
+            handler,
+            id="legacy.handler",
+            description="手写注册表里的工具",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "目标路径"},
+                    "overwrite": {"type": "boolean", "description": "覆盖已有文件"},
+                },
+                "required": ["path"],
+            },
+        )
+
+        ok_result = await explicit.ainvoke({"path": "a.py"})
+        bad_result = await explicit.ainvoke({"overwrite": True})
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "from_function_bare_dict": {"raised": bare_error},
+                "from_function_typed_dict": {
+                    "parameters": dict(inferred.parameters),
+                    "visible_fields": sorted(
+                        (inferred.parameters.get("properties") or {}).keys()
+                    ),
+                },
+                "from_schema": {
+                    "parameters": dict(explicit.parameters),
+                    "visible_fields": sorted(
+                        (explicit.parameters.get("properties") or {}).keys()
+                    ),
+                },
+                "invoke": {
+                    "ok": {"ok": ok_result.ok, "value": ok_result.value},
+                    "bad_args": {"ok": bad_result.ok, "error": bad_result.error},
+                },
+                "proxied": {
+                    "callable": callable(explicit),
+                    "name": explicit.__name__,
+                    "id": explicit.id,
+                    "has_unknown_attr": hasattr(explicit, "nope_not_a_thing"),
+                },
+                "note": "from_schema 用宿主已有的 JSON Schema 构造，handler 只收一个 params dict 也不必改写签名",
+            }
+        )
+
+    async def agent_tool_incremental(request: Request) -> Response:
+        """真跑一次 SSE：工具参数刚能解析就单独产出一片，不等整个响应写完。
+
+        对大参数工具（``write_file`` 这种），「等流结束再执行」和「参数一完整就执行」
+        的感知延迟差一秒以上。演示用注入的 transport 造一段分片流，并记录每个工具
+        调用是在**第几个 SSE 事件之后**到达到调用方的。
+        """
+        state: dict[str, int] = {"sent": 0}
+
+        def fake_transport(body: Mapping[str, Any]) -> Any:
+            # 被顶替的只有网络那一跳：SSE 事件的解析、分片拼接、产出时机全走真逻辑
+            script: list[dict[str, Any]] = [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_a",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": '{"path": "a',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"delta": {"content": "准备写文件"}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "function": {"arguments": '.py", "content": "'},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "function": {"arguments": 'print(1)"}'}}
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 1,
+                                        "id": "call_b",
+                                        "function": {
+                                            "name": "run_tests",
+                                            "arguments": '{"suite": "unit"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+                },
+            ]
+            for item in script:
+                state["sent"] += 1
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        provider = OpenAICompatibleProvider(
+            api_key="sk-demo",
+            model="demo-model",
+            transport=fake_transport,
+        )
+        arrivals: list[dict[str, Any]] = []
+        texts: list[str] = []
+        async for chunk in provider.astream([Message.user("写个文件再跑测试")]):
+            for call in chunk.delta_tool_calls:
+                arrivals.append(
+                    {
+                        "name": call.name,
+                        "arguments": dict(call.arguments),
+                        "arrived_after_event": state["sent"],
+                    }
+                )
+            if chunk.delta_text:
+                texts.append(chunk.delta_text)
+
+        _record(meter, request, ok=True)
+        return Response.json(
+            {
+                "events_total": state["sent"],
+                "tool_calls": arrivals,
+                "text": "".join(texts),
+                "early": {
+                    "first_arrived_after_event": arrivals[0]["arrived_after_event"]
+                    if arrivals
+                    else None,
+                    "before_stream_end": bool(arrivals)
+                    and arrivals[0]["arrived_after_event"] < state["sent"],
+                },
+                "note": "判据是真能 json.loads：半截参数解析必然失败，所以不必自己数括号",
+            }
+        )
+
     async def mcp_oauth(request: Request) -> Response:
         """真跑 PKCE 流程与令牌刷新；**只有 token 端点那一跳**被注入的 transport 顶替。
 
@@ -4580,6 +4846,12 @@ def build(
     router.post("/agent/engine-runtime", agent_engine_runtime)
     # 异步检查点存储：node_checkpoints 决定写不写；同步 store 构造期被拒
     router.post("/agent/engine-checkpoint", agent_engine_checkpoint)
+    # 工具分层下发：常驻完整 schema / 延迟空壳，含激活与幂等
+    router.post("/agent/tool-tiering", agent_tool_tiering)
+    # 手写 Schema 工具：from_function 推不出来的两种症状 + from_schema 接进来
+    router.post("/agent/tool-from-schema", agent_tool_from_schema)
+    # 工具参数一凑齐就产出：真解析 SSE 分片，记录产出时点
+    router.post("/agent/tool-incremental", agent_tool_incremental)
     router.post("/mcp/oauth", mcp_oauth)
     # 插件：列表（已装 + 示例）+ 真实装配（预检 + 回滚）
     router.get("/plugins", plugins_list)

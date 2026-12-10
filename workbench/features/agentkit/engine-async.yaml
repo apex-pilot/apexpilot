@@ -4,7 +4,7 @@ module: agentkit
 status: stable
 
 description:
-  what: `AsyncEngine.arun()` 是 `Engine.run()` 的协程版：节点以 `await` 调用，`async def` 与普通函数都能注册（先看返回值是否 awaitable，再决定 await 不 await）。同步引擎跑同一个 `async def` 节点**不报错**——它拿到的是一个协程对象，当成状态更新继续往下走，最终算出一个错答案，唯一的信号是一条 `RuntimeWarning: coroutine ... was never awaited`。
+  what: 接口 AsyncEngine.arun() 是 Engine.run() 的协程版：节点以 `await` 调用，`async def` 与普通函数都能注册（先看返回值是否 awaitable，再决定 await 不 await）。同步引擎跑同一个 `async def` 节点**不报错**——它拿到的是一个协程对象，当成状态更新继续往下走，最终算出一个错答案，唯一的信号是一条 `RuntimeWarning`（coroutine ... was never awaited）。
   why: 异步宿主的节点要 `await` 数据库、`await` 模型。把它塞进同步引擎不会失败得很响，而是静默算错——这类故障最难查：状态是 `done`、没有异常、只有一条容易被日志淹掉的 RuntimeWarning。所以「异步节点必须交给异步引擎」要能一次点出来，而不是靠人记住。
   notDoing: 不做 `asyncio.run` 之外的事件循环管理（宿主决定跑在哪个 loop）；不把同步节点改造成异步（同步节点在 AsyncEngine 里直接调用，不额外包一层线程）；不做并发调度策略（那是图分支的事）。
 
@@ -45,7 +45,7 @@ errors:
     trigger: 异步节点内部 `raise` 与同步节点一致处理（await 不改变错误语义）
   - code: COROUTINE_NEVER_AWAITED
     message: 同步引擎不会报这个错，只发 RuntimeWarning
-    trigger: `async def` 节点交给 `Engine.run()`；状态照常变 done，结果已错
+    trigger: 把 async def 节点交给 Engine.run()；状态照常变 done，结果已错
 
 tester:
   type: form

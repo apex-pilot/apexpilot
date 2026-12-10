@@ -1,0 +1,67 @@
+feature: agentkit.tool-from-schema
+title: 手写 Schema 的工具接入
+module: agentkit
+status: stable
+
+description:
+  what: 宿主已有的工具常是「schema 手写在注册表里、handler 只收一个 params dict」。`ToolSpec.from_schema(fn, id=, parameters=, pass_params=True)` 让它们直接接进来，不必改写签名。对照的是 `from_function` 从类型注解推导：注解是裸 dict 时构造期报 `UnsupportedTypeError`，是 `dict[str, Any]` 时 schema 里只有 params 一个字段、模型看不到真正的参数。
+  why: 两种失败方式都不体面：一种在启动时直接报错（还算好），另一种**不报错但工具等于白给**——模型看到「传一个对象」，只能瞎猜字段名。把两条路并排展示，才能让人相信「接不进来」不是用法问题。
+  notDoing: 不校验宿主给的 Schema 语义（只要求是含 type/properties 的对象，合法的 JSON Schema 由宿主负责）；不做签名改写（handler 保持原样，调用器在构造期选定）；不隐式做参数类型转换（`ainvoke` 严格按 Schema 校验，`spec(...)` 直接调用不校验）。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit.tool import ToolSpec
+
+    async def handler(params: dict) -> dict:
+        return {"ok": True, "got": params}
+
+    spec = ToolSpec.from_schema(
+        handler,
+        id="legacy.handler",
+        description="手写注册表里的工具",
+        parameters={
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "overwrite": {"type": "boolean"}},
+            "required": ["path"],
+        },
+    )
+    await spec.ainvoke({"path": "a.py"})   # 走 Schema 校验，失败返回 ToolResult(ok=False)
+    spec({"path": "a.py"})                # 直接调底层函数，不校验
+
+  http: |
+    POST /agent/tool-from-schema —— 一次给齐三种情形：裸 dict 注解报什么错、dict[str, Any] 推出来的 schema 长什么样、from_schema 接进来后字段是否完整，以及 `ainvoke` 对缺必填字段的拒绝文本。
+
+inputs: []
+
+outputs:
+  - name: from_function_bare_dict
+    type: object
+    description: 裸 dict 注解时 from_function 抛出的错误类型与原文
+  - name: from_function_typed_dict
+    type: object
+    description: dict[str, Any] 注解推出来的 parameters 与「模型能看到的字段」——只有 params 一个
+  - name: from_schema
+    type: object
+    description: from_schema 接进来后的完整 parameters 与可见字段（overwrite / path）
+  - name: invoke
+    type: object
+    description: 正常参数走 ainvoke 的返回值；缺必填字段时返回 ok=false 与错误文本
+  - name: proxied
+    type: object
+    description: 元信息代理：callable(spec)、spec.__name__、spec.id，以及未知属性仍然抛 AttributeError
+
+errors:
+  - code: UNSUPPORTED_TYPE
+    message: 参数注解不支持生成 JSON Schema
+    trigger: from_function 收到裸 dict（缺 key 类型）时在构造期报错
+  - code: TOOL_ARGUMENT_INVALID
+    message: 工具参数校验失败
+    trigger: ainvoke 缺必填字段或类型不对；错误按字段列出，不抛异常而是返回 ok=false
+
+tester:
+  type: form
+  preset: agentkit.tool-from-schema
+
+related:
+  - agentkit.tool-schema
+  - agentkit.tool-tiering

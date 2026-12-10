@@ -3582,6 +3582,326 @@ export const TESTER_REGISTRY: Record<string, TesterHandler> = {
     },
   },
 
+  'agentkit.engine-async': {
+    label: '异步节点与 AsyncEngine',
+    apiModule: 'src/api/agentkit.ts · agentkitApi.engineAsync',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      emit({
+        at: now(),
+        label: 'agentkitApi.engineAsync()',
+        detail: '同一张图、同一个 async def 节点：AsyncEngine 跑一遍，同步 Engine 再跑一遍',
+      })
+      try {
+        const data = await agentkitApi.engineAsync()
+        const awaited = data.async.awaited_s[0] ?? 0
+        emit({
+          at: now(),
+          label: 'AsyncEngine',
+          detail: `status=${data.async.status} · 答案=${data.async.state.answer} · 节点里 await 了 ${awaited}s`,
+        })
+        emit({
+          at: now(),
+          label: '同步 Engine（同一张图）',
+          detail: `status=${data.sync.status} · 答案=${data.sync.state.answer} · 算错了=${data.sync.silently_wrong}`,
+        })
+        emit({
+          at: now(),
+          label: '唯一的信号',
+          detail: data.sync.warnings.length ? data.sync.warnings.join(' / ') : '（这次没捕获到警告，但结果已经不同）',
+          data: data.sync.warnings,
+        })
+        // 两条结论：异步那轮真的 await 过；同步那轮不报错但结果不同
+        const ok = awaited >= 0.05 && data.sync.silently_wrong
+        return {
+          ok,
+          durationMs: performance.now() - started,
+          data,
+          error: ok ? undefined : '要么没真 await，要么同步引擎这次算对了——两样都不该发生',
+          errorCode: ok ? undefined : 'async_engine_contract',
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
+  'agentkit.engine-runtime': {
+    label: '运行时上下文',
+    apiModule: 'src/api/agentkit.ts · agentkitApi.engineRuntime',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      emit({
+        at: now(),
+        label: 'agentkitApi.engineRuntime()',
+        detail: '同一张图跑两遍：带 runtime 与不带 runtime；再看检查点里的键',
+      })
+      try {
+        const data = await agentkitApi.engineRuntime()
+        emit({
+          at: now(),
+          label: '带 runtime',
+          detail: `db_present=${data.with_runtime.state.db_present} · 节点真查了 ${JSON.stringify(data.with_runtime.db_queries)}`,
+        })
+        emit({
+          at: now(),
+          label: '不带 runtime',
+          detail: `db_present=${data.without_runtime.state.db_present} · 缺省是 None 而不是抛错`,
+        })
+        emit({
+          at: now(),
+          label: '检查点里的键',
+          detail: `versions=${data.checkpoint.versions.join(',')} · state 键=${data.checkpoint.state_keys.join(', ')} · runtime 键=${data.checkpoint.runtime_keys_present.length ? data.checkpoint.runtime_keys_present.join(',') : '（无，正确）'}`,
+        })
+        // 两条结论：带 runtime 时真用了依赖；runtime 的键不在检查点里
+        const ok =
+          data.with_runtime.state.db_present === true &&
+          data.with_runtime.db_queries.length > 0 &&
+          data.without_runtime.state.db_present === false &&
+          data.checkpoint.runtime_keys_present.length === 0
+        return {
+          ok,
+          durationMs: performance.now() - started,
+          data,
+          error: ok ? undefined : 'runtime 没取到、或它的键进了检查点——两种都说明分层错了',
+          errorCode: ok ? undefined : 'runtime_scope',
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
+  'agentkit.engine-checkpoint': {
+    label: '异步检查点存储',
+    apiModule: 'src/api/agentkit.ts · agentkitApi.engineCheckpoint',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      emit({
+        at: now(),
+        label: 'agentkitApi.engineCheckpoint()',
+        detail: 'AsyncEngine + 异步 store：开着 node_checkpoints 跑一遍、关掉再跑一遍，最后传同步 store',
+      })
+      try {
+        const data = await agentkitApi.engineCheckpoint()
+        emit({
+          at: now(),
+          label: '写节点检查点',
+          detail: `versions=${data.store.versions.join(', ')} · latest=${data.store.latest_version} · 表=${data.store.table}`,
+        })
+        emit({
+          at: now(),
+          label: '不写节点检查点',
+          detail: `versions=${data.node_checkpoints_off.versions.length ? data.node_checkpoints_off.versions.join(', ') : '（空，默认不写）'}`,
+        })
+        emit({
+          at: now(),
+          label: '同步 store 传进 AsyncEngine',
+          detail: data.sync_store_rejected ?? '没拦住——这是个缺陷',
+        })
+        // 三条结论：开了就按节点写、关了一个不写、同步 store 构造期被拒
+        const ok =
+          data.store.versions.length >= 1 &&
+          data.node_checkpoints_off.versions.length === 0 &&
+          data.sync_store_rejected !== null
+        return {
+          ok,
+          durationMs: performance.now() - started,
+          data,
+          error: ok ? undefined : '版本记录或构造期拒绝不符合预期',
+          errorCode: ok ? undefined : 'async_ckpt_contract',
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
+  'agentkit.tool-tiering': {
+    label: '工具分层下发',
+    apiModule: 'src/api/agentkit.ts · agentkitApi.toolTiering',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      emit({
+        at: now(),
+        label: 'agentkitApi.toolTiering()',
+        detail: '六个真工具、两个常驻：看谁被降级、省了多少、再传一遍是否变形',
+      })
+      try {
+        const data = await agentkitApi.toolTiering()
+        emit({
+          at: now(),
+          label: '分层结果',
+          detail: `常驻 ${data.resident_count} / 降级 ${data.deferred_count}：${data.deferred_names.join(', ')}`,
+          data: data.tools,
+        })
+        emit({
+          at: now(),
+          label: '体积',
+          detail: `${data.payload_chars.before} → ${data.payload_chars.after} 字符（省 ${data.saved_pct}%）· 幂等=${data.idempotent}`,
+        })
+        emit({
+          at: now(),
+          label: '激活后描述',
+          detail: data.activated_description,
+        })
+        // 三条结论：真的降级了、省了体积、再传一遍不变形
+        const ok =
+          data.deferred_count > 0 &&
+          data.payload_chars.after < data.payload_chars.before &&
+          data.idempotent &&
+          !data.activated_description.includes('需先查参数')
+        return {
+          ok,
+          durationMs: performance.now() - started,
+          data,
+          error: ok ? undefined : '分层没生效、或再传一遍变形了——两种都说明分层不可靠',
+          errorCode: ok ? undefined : 'tiering_contract',
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
+  'agentkit.tool-from-schema': {
+    label: '手写 Schema 工具',
+    apiModule: 'src/api/agentkit.ts · agentkitApi.toolFromSchema',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      emit({
+        at: now(),
+        label: 'agentkitApi.toolFromSchema()',
+        detail: '裸 dict / dict[str,Any] / from_schema 三种情形并排',
+      })
+      try {
+        const data = await agentkitApi.toolFromSchema()
+        emit({
+          at: now(),
+          label: '裸 dict 注解',
+          detail: data.from_function_bare_dict.raised ?? '没报错——这是个缺陷',
+        })
+        emit({
+          at: now(),
+          label: 'dict[str,Any] 推出来',
+          detail: `模型只能看到字段：${data.from_function_typed_dict.visible_fields.join(', ') || '（无）'}`,
+        })
+        emit({
+          at: now(),
+          label: 'from_schema 接进来',
+          detail: `模型看到字段：${data.from_schema.visible_fields.join(', ')}`,
+        })
+        emit({
+          at: now(),
+          label: 'ainvoke 拒绝缺必填',
+          detail: data.invoke.bad_args.error ?? '没拦住——这是个缺陷',
+        })
+        // 三条：裸 dict 构造期报错、dict[str,Any] 看不到真字段、from_schema 字段完整
+        const ok =
+          data.from_function_bare_dict.raised !== null &&
+          data.from_function_typed_dict.visible_fields.length <= 1 &&
+          data.from_schema.visible_fields.length > 1 &&
+          data.invoke.bad_args.ok === false
+        return {
+          ok,
+          durationMs: performance.now() - started,
+          data,
+          error: ok ? undefined : '三种情形没有并排成立——看上面每一行说的是哪一种',
+          errorCode: ok ? undefined : 'tool_schema_contract',
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
+  'agentkit.tool-incremental': {
+    label: '工具参数凑齐即产出',
+    apiModule: 'src/api/agentkit.ts · agentkitApi.toolIncremental',
+    hitsBackend: true,
+    async run(_input, emit) {
+      const started = performance.now()
+      emit({
+        at: now(),
+        label: 'agentkitApi.toolIncremental()',
+        detail: '真解析 SSE 分片流：第一个工具的参数分三片拼起来',
+      })
+      try {
+        const data = await agentkitApi.toolIncremental()
+        for (const call of data.tool_calls) {
+          emit({
+            at: now(),
+            label: `工具 ${call.name} 到达`,
+            detail: `第 ${call.arrived_after_event} 个事件之后 · 参数 ${JSON.stringify(call.arguments)}`,
+          })
+        }
+        emit({
+          at: now(),
+          label: '产出时点',
+          detail: `首个调用在第 ${data.early.first_arrived_after_event} 个事件后到达，全流共 ${data.events_total} 个 · 流结束前就产出=${data.early.before_stream_end}`,
+        })
+        // 两条结论：两个调用都解析出来了、第一个没等流结束
+        const ok = data.tool_calls.length === 2 && data.early.before_stream_end
+        return {
+          ok,
+          durationMs: performance.now() - started,
+          data,
+          error: ok ? undefined : '要么调用没解析出来，要么等到流结束才给——后者就失去增量执行的意义',
+          errorCode: ok ? undefined : 'incremental_tools_contract',
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        emit({ at: now(), label: '调用失败', detail: message })
+        return {
+          ok: false,
+          durationMs: performance.now() - started,
+          error: message,
+          errorCode: extractErrorCode(error),
+        }
+      }
+    },
+  },
+
   'mcp.oauth': {
     label: 'PKCE + 令牌刷新',
     apiModule: 'src/api/mcp.ts · mcpApi.oauth',

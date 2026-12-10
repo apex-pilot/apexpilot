@@ -626,6 +626,18 @@ export const EXTRA = [
     feature: 'agentkit.engine-events',
     reason: '§9 之外补登记：引擎执行期业务事件出口（emit / event_scope），此前只在 engine/events.py 内部、没有对外说明；面板真跑两节点图并验无 sink / sink 故障 / 作用域复位',
   },
+  {
+    feature: 'agentkit.engine-async',
+    reason: '§9 之外补登记：AsyncEngine 与「同步引擎跑 async 节点会静默算错」这条对照，server 侧换引擎的前置能力，此前只有测试没有对外说明',
+  },
+  {
+    feature: 'agentkit.engine-runtime',
+    reason: '§9 之外补登记：运行时上下文（每次运行的外部依赖，不进检查点），换 Engine 三项前置之一；面板对比带/不带 runtime 与检查点里的键',
+  },
+  {
+    feature: 'agentkit.engine-checkpoint-async',
+    reason: '§9 之外补登记：异步检查点存储与「构造期拒绝同步 store」，异步宿主（SQLAlchemy async）必需；面板真跑内存异步 store',
+  },
 ]
 
 const STATUS_OF_USABLE = new Set(['stable', 'beta', 'wip'])

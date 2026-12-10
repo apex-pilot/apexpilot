@@ -2,14 +2,17 @@
 
 # agentkit
 
-共 11 项：可用 11。
+共 14 项：可用 14。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
 | [单 Agent 运行](#agentkitagent-run) | 可用 | 给定角色设定、模型与工具集，跑一轮 ReAct 循环：问模型 → 执行工具 → 回填结果 → 再问，直到模型给出不含工具调用的答复，或撞上 `max_steps` 预算。轨迹里每一步都可观察（`model_start` / `tool_call` / `tool_result` / `text_delta` / `step_end` / `final`）。 |
 | [人工审批与检查点中断恢复](#agentkitapproval) | 可用 | 执行到敏感节点时抛 NodeInterrupt 落下检查点与待审批记录；批准后带 fencing token 从检查点恢复，同一条审批第二次恢复必须被拒。响应里给出 side_effects.commit_executions（副作用实际执行次数）与 resume_again.rejected。 |
 | [上下文压缩（失败降级）](#agentkitcompress) | 可用 | 历史超过阈值时，把最早的一段对话压成**一条摘要**再发给模型；最近几条保留原文。摘要失败（超时 / 供应商 500 / 返回空）一律降级为截断，调用方永远拿到一个可用的历史。 |
+| [异步节点与 AsyncEngine](#agentkitengine-async) | 可用 | 接口 AsyncEngine.arun() 是 Engine.run() 的协程版：节点以 `await` 调用，`async def` 与普通函数都能注册（先看返回值是否 awaitable，再决定 await 不 await）。同步引擎跑同一个 `async def` 节点**不报错**——它拿到的是一个协程对象，当成状态更新继续往下走，最终算出一个错答案，唯一的信号是一条 `RuntimeWarning`（coroutine ... was never awaited）。 |
+| [异步检查点存储](#agentkitengine-checkpoint-async) | 可用 | 异步宿主（SQLAlchemy async engine 那类）的库访问是 `await` 的。AsyncEngine 只接受异步检查点存储（`AsyncCheckpointStore` / `AsyncInterruptStore`，含内存与 SQL 两套实现），类型不对在**构造期**报 `EngineError`；`node_checkpoints=True` 才按节点写版本，默认不写。 |
 | [引擎执行期发业务事件](#agentkitengine-events) | 可用 | 执行期间把 sink 放进上下文，节点与工具调 `emit(event_type, payload)` 就能发事件，返回值是 sink 给的 offset（`-1` 表示没有 sink 或 sink 抛了异常）。事件类型不限于引擎自己会发的那 9 种——`tool_started` / `llm_call` / `view` 这类业务事件走同一条通道。 |
+| [运行时上下文（不进检查点的外部依赖）](#agentkitengine-runtime) | 可用 | 参数 run(runtime={...}) 把「这次运行才成立的外部依赖」（数据库连接、模型客户端、会话对象、取消句柄）放进上下文，节点用 `runtime_get(key, default)` 取；缺省返回 `None` 而不是抛错。它**不进 state、不进检查点**，恢复时要重新传。 |
 | [检索式注入（按 query 捞原话）](#agentkitrecall) | 可用 | 从早期历史里按 query 捞出最相关的几条**原话**，拼成一条可插入的消息（带「【相关历史片段】」前缀）。默认用字符 bigram 覆盖率打分，零依赖；要向量相似度就注入自己的 `scorer`。 |
 | [执行重放（模型响应 tape）](#agentkitreplay) | 可用 | 把一次模型调用的完整响应录成 tape（单文件 JSON，按请求内容哈希索引），之后用**同一份请求**放回来，逐 chunk 一致。`record` 打真实模型并落盘，`replay` 的 provider 是 `None`——回放这条路径上没有任何供应商可打，所以 CI 里不需要 API key。 |
 | [工具调用序列对比（执行重放的 A 层）](#agentkitreplay-sequence) | 可用 | 同输入跑两遍，比**模型的工具调用序列**——还是不是按原来的顺序调同样的工具、传同样的参数。基准可以从 tape 里直接读（`tool_sequence_from_chunks`），也可以来自上一次真实执行（`tool_sequence` 读 `AgentEvent` 流）。结论给一个布尔，证据给「首个分歧在第几位、哪种形态、参数路径从什么变成了什么」。 |
@@ -350,6 +353,126 @@ curl -s -X POST localhost:8000/agent/compress -H "authorization: Bearer $TOKEN" 
 
 相关：`agentkit.agent-run`、`agentkit.recall`
 
+<a id="agentkitengine-async"></a>
+
+### 异步节点与 AsyncEngine
+
+- 标识：`agentkit.engine-async`
+- 状态：**可用**
+
+**是什么。** 接口 AsyncEngine.arun() 是 Engine.run() 的协程版：节点以 `await` 调用，`async def` 与普通函数都能注册（先看返回值是否 awaitable，再决定 await 不 await）。同步引擎跑同一个 `async def` 节点**不报错**——它拿到的是一个协程对象，当成状态更新继续往下走，最终算出一个错答案，唯一的信号是一条 `RuntimeWarning`（coroutine ... was never awaited）。
+
+**解决什么。** 异步宿主的节点要 `await` 数据库、`await` 模型。把它塞进同步引擎不会失败得很响，而是静默算错——这类故障最难查：状态是 `done`、没有异常、只有一条容易被日志淹掉的 RuntimeWarning。所以「异步节点必须交给异步引擎」要能一次点出来，而不是靠人记住。
+
+**不做什么。** 不做 `asyncio.run` 之外的事件循环管理（宿主决定跑在哪个 loop）；不把同步节点改造成异步（同步节点在 AsyncEngine 里直接调用，不额外包一层线程）；不做并发调度策略（那是图分支的事）。
+
+#### SDK 用法
+
+```python
+import asyncio
+from apexpilot.agentkit.engine import AsyncEngine, Engine
+
+async def fetch_node(config, state):
+    await asyncio.sleep(0.05)        # 真实的 await
+    return {"docs": ["退款政策"]}
+
+engine = AsyncEngine(graph, registry, RouterRegistry())
+result = await engine.arun(run_id="async-ok")
+
+# 反例：同一个节点函数交给同步引擎 —— 状态是 done，但下游拿到的是协程对象
+Engine(graph, registry, RouterRegistry()).run(run_id="sync-bad")
+```
+
+#### HTTP 用法
+
+```bash
+POST /agent/engine-async —— 同一张图、同一个 `async def` 节点函数跑两遍（AsyncEngine / 同步 Engine），并排返回两者的状态、耗时与 RuntimeWarning。
+```
+
+#### 输入
+
+无输入参数。
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `async` | `object` | 否 | AsyncEngine 那一轮：status、state（answer 为「共 2 条」）、总耗时、以及节点里那次 await 的实测秒数 |
+| `sync` | `object` | 否 | 同步 Engine 跑同一张图：status 同样是 done，但 answer 与异步那轮不同（silently_wrong=true），附捕获到的 RuntimeWarning 文本 |
+| `graph` | `object` | 否 | 图标识与节点数，证明两轮用的是同一张图 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `ENGINE_NODE_ERROR` | 节点抛错时照常上报 | 异步节点内部 `raise` 与同步节点一致处理（await 不改变错误语义） |
+| `COROUTINE_NEVER_AWAITED` | 同步引擎不会报这个错，只发 RuntimeWarning | 把 async def 节点交给 Engine.run()；状态照常变 done，结果已错 |
+
+相关：`agentkit.engine-events`、`agentkit.engine-checkpoint-async`
+
+<a id="agentkitengine-checkpoint-async"></a>
+
+### 异步检查点存储
+
+- 标识：`agentkit.engine-checkpoint-async`
+- 状态：**可用**
+
+**是什么。** 异步宿主（SQLAlchemy async engine 那类）的库访问是 `await` 的。AsyncEngine 只接受异步检查点存储（`AsyncCheckpointStore` / `AsyncInterruptStore`，含内存与 SQL 两套实现），类型不对在**构造期**报 `EngineError`；`node_checkpoints=True` 才按节点写版本，默认不写。
+
+**解决什么。** 把同步 store 塞进 AsyncEngine，会在 `await` 里做同步 IO——单机看不出问题，多会话并发时表现为「一个慢查询卡住所有对话」。同步与异步 store 的方法名完全一致（`save` / `load` / `latest`），`isinstance` 分不出来，只能在构造期看那个方法是不是协程函数。至于「默认不写节点检查点」：写检查点是有成本的，不声明就当没有。
+
+**不做什么。** 不替宿主做 `to_thread` 包装（那会把同步 IO 藏起来，正是要避免的事）；不合并同步与异步两套协议（二者语义相同、类型不同，宿主按自己的库选一套）；不保证跨进程一致性（那是存储实现的事）。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.engine import AsyncEngine
+from apexpilot.agentkit.checkpoint import AsyncMemoryCheckpointStore, AsyncMemoryInterruptStore
+
+store = AsyncMemoryCheckpointStore()
+engine = AsyncEngine(
+    graph, registry, RouterRegistry(),
+    checkpoints=store, interrupts=AsyncMemoryInterruptStore(),
+    thread_id="chat-1", node_checkpoints=True,
+)
+await engine.arun(run_id="chat-1-turn-3")
+latest = await store.latest("chat-1")
+
+# 同步 store 会被拒（构造期，不是运行期）
+AsyncEngine(graph, registry, RouterRegistry(),
+            checkpoints=MemoryCheckpointStore(),
+            interrupts=MemoryInterruptStore())
+```
+
+#### HTTP 用法
+
+```bash
+POST /agent/engine-checkpoint —— 真跑一张两节点异步图：开 node_checkpoints 看版本递增、关掉看历史为空，并把「传同步 store」的构造期报错文本原样返回。
+```
+
+#### 输入
+
+无输入参数。
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `store` | `object` | 否 | 内存异步 store 的表名、版本列表（[1, 2]）、最新版本号与历史条数 |
+| `node_checkpoints_off` | `object` | 否 | 不写 node_checkpoints 时的版本列表，应为空——默认不写是有意的 |
+| `sync_store_rejected` | `string` | 否 | 把同步 store 传给 AsyncEngine 时的 EngineError 原文（构造期拦下） |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `ENGINE_ERROR` | 必须是异步实现（AsyncCheckpointStore / AsyncInterruptStore） | 给 AsyncEngine 传同步 store；在构造期报错，不等到第一个节点 |
+| `ENGINE_ERROR` | checkpoints 与 interrupts 必须同时提供或同时省略 | 只给一半会导致「能存不能恢复」，所以构造期就拒 |
+
+相关：`agentkit.engine-async`、`agentkit.approval`、`agentkit.engine-runtime`
+
 <a id="agentkitengine-events"></a>
 
 ### 引擎执行期发业务事件
@@ -410,6 +533,61 @@ POST /agent/engine-events —— 真跑一张两节点图，节点里发两条�
 | `ENGINE_NODE_ERROR` | 节点自身抛出的异常仍然照常向上冒 | emit 的兜底只包住 sink 调用，节点里的业务错误不会被吞掉 |
 
 相关：`agentkit.trace-sink`
+
+<a id="agentkitengine-runtime"></a>
+
+### 运行时上下文（不进检查点的外部依赖）
+
+- 标识：`agentkit.engine-runtime`
+- 状态：**可用**
+
+**是什么。** 参数 run(runtime={...}) 把「这次运行才成立的外部依赖」（数据库连接、模型客户端、会话对象、取消句柄）放进上下文，节点用 `runtime_get(key, default)` 取；缺省返回 `None` 而不是抛错。它**不进 state、不进检查点**，恢复时要重新传。
+
+**解决什么。** 三层的东西必须分开：state 每次运行给、要过检查点；`NodeSpec.config` 构造期定型、每次运行都一样；runtime 每次运行不同、且多半不可序列化。把连接对象塞进 state，第一次落检查点就会失败；即便能序列化，恢复出来的也是**上一条进程**的连接。放进上下文则不必改任何节点签名。
+
+**不做什么。** 不做依赖注入容器（取值由节点自己做，SDK 只提供读写）；不校验 key 是否存在（缺省即 None，节点自己决定缺了怎么办）；不参与检查点序列化与恢复（恢复时必须由调用方重新传）。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.engine import runtime_get
+
+def lookup_node(config, state):
+    db = runtime_get("db")                 # 缺省是 None
+    if db is None:
+        return {"rows": [], "db_present": False}
+    return {"rows": db.find(config.get("key")), "db_present": True}
+
+engine.run(run_id="r1", runtime={"db": conn, "session_id": "s-42"})
+```
+
+#### HTTP 用法
+
+```bash
+POST /agent/engine-runtime —— 真跑两遍同一张图：带 runtime 与不带 runtime；再把检查点里出现过的 state 键列出来，证明 runtime 的键不在其中。
+```
+
+#### 输入
+
+无输入参数。
+
+#### 输出
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `with_runtime` | `object` | 否 | 带 runtime 那一轮：db_present=true、rows 有结果、db_queries 记录节点真的调了外部依赖 |
+| `without_runtime` | `object` | 否 | 不带 runtime 那一轮：同一个节点函数照样跑，db_present=false（缺省 None，不是抛错） |
+| `checkpoint` | `object` | 否 | 检查点版本号与出现过的 state 键；runtime_keys_present 为空才是对的 |
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+| `NONE_RAISED` | 取不到的 runtime 键不报错 | 调 runtime_get("nope") 返回 None——由节点决定缺了怎么办，SDK 不替它抛 |
+| `ENGINE_CHECKPOINT_ERROR` | 把不可序列化对象放进 state 时落检查点失败 | 这是 runtime 存在的理由：连接对象进 state 会在第一次落检查点时报错 |
+
+相关：`agentkit.engine-async`、`agentkit.approval`
 
 <a id="agentkitrecall"></a>
 

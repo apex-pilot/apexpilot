@@ -297,6 +297,112 @@ export interface EngineEventsReport {
   note: string
 }
 
+/** 同一个 async 节点函数交给 AsyncEngine 与同步 Engine 的对照结果。 */
+export interface EngineAsyncReport {
+  graph: { id: string; nodes: number }
+  async: {
+    status: string
+    state: Record<string, unknown>
+    elapsed_s: number
+    /** 节点里那次 await 的实测秒数 */
+    awaited_s: number[]
+    engine: string
+  }
+  sync: {
+    status: string
+    state: Record<string, unknown>
+    engine: string
+    /** 唯一能看见信号：coroutine ... was never awaited */
+    warnings: string[]
+    /** 结果与异步那轮不同——状态是 done 但算错了 */
+    silently_wrong: boolean
+  }
+  note: string
+}
+
+/** 运行时上下文：进上下文、不进 state。 */
+export interface EngineRuntimeReport {
+  graph: { id: string; nodes: number }
+  with_runtime: {
+    status: string
+    state: Record<string, unknown>
+    /** 节点真的调了外部依赖的痕迹 */
+    db_queries: string[]
+  }
+  without_runtime: { status: string; state: Record<string, unknown> }
+  checkpoint: {
+    thread_id: string
+    versions: number[]
+    state_keys: string[]
+    /** 应为空：runtime 不进检查点 */
+    runtime_keys_present: string[]
+  }
+  note: string
+}
+
+/** 异步检查点存储：写不写、以及同步 store 的构造期拒绝。 */
+export interface EngineCheckpointReport {
+  graph: { id: string; nodes: number }
+  status: string
+  state: Record<string, unknown>
+  store: {
+    table: string
+    interrupts_table: string
+    versions: number[]
+    latest_version: number
+    history_count: number
+  }
+  node_checkpoints_off: { versions: number[] }
+  sync_store_rejected: string | null
+  note: string
+}
+
+/** 工具分层下发：谁常驻、谁降级、省了多少。 */
+export interface ToolTieringReport {
+  tools: {
+    name: string
+    deferred: boolean
+    has_full_schema: boolean
+    description: string
+  }[]
+  deferred_names: string[]
+  resident_count: number
+  deferred_count: number
+  payload_chars: { before: number; after: number }
+  saved_pct: number
+  idempotent: boolean
+  activated_description: string
+  note: string
+}
+
+/** 手写 Schema 工具：两种推导失败的症状与 from_schema 的结果。 */
+export interface ToolFromSchemaReport {
+  from_function_bare_dict: { raised: string | null }
+  from_function_typed_dict: {
+    parameters: Record<string, unknown>
+    visible_fields: string[]
+  }
+  from_schema: {
+    parameters: Record<string, unknown>
+    visible_fields: string[]
+  }
+  invoke: {
+    ok: { ok: boolean; value: unknown }
+    bad_args: { ok: boolean; error: string | null }
+  }
+  proxied: { callable: boolean; name: string; id: string; has_unknown_attr: boolean }
+  note: string
+}
+
+/** 工具参数凑齐即产出：到达时点。 */
+export interface ToolIncrementalReport {
+  events_total: number
+  tool_calls: { name: string; arguments: Record<string, unknown>; arrived_after_event: number }[]
+  text: string
+  early: { first_arrived_after_event: number | null; before_stream_end: boolean }
+  note: string
+}
+
 export const agentkitApi = {
   /** 真跑一次 `compress_history`。同样的输入连点两次，第二次会命中缓存。 */
   compress(options: CompressOptions = {}) {
@@ -418,6 +524,82 @@ export const agentkitApi = {
    */
   engineEvents() {
     return demoCall<EngineEventsReport>('/agent/engine-events', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: '{}',
+    })
+  },
+
+  /**
+   * 同一张图、同一个 `async def` 节点函数跑两遍：AsyncEngine 与同步 Engine。
+   *
+   * 要看的是 `sync.silently_wrong`：同步引擎不报错，状态照常 `done`，
+   * 但下游拿到的是没被 await 的协程对象——只有这条对比能暴露它。
+   */
+  engineAsync() {
+    return demoCall<EngineAsyncReport>('/agent/engine-async', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: '{}',
+    })
+  },
+
+  /**
+   * 运行时上下文：带 runtime 与不带 runtime 各跑一遍同一张图。
+   * `checkpoint.runtime_keys_present` 为空才是对的——runtime 不进检查点。
+   */
+  engineRuntime() {
+    return demoCall<EngineRuntimeReport>('/agent/engine-runtime', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: '{}',
+    })
+  },
+
+  /**
+   * 异步检查点存储：开 / 关 node_checkpoints 各跑一遍，再把同步 store 传进去。
+   * 最后那一步应该在**构造期**报错，`sync_store_rejected` 就是原文。
+   */
+  engineCheckpoint() {
+    return demoCall<EngineCheckpointReport>('/agent/engine-checkpoint', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: '{}',
+    })
+  },
+
+  /**
+   * 真跑 `apply_tiers`：六个工具、两个常驻。
+   *
+   * `idempotent` 与 `activated_description` 是两件容易被忽略的事：
+   * 分层结果再喂回去不能变形；被激活的工具描述里不能还挂着「需先查参数」。
+   */
+  toolTiering() {
+    return demoCall<ToolTieringReport>('/agent/tool-tiering', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: '{}',
+    })
+  },
+
+  /**
+   * 手写 Schema 的工具：裸 dict / dict[str,Any] / from_schema 三种情形并排。
+   * 第一种在构造期就报错，第二种不报错但工具等于白给——这两种失败必须分开看。
+   */
+  toolFromSchema() {
+    return demoCall<ToolFromSchemaReport>('/agent/tool-from-schema', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: '{}',
+    })
+  },
+
+  /**
+   * 真跑 SSE 分片：工具参数一凑齐就产出。
+   * `early.before_stream_end` 为真才说明没等整个响应写完。
+   */
+  toolIncremental() {
+    return demoCall<ToolIncrementalReport>('/agent/tool-incremental', {
       method: 'POST',
       headers: JSON_HEADERS,
       body: '{}',

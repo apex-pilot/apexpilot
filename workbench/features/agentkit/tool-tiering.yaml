@@ -1,0 +1,58 @@
+feature: agentkit.tool-tiering
+title: 工具分层下发
+module: agentkit
+status: stable
+
+description:
+  what: 把完整工具清单转成三层形状：常驻（完整 schema）、延迟（仍在 tools 数组里，但 input_schema 换空壳、description 截断并追「需先查参数」标记）、已激活（被检索过的升级回完整 schema）。入口 `apply_tiers(tools, policy=, activated=)`，返回分层后的清单与延迟名单；下发前必须 `strip_internal` 清掉内部字段。
+  why: 工具定义是**每轮都重发**的钱。实测 57 个工具时 input_schema 独占约 70% 的工具开销；接一个 40~80 工具的 MCP 还会翻倍。而它不改变行为、不报错，只表现为「账单变便宜了」或「模型忽然开始查工具定义」——两种都很难和分层这件事挂上钩，所以必须能一次点出来。
+  notDoing: 不做工具检索与激活态存储（检索用什么索引、激活态存哪、何时清理都是产品决策）；不替宿主改 system prompt（那段「没 schema 的工具要先查」的引导语归宿主）；不做按上下文长度自动分层（需要更复杂策略时实现 TierPolicy 协议）。
+
+usage:
+  sdk: |
+    from apexpilot.agentkit.tiering import AlwaysOnPolicy, apply_tiers, strip_internal
+
+    policy = AlwaysOnPolicy(always_on=frozenset({"builtin.read_file", "builtin.write_file"}))
+    tiered, deferred = apply_tiers(tools, policy=policy, activated=["docs.search"])
+    payload_tools = strip_internal(tiered)      # 下发给 LLM 之前必须清内部字段
+    print(deferred)                             # ['billing__refund', ...]
+
+  http: |
+    POST /agent/tool-tiering —— 六个真工具、两个常驻：返回谁被降级、清单小了百分之几、把上一次输出再传一遍是否逐字相同（幂等），以及激活后描述是否恢复。
+
+inputs: []
+
+outputs:
+  - name: tools
+    type: array
+    description: 分层后的每个工具：name、deferred、has_full_schema、描述（延迟的带「需先查参数」标记）
+  - name: deferred_names
+    type: array
+    description: 被降级的工具名（扁平化后的形式，如 docs__search）
+  - name: payload_chars
+    type: object
+    description: 分层前 / 后的清单字符数。省的是每一轮都要付的那部分
+  - name: saved_pct
+    type: number
+    description: 体积下降百分比
+  - name: idempotent
+    type: boolean
+    description: 把上一次的输出再喂回去，结果是否逐字相同
+  - name: activated_description
+    type: string
+    description: 激活名单里的工具升级回完整 schema 后的描述（不应再带延迟标记）
+
+errors:
+  - code: NONE_RAISED
+    message: 分层本身不抛异常
+    trigger: 空清单与空名单都只是「不分层」，不报错——空名单等于不分层是刻意的保守默认
+  - code: TOOL_NOT_FOUND
+    message: 名字对不上时工具会「看起来没分层」
+    trigger: 名单写 id（builtin.read_file）与入参是扁平名（builtin__read_file）时靠 flatten_tool_name 反向匹配，写错则该项常驻
+
+tester:
+  type: form
+  preset: agentkit.tool-tiering
+
+related:
+  - agentkit.tool-schema

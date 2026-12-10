@@ -2,7 +2,7 @@
 
 # ApexPilot Framework SDK 文档
 
-共 79 项能力，其中 79 项可用或灰度。这份文档**由 manifest 生成**，
+共 82 项能力，其中 82 项可用或灰度。这份文档**由 manifest 生成**，
 不再维护第二份手写清单 —— 想确认某个能力现在什么状态，这里就是准确答案。
 
 ## 先看这里
@@ -14,7 +14,7 @@
 
 | 模块 | 能力数 | 其中可用 |
 |---|---|---|
-| [agentkit](api/agentkit.md) | 11 | 11 |
+| [agentkit](api/agentkit.md) | 14 | 14 |
 | [auth](api/auth.md) | 3 | 3 |
 | [cli](api/cli.md) | 2 | 2 |
 | [connector](api/connector.md) | 2 | 2 |

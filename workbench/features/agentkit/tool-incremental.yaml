@@ -1,0 +1,54 @@
+feature: agentkit.tool-incremental
+title: 工具参数凑齐即产出
+module: agentkit
+status: stable
+
+description:
+  what: OpenAI 兼容适配器解析 SSE 时，某个工具调用的参数一旦能 `json.loads` 成功就单独产出一片 `ModelChunk(delta_tool_calls=...)`，不等整个响应写完；末尾只补还没产出的（参数始终不完整的走 `__raw_arguments__` 兑底）。
+  why: 对大参数工具（写文件、发长消息）来说，「等流结束再执行」和「参数一完整就执行」的感知延迟差一秒以上。判据选「真能 json.loads」而不是数括号：分片拼接过程中的半截参数（比如 path 的值只给了开头一半）解析必然失败，正好区分「还差一半」和「完整了」，不用自己维护括号计数状态机。
+  notDoing: 不猜残缺参数（解析不成功就等下一片，不做尽力而为的补全）；不保证多个工具同时完成时的顺序（按下标递增产出，不按完成先后）；不改上层聚合（BaseModelProvider.ainvoke 本来就是 extend，不受影响）。
+
+usage:
+  sdk: |
+    from apexpilot.providers import OpenAICompatibleProvider
+
+    provider = OpenAICompatibleProvider(api_key="sk-...", model="gpt-4o-mini")
+    async for chunk in provider.astream([Message.user("写个文件再跑测试")]):
+        for call in chunk.delta_tool_calls:
+            # 这里拿到的参数已经是完整 dict，可以立即执行
+            await run_tool(call.name, call.arguments)
+
+  http: |
+    POST /agent/tool-incremental —— 用注入的 transport 造一段分片流（第一个工具分三片拼参数），真跑解析并记录每个调用是在第几个 SSE 事件之后到达到调用方。
+
+inputs: []
+
+outputs:
+  - name: events_total
+    type: integer
+    description: 这段流一共有几个 SSE 事件（含尾部的 finish_reason 与 usage）
+  - name: tool_calls
+    type: array
+    description: 每个调用的 name、已解析的参数、以及它是在第几个事件之后到达到调用方
+  - name: early
+    type: object
+    description: 首个调用到达时的事件序号，以及它是否在流结束前就到（before_stream_end）
+  - name: text
+    type: string
+    description: 同一段流里的文本增量（工具调用与文本可以交错）
+
+errors:
+  - code: NONE_RAISED
+    message: 参数不完整不报错
+    trigger: 解析失败就继续等下一片；直到流结束仍不完整的走 __raw_arguments__ 兑底
+  - code: MODEL_UPSTREAM
+    message: 传输层错误原样上浮
+    trigger: transport 抛错时不被包成「空响应」，由调用方判断是否重试
+
+tester:
+  type: form
+  preset: agentkit.tool-incremental
+
+related:
+  - model.openai-compat
+  - model.stream
