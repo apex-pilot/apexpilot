@@ -335,6 +335,7 @@ metrics = MetricsRegistry()
 metrics.set_hook(lambda sample: print(sample.as_dict()))   # 你的 exporter 写在这里
 
 metrics.counter(LLM_TOKENS, 128, route="smart", kind="in")
+metrics.observe(LLM_LATENCY, 812.5, model="gpt-4o")   # 已经算好毫秒数时用这个
 with metrics.timer(API_LATENCY, route="/chat", status="200"):
     ...
 ```

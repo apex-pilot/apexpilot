@@ -183,6 +183,15 @@ class MetricsRegistry:
         """累计值。``llm_tokens`` / ``error_rate`` 这类用它。"""
         self._record(name, "counter", float(value), labels)
 
+    def observe(self, name: str, value: float, **labels: Any) -> None:
+        """记一次采样值（延迟 / token 这类 timer 指标）。
+
+        ``timer()`` 是「进入-退出」形态，适用于能包住一段代码的调用点；已经算好毫秒数
+        的调用方（如从响应里读到 usage、或从别的系统导入）用这个，不必为了记一笔而
+        伪造一个 with 块。
+        """
+        self._record(name, "timer", float(value), labels)
+
     def gauge(self, name: str, value: float, **labels: Any) -> None:
         """瞬时值。连接数、队列长度这类用它（取最后一次写入）。"""
         self._record(name, "gauge", float(value), labels)
