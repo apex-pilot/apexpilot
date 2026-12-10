@@ -4,7 +4,7 @@ module: kernel
 status: stable
 
 description:
-  what: 三档时间表达式（间隔带抖动、一次性时间点、标准五字段 Cron）加上 Scheduler / Job / Schedule；任务按名字引用处理器而不是存函数对象，进程重启能把库里的任务装回来，并支持错过时间点的 MisfirePolicy。
+  what: 三档时间表达式（间隔带抖动、一次性时间点、标准五字段 Cron）加上 Scheduler / Job / Schedule；任务按名字引用处理器而不是存函数对象，进程重启能把库里的任务装回来，并支持错过时间点的 MisfirePolicy。Cron 另外提供 matches(moment) 直接回答「这一刻是否命中」，与 next_after 同一口径。周字段 0-7，7 与 0 都是周日。
   why: '把巡检写成 `while True: sleep(300)` 有三个具体问题：重启就断、多副本重复跑、错过了没法补。表达式写错也不该等第一次触发才暴露——Cron 在构造时就校验字段数与范围。注意 `Cron("0 0 1 * 1")` 是「每月 1 号**或**每周一」，POSIX 就是取或，别自作聪明改成且。'
   notDoing: 不做分布式选主与跨副本去重（由宿主接共享存储）；不做 cron 表达式的可视化编辑器；不替宿主决定错过后补跑几次。
 
@@ -25,7 +25,7 @@ inputs:
   - name: expr
     type: string
     required: true
-    description: 标准五字段 cron 表达式；四字段会直接报 CronError
+    description: 标准五字段 cron 表达式（分 时 日 月 周）；四字段会直接报 CronError。周 0-7，7 与 0 都是周日
     example: 0 3 * * *
   - name: seconds
     type: number
@@ -51,7 +51,7 @@ outputs:
 
 errors:
   - code: CronError
-    message: 字段数不是 5，或分钟 / 小时等超出范围
+    message: 字段数不是 5，或分钟 / 小时 / 日 / 月 / 周（0-7）超出范围
     trigger: 跑 tests/test_scheduler.py 的非法表达式用例，例如 Cron("0 3 * *")
   - code: DuplicateJobError
     message: 同名任务重复注册

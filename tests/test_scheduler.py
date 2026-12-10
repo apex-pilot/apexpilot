@@ -109,6 +109,27 @@ def test_cron_accepts_lists_and_steps() -> None:
     assert cron.next_after(BASE.replace(minute=0, hour=3)) == BASE.replace(minute=1, hour=4)
 
 
+def test_cron_weekday_seven_means_sunday() -> None:
+    """POSIX 允许用 7 表示周日；不归一的话这类表达式永远匹配不上。"""
+    sunday = datetime(2026, 1, 4, 9, 30, tzinfo=timezone.utc)  # 2026-01-04 是周日
+    monday = datetime(2026, 1, 5, 9, 30, tzinfo=timezone.utc)
+
+    assert Cron("30 9 * * 7").matches(sunday)
+    assert Cron("30 9 * * 0").matches(sunday)
+    assert not Cron("30 9 * * 7").matches(monday)
+
+
+def test_matches_agrees_with_next_after() -> None:
+    """同一个口径：说「现在该触发」的时刻，必须正好是「上一分钟之后的下一个」。"""
+    cron = Cron("0 0 1 * 1")  # 每月 1 号 或 每周一
+    monday = datetime(2026, 1, 5, 0, 0, tzinfo=timezone.utc)
+
+    assert cron.matches(monday)
+    assert cron.next_after(monday - timedelta(minutes=1)) == monday
+    # 秒/微秒不为零不影响「这一刻是否命中」——按分钟判
+    assert cron.matches(monday.replace(second=42, microsecond=7))
+
+
 # ------------------------------------------------------------------ 调度核心
 def test_tick_fires_when_due() -> None:
     scheduler, _now = make_scheduler()

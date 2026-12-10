@@ -111,7 +111,8 @@ _CRON_FIELDS = (
     ("小时", 0, 23),
     ("日", 1, 31),
     ("月", 1, 12),
-    ("周", 0, 6),
+    # 周：POSIX 允许 0-7，7 与 0 都表示周日（很多现成表达式就写 7）
+    ("周", 0, 7),
 )
 
 
@@ -192,8 +193,12 @@ class Cron:
             _parse_field(text, low, high, name)
             for (name, low, high), text in zip(_CRON_FIELDS, parts)
         ]
-        for index, name in enumerate(("_minutes", "_hours", "_days", "_months", "_weekdays")):
+        for index, name in enumerate(("_minutes", "_hours", "_days", "_months")):
             object.__setattr__(self, name, parsed[index])
+        # 7 与 0 都是周日：不归一的话 ``* * * * 7`` 永远匹配不上
+        object.__setattr__(
+            self, "_weekdays", frozenset(0 if value == 7 else value for value in parsed[4])
+        )
         object.__setattr__(self, "_day_restricted", parts[2].strip() != "*")
         object.__setattr__(self, "_weekday_restricted", parts[4].strip() != "*")
 
@@ -205,6 +210,21 @@ class Cron:
         if self._day_restricted and self._weekday_restricted:
             return day_ok or weekday_ok
         return day_ok and weekday_ok
+
+    def matches(self, moment: datetime) -> bool:
+        """判断 ``moment``（精确到分钟）是否命中本表达式。
+
+        ``next_after`` 内部就在判「这一刻是否命中」；单独暴露出来是因为调度器最常问的是
+        「现在该不该触发」——用 ``next_after`` 反推要多算一步，还得把「秒与微秒要归零」
+        这条隐含规则复制到调用方，而漏了它就会一直是 False。
+        """
+        return (
+            moment.minute in self._minutes
+            and moment.hour in self._hours
+            and moment.month in self._months
+            and self._day_matches(moment)
+        )
+
 
     def next_after(self, moment: datetime) -> datetime | None:
         """下一个匹配时刻（严格晚于 ``moment``，秒与微秒归零）。

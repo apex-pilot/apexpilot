@@ -14,7 +14,7 @@
 | [指标聚合与埋点钩子](#kernelmetrics) | 可用 | 进程内 counter / gauge / timer 聚合器，11 个标准指标名，通过 set_metrics_hook(observer) 把样本交给宿主；未设钩子时热路径只判一次 None，不建字典、不取时钟。 |
 | [可观测底座（日志 / trace / 指标钩子）](#kernelobservability) | 可用 | 零第三方依赖的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。 |
 | [细粒度权限（RBAC / ABAC）](#kernelrbac) | 可用 | 角色（capability 集合 + 单链继承）与 ABAC 策略（资源归属 / 租户 / 环境 / 额外 scope）两层判定，结果三态（allow / deny / abstain），默认 fail-closed。 |
-| [定时调度器（Cron / Interval / At）](#kernelscheduler) | 可用 | 三档时间表达式（间隔带抖动、一次性时间点、标准五字段 Cron）加上 Scheduler / Job / Schedule；任务按名字引用处理器而不是存函数对象，进程重启能把库里的任务装回来，并支持错过时间点的 MisfirePolicy。 |
+| [定时调度器（Cron / Interval / At）](#kernelscheduler) | 可用 | 三档时间表达式（间隔带抖动、一次性时间点、标准五字段 Cron）加上 Scheduler / Job / Schedule；任务按名字引用处理器而不是存函数对象，进程重启能把库里的任务装回来，并支持错过时间点的 MisfirePolicy。Cron 另外提供 matches(moment) 直接回答「这一刻是否命中」，与 next_after 同一口径。周字段 0-7，7 与 0 都是周日。 |
 | [SQLite 持久化适配器（会话 / 任务）](#kernelsqlite) | 可用 | 用 SQLite 落地会话、消息与任务的存储实现，按 seq 游标分页拉历史、按 scope 隔离；实现的是 kernel/storage.py 定义的协议，不反过来定义协议。 |
 | [策略判定](#policycheck) | 可用 | 用三条内置规则（拒匿名 → 需 scope → 租户归属）判定一次操作，返回放行与否、命中的规则，以及拒绝理由。 |
 | [租户分域键](#policytenant) | 可用 | 取当前请求的分域键——isolated 拓扑返回 app_id，shared 拓扑返回主体的 tenant_id。 |
@@ -554,7 +554,7 @@ curl -s -X POST localhost:8000/rbac/assign -H "authorization: Bearer $TOKEN" \
 - 标识：`kernel.scheduler`
 - 状态：**可用**
 
-**是什么。** 三档时间表达式（间隔带抖动、一次性时间点、标准五字段 Cron）加上 Scheduler / Job / Schedule；任务按名字引用处理器而不是存函数对象，进程重启能把库里的任务装回来，并支持错过时间点的 MisfirePolicy。
+**是什么。** 三档时间表达式（间隔带抖动、一次性时间点、标准五字段 Cron）加上 Scheduler / Job / Schedule；任务按名字引用处理器而不是存函数对象，进程重启能把库里的任务装回来，并支持错过时间点的 MisfirePolicy。Cron 另外提供 matches(moment) 直接回答「这一刻是否命中」，与 next_after 同一口径。周字段 0-7，7 与 0 都是周日。
 
 **解决什么。** 把巡检写成 `while True: sleep(300)` 有三个具体问题：重启就断、多副本重复跑、错过了没法补。表达式写错也不该等第一次触发才暴露——Cron 在构造时就校验字段数与范围。注意 `Cron("0 0 1 * 1")` 是「每月 1 号**或**每周一」，POSIX 就是取或，别自作聪明改成且。
 
@@ -583,7 +583,7 @@ print(type(nightly).__name__, type(every).__name__, type(once).__name__, Schedul
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `expr` | `string` | 是 | 标准五字段 cron 表达式；四字段会直接报 CronError<br>例：`"0 3 * * *"` |
+| `expr` | `string` | 是 | 标准五字段 cron 表达式（分 时 日 月 周）；四字段会直接报 CronError。周 0-7，7 与 0 都是周日<br>例：`"0 3 * * *"` |
 | `seconds` | `number` | 否 | Interval 的间隔秒数<br>例：`300` |
 | `jitter` | `number` | 否 | 抖动秒数，多副本时避免同一秒一起打下游<br>例：`10` |
 
@@ -600,7 +600,7 @@ print(type(nightly).__name__, type(every).__name__, type(once).__name__, Schedul
 
 | 错误码 | 含义 | 怎么复现 |
 |---|---|---|
-| `CronError` | 字段数不是 5，或分钟 / 小时等超出范围 | 跑 tests/test_scheduler.py 的非法表达式用例，例如 Cron("0 3 * *") |
+| `CronError` | 字段数不是 5，或分钟 / 小时 / 日 / 月 / 周（0-7）超出范围 | 跑 tests/test_scheduler.py 的非法表达式用例，例如 Cron("0 3 * *") |
 | `DuplicateJobError` | 同名任务重复注册 | 跑同一测试文件里的重复注册用例；重启装回时不能重复跑 |
 
 相关：`event.publish`、`modules.chat`
