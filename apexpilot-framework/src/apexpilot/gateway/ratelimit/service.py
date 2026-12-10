@@ -24,35 +24,21 @@ from .stores import BucketStore, MemoryBucketStore
 __all__ = ("RateLimitService", "RateLimiter")
 
 
-class RateLimitService:
-    """限流判定入口。
+class _RuleBook:
+    """规则选择 + 键计算：同步与异步服务共用的唯一实现。
 
-    :param default: 兜底额度。``None`` 表示不限流——**不配置就不限流**，
-        而不是给一个「看起来很安全」的默认值。默认值会让「忘了配」变成
-        「配了但没人知道是多少」。
-    :param rules: 分路由规则，最长前缀优先，最后才是 ``default``。
-    :param store: 计数存储，默认单机内存。
-    :param clock: 时钟，测试注入用。生产用 ``time.monotonic``——系统时钟回拨时
-        单调时钟不会让桶凭空复活。
+    这两件事与 IO 无关，却最容易被两处写歪：规则要按**最长前缀**选（不是首个匹配、
+    也不是全量匹配），键**永远优先取身份 ``sub``**（用凭证做键等于刷新一次 token
+    就重置额度）。分成两份实现的话，异步版迟早和同步版给出不同答案。
     """
 
-    __slots__ = ("_allowed", "_clock", "_default", "_denied", "_lock", "_rules", "_store")
+    __slots__ = ("_default", "_rules")
 
     def __init__(
-        self,
-        *,
-        default: RateLimit | None = None,
-        rules: Sequence[RateRule] = (),
-        store: BucketStore | None = None,
-        clock: Callable[[], float] | None = None,
+        self, *, default: RateLimit | None = None, rules: Sequence[RateRule] = ()
     ) -> None:
         self._default = default
         self._rules = tuple(sorted(rules, key=lambda rule: rule.specificity, reverse=True))
-        self._store: BucketStore = store if store is not None else MemoryBucketStore()
-        self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
-        self._allowed = 0
-        self._denied = 0
-        self._lock = threading.Lock()
 
     # ------------------------------------------------------------------ 规则
     @property
@@ -71,6 +57,10 @@ class RateLimitService:
 
     def _fallback_rule(self) -> RateRule:
         return RateRule(name="default", limit=self._default)  # type: ignore[arg-type]
+
+    def _rule_names(self) -> tuple[str, ...]:
+        names = tuple(rule.name for rule in self._rules)
+        return names + ("default",) if self._default is not None else names
 
     # ------------------------------------------------------------------ 键
     def key_for(
@@ -104,6 +94,33 @@ class RateLimitService:
         if principal is not None and not principal.is_anonymous:
             return f"sub:{principal.subject_id}"
         return f"ip:{ip or 'unknown'}"
+
+
+class RateLimitService(_RuleBook):
+    """限流判定入口（同步）。
+
+    :param store: 计数存储，默认单机内存；多实例部署要换成共享存储实现。
+    :param clock: 时钟，测试注入用。单机用 ``time.monotonic``——系统时钟回拨时单调
+        时钟不会让桶凭空复活。**多实例共用存储时必须换 ``time.time``**：各机器的
+        monotonic 起点不同，混用会让同一把桶在不同副本上算出不同剩余额度。
+    """
+
+    __slots__ = ("_allowed", "_clock", "_denied", "_lock", "_store")
+
+    def __init__(
+        self,
+        *,
+        default: RateLimit | None = None,
+        rules: Sequence[RateRule] = (),
+        store: BucketStore | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        super().__init__(default=default, rules=rules)
+        self._store: BucketStore = store if store is not None else MemoryBucketStore()
+        self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
+        self._allowed = 0
+        self._denied = 0
+        self._lock = threading.Lock()
 
     # ------------------------------------------------------------------ 判定
     def check(
@@ -181,10 +198,9 @@ class RateLimitService:
         with self._lock:
             allowed, denied = self._allowed, self._denied
         keys = self._store.keys() if hasattr(self._store, "keys") else ()
-        names = tuple(rule.name for rule in self._rules)
-        if self._default is not None:
-            names += ("default",)
-        return RateStats(allowed=allowed, denied=denied, buckets=len(keys), rules=names)
+        return RateStats(
+            allowed=allowed, denied=denied, buckets=len(keys), rules=self._rule_names()
+        )
 
     def reset(self, key: str | None = None) -> None:
         """解除限流。``key=None`` 清全部——这是运维的应急阀，也是测试的必备。"""

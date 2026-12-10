@@ -12,15 +12,25 @@
 
 键的纪律沿用原实现且不变：**永远优先取身份 ``sub``**，没有身份才退化为 IP。
 用凭证做键等于刷新一次 token 就重置额度（架构 §6.3 点名的历史缺陷）。
+
+存储与判定各有同步、异步两份：宿主用 ``redis.asyncio`` 这类异步客户端时走
+:class:`AsyncBucketStore` + :class:`AsyncRateLimitService`，否则在事件循环里发同步
+请求会把整个循环堵住（而限流正处在每个请求的入口）。规则选择与键计算两份共用
+同一实现，不会给出两种答案。
 """
 
 from __future__ import annotations
 
+from .async_service import AsyncRateLimitService
+from .async_stores import AsyncBucketStore, AsyncMemoryBucketStore
 from .models import RateDecision, RateLimit, RateRule, RateStats
 from .service import RateLimiter, RateLimitService
 from .stores import BucketStore, MemoryBucketStore
 
 __all__ = (
+    "AsyncBucketStore",
+    "AsyncMemoryBucketStore",
+    "AsyncRateLimitService",
     "BucketStore",
     "MemoryBucketStore",
     "RateDecision",
