@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from .async_service import AsyncMemoryTenantStore, AsyncTenantService, AsyncTenantStore
 from .errors import (
     TenantError,
     TenantMismatchError,
@@ -31,6 +32,9 @@ from .resolver import DEFAULT_HEADER, TenantResolver
 from .service import MemoryTenantStore, TenantService, TenantStore
 
 __all__ = (
+    "AsyncMemoryTenantStore",
+    "AsyncTenantService",
+    "AsyncTenantStore",
     "DEFAULT_HEADER",
     "MemoryTenantStore",
     "ResolvedTenant",

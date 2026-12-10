@@ -11,7 +11,7 @@
 | [中间件链（10 层固定序）](#gatewaymiddleware-chain) | 可用 | 十条槽位按 ADR-008 固定顺序装配：Trace / SubdomainPreview（留槽）/ CORS / Idempotency / Identity / TenantContext / QuotaMeter / RateLimit / Audit / UnifiedResponse。没装的槽位直接跳过，装了的层顺序不可能被传入顺序改掉。 |
 | [OpenAPI 生成与漂移检测](#gatewayopenapi) | 可用 | 从路由注册表与真实 ASGI 路由生成 OpenAPI 文档，逐项比对声明与实现，报告新增 / 缺失 / 冲突的操作，并把每次变更记成 ChangeEntry。 |
 | [限流接入层（分路由令牌桶）](#gatewayratelimit) | 可用 | 可替换桶存储的令牌桶限流器，按路由与方法配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。存储与判定各有同步与异步两份：宿主用 redis.asyncio 这类异步客户端时走 AsyncBucketStore + AsyncRateLimitService，规则选择与键计算两份共用同一实现。 |
-| [多租户接入层（解析 / 目录 / 隔离前缀）](#gatewaytenant) | 可用 | 从凭证、请求头或域名解析租户，查租户目录校验状态与套餐，再给出 isolated/shared 两种拓扑下的隔离分域键。挂在中间件链的 TenantContext 槽位。 |
+| [多租户接入层（解析 / 目录 / 隔离前缀）](#gatewaytenant) | 可用 | 从凭证、请求头或域名解析租户，查租户目录校验状态与套餐，再给出 isolated/shared 两种拓扑下的隔离分域键。挂在中间件链的 TenantContext 槽位。目录有同步与异步两份：宿主查关系库时用 AsyncTenantService + AsyncTenantStore，解析优先级与「存在/在服务」的判定两份共用。 |
 | [HTTP 接口转工具（ToolBridge）](#gatewaytool-bridge) | 可用 | 把一个已有 HTTP 接口描述成 ToolSpec 交给 Agent：主机白名单、凭证注入、超时重试、响应裁剪四件事在这一层统一处理，最终产物与 @tool / MCP 工具形状一致。 |
 | [统一响应封装](#gatewayunified-response) | 可用 | 纯 ASGI 中间件把业务返回与异常包成 `{"code","message","data","trace_id"}`；`text/event-stream` 与多分片响应原样透传，不改写一个字节。只包 `paths` 显式点名的路径。 |
 
@@ -447,7 +447,7 @@ print(
 - 标识：`gateway.tenant`
 - 状态：**可用**
 
-**是什么。** 从凭证、请求头或域名解析租户，查租户目录校验状态与套餐，再给出 isolated/shared 两种拓扑下的隔离分域键。挂在中间件链的 TenantContext 槽位。
+**是什么。** 从凭证、请求头或域名解析租户，查租户目录校验状态与套餐，再给出 isolated/shared 两种拓扑下的隔离分域键。挂在中间件链的 TenantContext 槽位。目录有同步与异步两份：宿主查关系库时用 `AsyncTenantService` + `AsyncTenantStore`，解析优先级（凭证 > 请求头 > 域名 > 默认）与「存在/在服务」的判定两份共用同一实现，不会给出两种答案。
 
 **解决什么。** 租户越权几乎都出在「解析完了但没校验」：头里写了个不存在的租户、已停用的租户、或域名与凭证里的租户不一致，任一放行就是跨客户数据。这里把「解析」和「目录校验」做成两步，缺归属字段时拒绝而不是猜一个默认值。
 
@@ -456,18 +456,24 @@ print(
 #### SDK 用法
 
 ```python
-from apexpilot.gateway.tenant import MemoryTenantStore, Tenant, TenantResolver, TenantTopology
+from apexpilot.gateway.tenant import (
+    AsyncMemoryTenantStore, AsyncTenantService, MemoryTenantStore,
+    Tenant, TenantResolver, TenantTopology,
+)
 
 store = MemoryTenantStore([Tenant(tenant_id="acme", name="Acme")])
 resolver = TenantResolver()
 print(resolver.__class__.__name__, store.__class__.__name__, TenantTopology.ISOLATED.value)
+
+# 宿主查库用异步版：store 换成按主键 SELECT 的实现即可
+# await AsyncTenantService(store=AsyncMemoryTenantStore([...])).try_resolve(headers=...)
 ```
 
 #### HTTP 用法
 
 ```bash
 # 没有独立 HTTP 端点：由宿主挂在中间件链的 TenantContext 槽位。
-# 验证方式见 tester.commands；行为由 sdk/tests/test_tenant_layer.py 钉住。
+# 验证方式见 tester.commands；行为由 sdk/tests/test_tenant_layer.py、test_tenant_async.py 钉住。
 ```
 
 #### 输入

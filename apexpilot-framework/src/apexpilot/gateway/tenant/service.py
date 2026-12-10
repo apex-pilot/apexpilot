@@ -21,7 +21,14 @@ from .errors import TenantRequiredError, TenantSuspendedError, TenantUnknownErro
 from .models import TENANT_KEY, ResolvedTenant, Tenant, TenantStatus, TenantTopology
 from .resolver import TenantResolver
 
-__all__ = ("MemoryTenantStore", "TenantService", "TenantStore")
+__all__ = (
+    "MemoryTenantStore",
+    "TenantService",
+    "TenantStore",
+    "ensure_active",
+    "prefix_for",
+    "scope_for",
+)
 
 
 class TenantStore(Protocol):
@@ -59,6 +66,26 @@ class MemoryTenantStore:
     def __len__(self) -> int:
         with self._lock:
             return len(self._tenants)
+
+
+def prefix_for(topology: TenantTopology, tenant: Tenant) -> str:
+    """存储键前缀。``isolated`` 才有前缀；``shared`` 靠业务表列过滤。"""
+    if topology is TenantTopology.ISOLATED:
+        return f"{tenant.tenant_id}/"
+    return ""
+
+
+def scope_for(tenant: Tenant):
+    """记忆分域键。``shared`` 拓扑下仍返回租户域——
+    「共用存储」不等于「共用记忆域」，把两者绑一起会让共享拓扑失去隔离。"""
+    return tenant.scope()
+
+
+def ensure_active(tenant: Tenant) -> Tenant:
+    """只有 ``ACTIVE`` 能接入请求。停用/归档都拒绝，不做「只读放行」。"""
+    if not tenant.is_active:
+        raise TenantSuspendedError(tenant.tenant_id, tenant.status.value)
+    return tenant
 
 
 class TenantService:
@@ -168,9 +195,7 @@ class TenantService:
             raise TenantUnknownError(
                 f"租户 {resolved.tenant_id!r} 不存在（来源：{resolved.source}）"
             )
-        if not tenant.is_active:
-            raise TenantSuspendedError(tenant.tenant_id, tenant.status.value)
-        return tenant
+        return ensure_active(tenant)
 
     # ------------------------------------------------------------------ 上下文
     def attach(
@@ -199,15 +224,10 @@ class TenantService:
 
     # ------------------------------------------------------------------ 隔离
     def scope_for(self, tenant: Tenant):
-        """记忆分域键。``shared`` 拓扑下仍返回租户域——
-        「共用存储」不等于「共用记忆域」，把两者绑一起会让共享拓扑失去隔离。"""
-        return tenant.scope()
+        return scope_for(tenant)
 
     def prefix_for(self, tenant: Tenant) -> str:
-        """存储键前缀。``isolated`` 才有前缀；``shared`` 靠业务表列过滤。"""
-        if self._topology is TenantTopology.ISOLATED:
-            return f"{tenant.tenant_id}/"
-        return ""
+        return prefix_for(self._topology, tenant)
 
     def stats(self) -> dict[str, object]:
         """目录概况。管理端「租户」页直接读它。"""
