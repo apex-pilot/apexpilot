@@ -33,6 +33,7 @@ from .errors import (
     UnknownApprovalError,
     UnknownThreadError,
 )
+from .json_file import JsonFileSnapshotStore
 from .models import (
     Checkpoint,
     InterruptStatus,
@@ -69,6 +70,7 @@ __all__ = (
     "ResumePlan",
     "SqlCheckpointStore",
     "SqlInterruptStore",
+    "JsonFileSnapshotStore",
     "plan_resume",
     "prune_with_interrupts",
     # 存储（异步）

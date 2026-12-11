@@ -95,6 +95,14 @@ from .errors import (
     UnreachableNodeError,
 )
 from .event import DeadLetter, Event, EventBus, EventKind, EventStore, RedeliveryReport
+from .execution import (
+    ErrorCategory,
+    ErrorInfo,
+    ExecutionResult,
+    fail,
+    now_ms,
+    ok,
+)
 from .graph import (
     SUPPORTED_SCHEMA_VERSION,
     EdgeSpec,
@@ -353,6 +361,13 @@ __all__ = (
     "PluginStage",
     "PluginLoadError",
     "LoadedPlugin",
+    # 统一执行结果与标准错误
+    "ErrorCategory",
+    "ErrorInfo",
+    "ExecutionResult",
+    "ok",
+    "fail",
+    "now_ms",
     # 配置、日志与异常
     "Settings",
     "SettingsError",
