@@ -18,8 +18,10 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Mapping, Optional, Protocol, Sequence
@@ -35,6 +37,7 @@ __all__ = (
     "MemoryCacheStore",
     "CachingProvider",
     "cache_key",
+    "VersionedCache",
 )
 
 
@@ -428,3 +431,126 @@ class CachingProvider:
             yield chunk
         if key and collected:
             self._store_entry(key, {"kind": "stream", "chunks": collected})
+
+
+@dataclass
+class _VersionedEntry:
+    """一条带版本指纹的缓存：数据 + 写入时的指纹 + 写入时刻。"""
+
+    data: Any
+    fingerprint: str = ""
+    stored_at: float = field(default_factory=time.monotonic)
+
+
+class VersionedCache:
+    """线程安全的「版本指纹 + TTL」进程内缓存。
+
+    ## 与 ``MemoryCacheStore`` 的分工
+
+    ``MemoryCacheStore`` 存的是**模型响应**（payload 必须 JSON 安全，要能塞进 Redis），
+    TTL 到期即失效，语义是"省钱"。
+
+    本类存的是**任意宿主对象**（深拷贝进出，调用方可以随意改），失效条件多一维：
+    除了 TTL，还有**版本指纹**。它解决的是"每轮都读、但绝大多数轮次内容不变"的
+    数据（用户可见技能全集、模型候选列表）：直接缓存会读到旧值，只靠 TTL 又会让
+    「刚改完却要等 5 分钟」变成常态。
+
+    ## 三重失效保障（从强到弱）
+
+    1. **主动失效**：写库后调 :meth:`invalidate`，下一次读立刻拿新值；
+    2. **指纹校验**：读之前用一条轻量聚合（``COUNT(*)`` + ``MAX(updated_at)``）算当前
+       版本，与条目记录的比对——兜住"没走应用写入口"的变更（直接改库、一次性脚本、
+       迁移工具、另一个进程）；
+    3. **TTL 兜底**：超过 ``ttl`` 秒一律重查——兜住指纹覆盖不到的维度（比如文件内容）。
+
+    ## 只能单进程
+
+    进程内 dict，多 worker 各有一份：主动失效只清当前进程，其余进程靠指纹 + TTL 收敛。
+    多实例部署要换共享后端（继承本类重写 ``get`` / ``put`` 即可，对外语义不变）。
+    """
+
+    __slots__ = ("_name", "_ttl", "_max_entries", "_store", "_lock")
+
+    def __init__(self, name: str, ttl: float = 300.0, max_entries: int = 512) -> None:
+        self._name = name
+        self._ttl = float(ttl)
+        self._max_entries = max(1, int(max_entries))
+        self._store: dict[str, _VersionedEntry] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def ttl(self) -> float:
+        return self._ttl
+
+    def get(self, key: str, fingerprint: Optional[str] = None) -> Any | None:
+        """取未过期且指纹一致的数据（返回深拷贝）；否则 ``None``。
+
+        :param key: 桶键（如 ``user_id`` 或 ``user_id|0``）
+        :param fingerprint: 当前版本指纹；``None`` 表示只校验 TTL
+        """
+        if not key:
+            return None
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return None
+            if time.monotonic() - entry.stored_at > self._ttl:
+                self._store.pop(key, None)
+                return None
+            if fingerprint is not None and entry.fingerprint != fingerprint:
+                # 版本变了：视为未命中。顺手删掉，避免占内存也避免下次再比一次。
+                self._store.pop(key, None)
+                return None
+            return copy.deepcopy(entry.data)
+
+    def put(self, key: str, data: Any, fingerprint: str = "") -> None:
+        """写入缓存（深拷贝一份存起来，与调用方持有的对象解耦）。"""
+        if not key:
+            return
+        with self._lock:
+            self._store[key] = _VersionedEntry(
+                data=copy.deepcopy(data), fingerprint=fingerprint
+            )
+            self._evict_locked()
+
+    def invalidate(self, key: str) -> None:
+        """清掉某个桶（写操作后调用）。空 key 忽略。"""
+        if not key:
+            return
+        with self._lock:
+            self._store.pop(key, None)
+
+    def clear(self) -> None:
+        """清空全部（系统级变更 / 运维 / 测试用）。"""
+        with self._lock:
+            self._store.clear()
+
+    def stats(self) -> dict[str, Any]:
+        """缓存统计（排障用）：条目数、未过期数、TTL。"""
+        with self._lock:
+            now = time.monotonic()
+            fresh = sum(
+                1 for e in self._store.values() if now - e.stored_at <= self._ttl
+            )
+            return {
+                "name": self._name,
+                "entries": len(self._store),
+                "fresh": fresh,
+                "ttl": self._ttl,
+            }
+
+    def _evict_locked(self) -> None:
+        """超过上限时按写入时刻淘汰最旧的一批（简单 LRU 近似）。"""
+        overflow = len(self._store) - self._max_entries
+        if overflow <= 0:
+            return
+        ordered = sorted(self._store.items(), key=lambda kv: kv[1].stored_at)
+        for key, _ in ordered[:overflow]:
+            self._store.pop(key, None)
+
+    def __repr__(self) -> str:
+        return f"VersionedCache(name={self._name!r}, entries={len(self._store)}, ttl={self._ttl})"

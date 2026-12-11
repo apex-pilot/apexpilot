@@ -30,6 +30,7 @@ from .cache import (
     CacheStore,
     CachingProvider,
     MemoryCacheStore,
+    VersionedCache,
     cache_key,
 )
 from .compress import SUMMARY_PREFIX, CompressionResult, SummaryCache, compress_history
@@ -168,6 +169,7 @@ __all__ = (
     "CacheStats",
     "CacheStore",
     "MemoryCacheStore",
+    "VersionedCache",
     "CachingProvider",
     "cache_key",
     # 结构化输出

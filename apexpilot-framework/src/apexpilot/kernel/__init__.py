@@ -32,6 +32,12 @@ from .abi import (
     parse_abi,
 )
 from .app import App, create_app
+from .archive import (
+    ZipPolicy,
+    ZipSecurityError,
+    safe_extract,
+    validate_zip,
+)
 from .async_chat import (
     AsyncChatStore,
     AsyncInMemoryChatStore,
@@ -47,6 +53,18 @@ from .audit import (
     NullAuditSink,
     ResourceRef,
     scrub_extra,
+)
+from .budget import (
+    Budget,
+    BudgetExceededError,
+    BudgetTracker,
+    is_under_budget,
+)
+from .cancellation import (
+    CancellationToken,
+    CancellationTokenSource,
+    CancelledError,
+    cancel_on_task,
 )
 from .chat import (
     DEFAULT_PAGE_SIZE as CHAT_DEFAULT_PAGE_SIZE,
@@ -111,6 +129,8 @@ from .graph import (
     NodeSpec,
     Router,
 )
+from .ids import generate_id, is_valid_id
+from .lease import Lease, LeaseLock
 from .logging import get_logger
 from .memory import (
     SCOPE_TYPES,
@@ -139,6 +159,7 @@ from .metrics import (
     MetricsRegistry,
 )
 from .module import McpExposure, ModuleManifest, ModuleRegistry, NodeDecl, RouterSpec
+from .periodic import PeriodicTask
 from .plugin import (
     LoadedPlugin,
     PluginLoader,
@@ -194,6 +215,7 @@ from .storage import (
     unavailable,
 )
 from .trace import Metrics, Span, SpanExporter, TraceContext, Tracer
+from .trace_tree import ExecutionSpan, TraceManager, trace_span
 from .vector import (
     DimensionMismatchError,
     VectorError,
@@ -305,6 +327,33 @@ __all__ = (
     "SpanExporter",
     "Tracer",
     "Metrics",
+    # 执行轨迹树（按 trace_id 聚合，回看用）
+    "ExecutionSpan",
+    "TraceManager",
+    "trace_span",
+    # 执行预算（单次执行的刹车；与 metering 的计费台账正交）
+    "Budget",
+    "BudgetTracker",
+    "BudgetExceededError",
+    "is_under_budget",
+    # 取消令牌（调用树内部的级联取消）
+    "CancellationToken",
+    "CancellationTokenSource",
+    "CancelledError",
+    "cancel_on_task",
+    # 定间隔后台循环（清理/巡检类任务）
+    "PeriodicTask",
+    # 归档解压安全（Zip Slip / Zip Bomb）
+    "ZipPolicy",
+    "ZipSecurityError",
+    "validate_zip",
+    "safe_extract",
+    # 租约锁（单进程；多实例语义见模块文档）
+    "Lease",
+    "LeaseLock",
+    # 可读 ID
+    "generate_id",
+    "is_valid_id",
     # 策略与配额
     "Principal",
     "Action",

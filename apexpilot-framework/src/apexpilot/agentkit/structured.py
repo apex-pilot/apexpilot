@@ -125,9 +125,14 @@ def validate_json(value: Any, schema: Mapping[str, Any], *, path: str = "$") -> 
     """最小 JSON Schema 子集校验。
 
     只支持 ``type`` / ``properties`` / ``required`` / ``items`` / ``enum`` /
-    ``minimum`` / ``maximum`` / ``minLength`` / ``maxLength``。
+    ``minimum`` / ``maximum`` / ``minLength`` / ``maxLength`` / ``minItems`` /
+    ``maxItems`` / ``pattern`` / ``additionalProperties: false``。
     **故意不支持** ``$ref`` / ``allOf``：需要它们说明数据结构已经复杂到该在宿主侧
     用真 schema 库校验，而不是塞进模型协议里。
+
+    ``additionalProperties: false`` 与 ``pattern`` 是工具参数校验的硬需求：
+    模型多传一个字段、少一个必填字段都必须在执行前拦下来（执行期才发现会浪费一次
+    工具调用），正则约束（如路径、ID 形态）也常在工具 schema 里声明。
     """
     errors: list[str] = []
 
@@ -151,6 +156,16 @@ def validate_json(value: Any, schema: Mapping[str, Any], *, path: str = "$") -> 
         maximum = schema.get("maxLength")
         if isinstance(maximum, int) and len(value) > maximum:
             errors.append(f"{path}: 长度 {len(value)} 大于 maxLength={maximum}")
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str) and pattern:
+            import re
+
+            try:
+                if not re.search(pattern, value):
+                    errors.append(f"{path}: 不匹配 pattern {pattern!r}")
+            except re.error:
+                # 宿主写了非法正则：不因为 schema 自身的问题判定数据非法
+                pass
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         low = schema.get("minimum")
@@ -168,12 +183,24 @@ def validate_json(value: Any, schema: Mapping[str, Any], *, path: str = "$") -> 
         for name, sub in properties.items():
             if name in value and isinstance(sub, Mapping):
                 errors.extend(validate_json(value[name], sub, path=f"{path}.{name}"))
+        # 严格模式：多传的字段在执行前就该拒掉（模型最容易「多带一个自以为有用的参数」）
+        if schema.get("additionalProperties") is False:
+            allowed = set(properties)
+            for name in value:
+                if name not in allowed:
+                    errors.append(f"{path}: 不允许的字段 {name!r}")
 
     if isinstance(value, list):
         item_schema = schema.get("items")
         if isinstance(item_schema, Mapping):
             for index, item in enumerate(value):
                 errors.extend(validate_json(item, item_schema, path=f"{path}[{index}]"))
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and len(value) < min_items:
+            errors.append(f"{path}: 数组长度 {len(value)} 小于 minItems={min_items}")
+        max_items = schema.get("maxItems")
+        if isinstance(max_items, int) and len(value) > max_items:
+            errors.append(f"{path}: 数组长度 {len(value)} 大于 maxItems={max_items}")
 
     return errors
 
