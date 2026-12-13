@@ -251,8 +251,13 @@ class Cron:
                 candidate = (candidate + timedelta(hours=1)).replace(minute=0)
                 continue
 
-            # 分钟最多试 60 次，跳一天的上限由外层 4*366 兜住
+            # 分钟只在**当前这一小时内**找：一旦跨到下一小时，hour 可能已经不再匹配
+            # （``0 10 * * *`` 在 10:00 之后应当是次日 10:00，不能返回 11:00），
+            # 所以跨小时就 break 回外层，由外层重新校验月 / 日 / 时。
+            start_hour = candidate.hour
             for _minute in range(60):
+                if candidate.hour != start_hour:
+                    break
                 if candidate.minute in self._minutes:
                     return candidate
                 candidate += timedelta(minutes=1)

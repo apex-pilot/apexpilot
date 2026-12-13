@@ -1,6 +1,8 @@
 """HTTP 接入层：可挂载的 ASGI 应用。
 
-零依赖（手写 ASGI），可被 uvicorn 直接跑，也可挂到 FastAPI/Starlette：
+ASGI 协议层由 Starlette 承担（body 流读取、响应发送、异常时收尾），本层只保留
+业务契约 ``Request`` / ``Response`` / ``Router`` 与中间件链。可以被 uvicorn 直接跑，
+也可以挂到 FastAPI/Starlette：
 
 ```python
 from fastapi import FastAPI
@@ -47,16 +49,12 @@ from .websocket import (
     CLOSE_MESSAGE_TOO_BIG,
     CLOSE_NORMAL,
     CLOSE_POLICY_VIOLATION,
-    FrameReader,
     WebSocket,
     WebSocketApp,
     WebSocketAuth,
     WebSocketDisconnected,
     WebSocketError,
     WebSocketRouter,
-    accept_key,
-    decode_frame,
-    encode_frame,
 )
 
 __all__ = (
@@ -65,14 +63,12 @@ __all__ = (
     "CLOSE_NORMAL",
     "CLOSE_POLICY_VIOLATION",
     "LAYER_ORDER",
-    "FrameReader",
     "WebSocket",
     "WebSocketApp",
     "WebSocketAuth",
     "WebSocketDisconnected",
     "WebSocketError",
     "WebSocketRouter",
-    "accept_key",
     "ApexHttpApp",
     "AuditMiddleware",
     "CORSMiddleware",
@@ -92,8 +88,6 @@ __all__ = (
     "UnifiedResponseMiddleware",
     "build_default_chain",
     "create_asgi_app",
-    "decode_frame",
-    "encode_frame",
     "execution_order",
     "map_error",
 )

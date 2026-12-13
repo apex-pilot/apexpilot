@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import inspect
+import re
 import types
 from dataclasses import dataclass, field
 from typing import (
@@ -48,6 +49,8 @@ __all__ = (
     "register_tools",
     "build_schema",
     "validate_arguments",
+    "PluginToolDef",
+    "build_plugin_tool",
 )
 
 
@@ -168,11 +171,14 @@ def _schema_for(annotation: Any, *, field_name: str) -> tuple[_JSON, bool]:
     )
 
 
-def build_schema(fn: Callable[..., Any]) -> _JSON:
+def build_schema(fn: Callable[..., Any], *, skip: tuple[str, ...] = ()) -> _JSON:
     """从函数签名生成 JSON Schema（``type=object``）。
 
     ``required`` 的判定：既没有默认值、又不是 ``Optional``，才算必需。两者都不满足
     时模型可以省略该参数——把它标成必需会让模型凭空编一个值出来。
+
+    :param skip: 从 Schema 里排除的参数名。用于宿主注入的上下文参数（如插件工具
+        的 ``ctx``）——它们由宿主传入，模型既看不到也不应该去传。
     """
     target = inspect.unwrap(fn)
     signature = inspect.signature(target)
@@ -186,7 +192,10 @@ def build_schema(fn: Callable[..., Any]) -> _JSON:
     properties: _JSON = {}
     required: list[str] = []
 
+    skipped = frozenset(skip)
     for name, parameter in signature.parameters.items():
+        if name in skipped:
+            continue
         if parameter.kind in (
             inspect.Parameter.VAR_POSITIONAL,
             inspect.Parameter.VAR_KEYWORD,
@@ -623,3 +632,59 @@ def register_tools(
 
     for spec in batch:
         registry.register(spec.id, spec.fn, override=override)
+
+
+# ------------------------------------------------------------------ 插件工具
+#: 插件工具名允许的形态：字母/数字/下划线，不以数字开头，最长 64。与宿主内置工具同名规则，
+#: 因为两者最终都会进同一份给模型的工具数组。
+_PLUGIN_TOOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+
+@dataclass(frozen=True)
+class PluginToolDef:
+    """插件作者写的工具在**容器内**的样子：名字 + 描述 + 实现 + 参数 Schema。
+
+    与 :class:`ToolSpec` 的区别是定位：``ToolSpec`` 是宿主侧「能直接调、带 id 与调用形态」的
+    规格；``PluginToolDef`` 是插件进程里「刚从 ``@tool`` 装饰出来、还没注册进任何表」的产物。
+    插件运行时的注册表由宿主侧持有（见 ``runner`` 读 ``TOOL_REGISTRY``），SDK 不存全局态。
+    """
+
+    name: str
+    description: str
+    fn: Callable[..., Any]
+    parameters: _JSON
+    tags: tuple[str, ...] = ()
+
+
+def build_plugin_tool(
+    fn: Callable[..., Any],
+    *,
+    desc: str,
+    name: Optional[str] = None,
+    tags: Iterable[str] = (),
+    skip: Iterable[str] = (),
+) -> PluginToolDef:
+    """把一个可调用对象变成 :class:`PluginToolDef`（校验名字 + 生成参数 Schema）。
+
+    **只做构造，不做注册**：注册与否、注册到哪张表，是插件运行时的事。
+
+    :param fn: 工具实现（同步/异步皆可）。
+    :param desc: 给模型看的描述；空描述直接拒绝——模型靠它判断何时调用。
+    :param name: 工具名，缺省取函数名。
+    :param tags: 可选标签，供宿主分组展示。
+    :param skip: 不进 Schema 的参数名（宿主注入的 ``ctx`` 一类）。
+    """
+    if not desc or not desc.strip():
+        raise ToolError("@tool(desc=...) 不能为空：模型靠它判断何时调用这个工具")
+    tool_name = name or getattr(fn, "__name__", "")
+    if not isinstance(tool_name, str) or not _PLUGIN_TOOL_NAME.fullmatch(tool_name):
+        raise ToolError(
+            f"工具名非法: {tool_name!r}（只允许字母/数字/下划线，且不以数字开头）"
+        )
+    return PluginToolDef(
+        name=tool_name,
+        description=desc.strip(),
+        fn=fn,
+        parameters=build_schema(fn, skip=tuple(skip)),
+        tags=tuple(tags),
+    )

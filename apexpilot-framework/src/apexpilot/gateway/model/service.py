@@ -366,7 +366,7 @@ class ModelGateway:
     async def _call_breaker(func: Any, key: str, *, now: float) -> Any:
         """调用熔断存储，同步/异步实现都接受。
 
-        同步实现（``adapters.redis_store.RedisBreakerStore``）自己持时钟，签名里没有
+        同步实现（宿主自备的 Redis 熔断存储）自己持时钟，签名里没有
         ``now``，所以先用关键字试、``TypeError`` 再退回位置参数。两套签名共存是刻意的：
         内存实现要注入时钟（测试不能睡真实秒数），Redis 实现要取服务端时间。
         """

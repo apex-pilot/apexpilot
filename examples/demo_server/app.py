@@ -84,7 +84,6 @@ from apexpilot.agentkit.engine import (
     RouterRegistry,
     check_cancelled,
     current_event_sink,
-    current_runtime,
     emit,
     event_scope,
     runtime_get,
@@ -5242,6 +5241,10 @@ def build(
     router.get("/audit/state", audit_state)
     router.post("/audit/emit", audit_emit)
 
+    # ToolBridge 管理面板由 create_asgi_app 默认挂上（只读、内存仓库）——这里不再
+    # 显式装配，正是要演示「SDK 使用者什么都不写，起服务就看到 /_tools」。
+    # demo 是对外可达的演示服务，所以开写的事交给想在本机试的人自己去做。
+
     # state 先建出来：链要在 create_asgi_app 之后才能构造，而 /mw/chain 端点又要读它。
     # 用同一个 dict 传递，避免"先构造端点、后补状态"这种顺序耦合。
     demo_state: dict[str, Any] = {
@@ -5266,6 +5269,8 @@ def build(
         error_mapper=_map_demo_error,
         # WS 走单独的 ASGI app（认证方式不同：浏览器 WS 无法自定义请求头）
         websocket=ws_app,
+        # 面板本身由 SDK 默认挂上；对外演示想让人直接打开，所以放行它的路径
+        tool_admin_public=True,
     )
     # 中间件链：Trace / Idempotency / Audit 全局生效，统一响应**只包两个演示端点**。
     #

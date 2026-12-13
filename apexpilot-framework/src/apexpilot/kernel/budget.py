@@ -24,6 +24,17 @@
 子执行（spawn / 子图）用 :meth:`Budget.inherited` 收紧父预算：**只能更严，不能放松**。
 反过来（子执行把自己的上限调大）会让「父层设的总额度」形同虚设，是预算体系最常见的
 失效方式。
+
+## 两个判定入口，别再各写一份
+
+``exceeded()`` 与 ``exhausted()`` 差在边界那一格，不是笔误：
+
+- :meth:`BudgetTracker.exceeded` —— **事后刹车**。动作已经发生，问「现在是否已经超了」。
+  消耗量正好用满不算超（``>``），否则最后一次合法调用会被判成越界。
+- :meth:`BudgetTracker.exhausted` —— **准入判定**。动作还没发生，问「还能不能再做一次」。
+  额度正好用尽就不能再开新动作（``>=``），否则会多花出整整一次调用的量。
+
+两者都用「同一份累计数字」，宿主编排层按语义选一个调用，不要自己写比较。
 """
 
 from __future__ import annotations
@@ -220,6 +231,43 @@ class BudgetTracker:
     def check(self) -> None:
         """超限即抛 :class:`BudgetExceededError`（执行器每步前调用）。"""
         reason = self.exceeded()
+        if reason:
+            raise BudgetExceededError(reason)
+
+    def exhausted(self) -> Optional[str]:
+        """**准入**判定：返回下一个动作是否已被预算挡住；没挡住返回 ``None``。
+
+        与 :meth:`exceeded` 的区别只在边界：消耗量类用 ``>=``（额度正好用满就不能
+        再开一次新动作），截止时间用 ``now >= deadline``（到点即停）。
+
+        典型调用点：「要不要再派一个子 agent」「还能不能发起下一次工具调用」——这类
+        问题问的是**还能不能做**，不是**是否已经超了**。
+
+        **并发不参与准入**：并发是「容量」不是「消耗」——满了应当**等**，不该拒绝
+        （拒绝会让调用方把并发上限当成错误处理）。``max_concurrency`` 只在
+        :meth:`exceeded` 里作异常告警（峰值真超了说明宿主没拦住），以及进快照。
+        """
+        b = self.budget
+        now = time.time()
+        if b.deadline is not None and now >= b.deadline:
+            return "deadline exceeded"
+        if b.max_tokens is not None and self.tokens_used >= b.max_tokens:
+            return f"token budget exhausted ({self.tokens_used}/{b.max_tokens})"
+        if b.max_cost is not None and self.cost_used >= b.max_cost:
+            return f"cost budget exhausted ({self.cost_used:.4f}/{b.max_cost})"
+        if b.max_turns is not None and self.turns >= b.max_turns:
+            return f"turn budget exhausted ({self.turns}/{b.max_turns})"
+        if b.max_tool_calls is not None and self.tool_calls >= b.max_tool_calls:
+            return f"tool-call budget exhausted ({self.tool_calls}/{b.max_tool_calls})"
+        if b.max_duration is not None and self.elapsed_seconds >= b.max_duration:
+            return f"duration budget exhausted ({self.elapsed_seconds:.1f}s/{b.max_duration}s)"
+        if b.max_children is not None and self.children_spawned >= b.max_children:
+            return f"children budget exhausted ({self.children_spawned}/{b.max_children})"
+        return None
+
+    def ensure_room(self) -> None:
+        """准入不通过即抛 :class:`BudgetExceededError`（对应 :meth:`exhausted`）。"""
+        reason = self.exhausted()
         if reason:
             raise BudgetExceededError(reason)
 

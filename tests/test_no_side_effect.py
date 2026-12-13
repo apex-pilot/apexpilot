@@ -132,21 +132,48 @@ raise SystemExit(1 if sys_reads else 0)
 
 
 def test_import_kernel_does_not_configure_root_logger(run_py) -> None:
-    """import 期不建 logger、不改根 logger。"""
+    """import 期不**配置**日志：根 logger 不变，新建的 logger 也全是默认态。
+
+    只拦「配置」不拦「创建」，有两条理由：
+
+    1. 标准库 ``asyncio``（连带 ``concurrent`` / ``concurrent.futures``）在 import 期自己
+       就 ``getLogger(__name__)``，而 kernel 的 ``PeriodicTask`` / ``CancellationToken``
+       本就依赖 asyncio——这部分不可能靠改我们的代码消除；
+    2. 模块级 ``logger = logging.getLogger(__name__)`` 是本包既有惯例（agentkit 三处如此），
+       它只创建 Logger 对象，不挂 handler、不动级别，对宿主零影响。
+
+    真正的风险在 import 期的 ``basicConfig`` / ``addHandler`` / ``setLevel``：那会让宿主
+    应用的日志重复输出、级别被覆盖（``get_logger`` 里那段“宿主已配置就沿用”的分支正是为
+    此存在）。所以断言落在「根 logger 不变」+「新 logger 无 handler / 无 filter / 级别
+    NOTSET」，比数 logger 个数更贴近要防的事。
+    """
     code = """
 import logging
 root = logging.getLogger()
-before = (len(root.handlers), root.level, len(logging.Logger.manager.loggerDict))
+before = (len(root.handlers), root.level)
+before_names = set(logging.Logger.manager.loggerDict)
 import apexpilot.kernel  # noqa: F401
 import apexpilot.kernel.app  # noqa: F401
-after = (len(root.handlers), root.level, len(logging.Logger.manager.loggerDict))
+after = (len(root.handlers), root.level)
+
+created = sorted(set(logging.Logger.manager.loggerDict) - before_names)
+configured = []
+for name in created:
+    obj = logging.Logger.manager.loggerDict[name]
+    if isinstance(obj, logging.PlaceHolder):
+        continue
+    if obj.handlers or obj.filters or obj.level != logging.NOTSET:
+        configured.append((name, len(obj.handlers), len(obj.filters), obj.level))
+
 import sys
-sys.stderr.write(f'BEFORE={before} AFTER={after}')
-raise SystemExit(1 if before != after else 0)
+sys.stderr.write(
+    f'ROOT_BEFORE={before} ROOT_AFTER={after} CREATED={created} CONFIGURED={configured}'
+)
+raise SystemExit(1 if (before != after or configured) else 0)
 """
     proc = run_py(code)
     assert proc.returncode == 0, (
-        f"import 期改动了根 logger 或创建了 logger：{proc.stderr}\n{proc.stdout}"
+        f"import 期配置了日志（根 logger 被改或新 logger 非默认态）：{proc.stderr}\n{proc.stdout}"
     )
 
 

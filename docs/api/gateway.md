@@ -9,7 +9,6 @@
 | [A2A 智能体间协议（服务端）](#gatewaya2a) | 可用 | 让别的智能体来调你——`AgentCard` 声明能力（skills / 输入输出模态 / 是否支持流式），`message/send` 建任务，`tasks/get` 查状态，`tasks/cancel` 取消。任务走六态状态机（submitted / working / input-required / completed / failed / canceled），`input-required` 用来向调用方要补充信息。三个方法都是标准 JSON-RPC 2.0，复用与 MCP 同一份信封实现。 |
 | [幂等（同键只执行一次）](#gatewayidempotency) | 可用 | 带 `Idempotency-Key` 头的写请求（POST/PUT/PATCH）在进程内只执行一次：首个请求执行并缓存结果，后续同键请求直接重放，响应头标 `x-idempotent-replay: true`。并发同键的后来者等首个结果；等不到回 409 而不是再执行一遍。 |
 | [中间件链（10 层固定序）](#gatewaymiddleware-chain) | 可用 | 十条槽位按 ADR-008 固定顺序装配：Trace / SubdomainPreview（留槽）/ CORS / Idempotency / Identity / TenantContext / QuotaMeter / RateLimit / Audit / UnifiedResponse。没装的槽位直接跳过，装了的层顺序不可能被传入顺序改掉。 |
-| [OpenAPI 生成与漂移检测](#gatewayopenapi) | 可用 | 从路由注册表与真实 ASGI 路由生成 OpenAPI 文档，逐项比对声明与实现，报告新增 / 缺失 / 冲突的操作，并把每次变更记成 ChangeEntry。 |
 | [限流接入层（分路由令牌桶）](#gatewayratelimit) | 可用 | 可替换桶存储的令牌桶限流器，按路由与方法配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。存储与判定各有同步与异步两份：宿主用 redis.asyncio 这类异步客户端时走 AsyncBucketStore + AsyncRateLimitService，规则选择与键计算两份共用同一实现。 |
 | [多租户接入层（解析 / 目录 / 隔离前缀）](#gatewaytenant) | 可用 | 从凭证、请求头或域名解析租户，查租户目录校验状态与套餐，再给出 isolated/shared 两种拓扑下的隔离分域键。挂在中间件链的 TenantContext 槽位。目录有同步与异步两份：宿主查关系库时用 AsyncTenantService + AsyncTenantStore，解析优先级与「存在/在服务」的判定两份共用，不会给出两种答案。 |
 | [HTTP 接口转工具（ToolBridge）](#gatewaytool-bridge) | 可用 | 把一个已有 HTTP 接口描述成 ToolSpec 交给 Agent：主机白名单、凭证注入、超时重试、响应裁剪四件事在这一层统一处理，最终产物与 @tool / MCP 工具形状一致。 |
@@ -320,62 +319,6 @@ curl -s localhost:8000/mw/chain -H "authorization: Bearer $TOKEN"
 | `HTTP_401` | 未携带凭证（Identity 层拦下，且该响应本身也被统一响应包装） | 清掉登录态后运行 |
 
 相关：`gateway.unified-response`、`gateway.idempotency`
-
-<a id="gatewayopenapi"></a>
-
-### OpenAPI 生成与漂移检测
-
-- 标识：`gateway.openapi`
-- 状态：**可用**
-
-**是什么。** 从路由注册表与真实 ASGI 路由生成 OpenAPI 文档，逐项比对声明与实现，报告新增 / 缺失 / 冲突的操作，并把每次变更记成 ChangeEntry。
-
-**解决什么。** 手写文档一定会和路由脱节，而脱节的文档比没有更糟——集成方按它排期，联调最后一天才发现路径不存在。生成不碰运行时热路径，只读注册表；漂移检测给出的是「哪条声明对不上哪条路由」，不是一句「版本不一致」。
-
-**不做什么。** 不做 Swagger UI 托管与在线调试台；不做客户端代码生成；不替宿主决定哪些路由要对外暴露（由 manifest 白名单控制）。
-
-#### SDK 用法
-
-```python
-from apexpilot.gateway.openapi import OpenAPIRegistry, OperationSpec
-
-reg = OpenAPIRegistry()
-spec = OperationSpec(method="GET", path="/health", summary="健康检查")
-print(type(reg).__name__, spec.method, spec.path, spec.summary)
-```
-
-#### HTTP 用法
-
-```bash
-# 没有独立 HTTP 端点：文档由宿主在启动时挂到 /openapi.json 等路径。
-# 验证方式见 tester.commands；行为由 sdk/tests/test_openapi.py 钉住。
-```
-
-#### 输入
-
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `method` | `string` | 是 | HTTP 方法<br>例：`"GET"` |
-| `path` | `string` | 是 | 路由路径<br>例：`"/health"` |
-| `secured` | `boolean` | 否 | 该操作是否需要凭证，默认 true<br>例：`true` |
-
-#### 输出
-
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `document` | `object` | 否 | 由注册表生成的 OpenAPI 文档 |
-| `changes` | `array<ChangeEntry>` | 否 | 声明与真实路由的差异清单 |
-| `deprecated` | `array<string>` | 否 | 标记废弃但仍存在的操作 |
-
-#### 错误
-
-
-| 错误码 | 含义 | 怎么复现 |
-|---|---|---|
-| `OpenAPIConflictError` | 同一 method + path 被重复声明且内容不同 | 跑 tests/test_openapi.py 的冲突用例 |
-| `OpenAPINotFoundError` | 声明里查不到指定 operation | 跑同一测试文件里的未声明路由用例 |
-
-相关：`gateway.middleware-chain`、`gateway.unified-response`
 
 <a id="gatewayratelimit"></a>
 

@@ -22,13 +22,10 @@ WebSocket 在服务端只有两件事要做——**认 ASGI 消息**（握手由
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import json
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
 from typing import Any
 
 from ...gateway.auth.errors import AuthError
@@ -39,29 +36,13 @@ __all__ = (
     "CLOSE_MESSAGE_TOO_BIG",
     "CLOSE_NORMAL",
     "CLOSE_POLICY_VIOLATION",
-    "AcceptKey",
-    "Frame",
-    "FrameReader",
     "WebSocket",
     "WebSocketApp",
     "WebSocketAuth",
     "WebSocketDisconnected",
     "WebSocketError",
     "WebSocketRouter",
-    "accept_key",
-    "decode_frame",
-    "encode_frame",
 )
-
-#: RFC 6455 规定的握手固定串。写错不会报错，只会让所有浏览器握手失败。
-_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
-OPCODE_CONTINUATION = 0x0
-OPCODE_TEXT = 0x1
-OPCODE_BINARY = 0x2
-OPCODE_CLOSE = 0x8
-OPCODE_PING = 0x9
-OPCODE_PONG = 0xA
 
 CLOSE_NORMAL = 1000
 CLOSE_GOING_AWAY = 1001
@@ -72,8 +53,6 @@ CLOSE_INTERNAL_ERROR = 1011
 _PARAM = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 _log = logging.getLogger("apexpilot.adapters.http.websocket")
-
-AcceptKey = str
 
 
 class WebSocketError(ApexPilotError):
@@ -86,105 +65,6 @@ class WebSocketDisconnected(WebSocketError):
     单独一类，是为了让 handler 能 ``except WebSocketDisconnected`` 安静退出，
     而不是把「客户端关了页面」当异常上报。
     """
-
-
-# ---------------------------------------------------------------- 握手与帧
-def accept_key(sec_websocket_key: str) -> AcceptKey:
-    """由客户端的 ``Sec-WebSocket-Key`` 算出 ``Sec-WebSocket-Accept``。
-
-    宿主的 ASGI 服务器通常已经做了这件事；提供它是给「自己写裸 socket 服务端」
-    的接入方用，免得他们照着 RFC 手抄一遍（抄错的表现是所有浏览器握手失败）。
-    """
-    if not sec_websocket_key or not sec_websocket_key.strip():
-        raise WebSocketError("Sec-WebSocket-Key 不能为空")
-    digest = hashlib.sha1(  # noqa: S324 - 协议规定，不是安全用途
-        (sec_websocket_key.strip() + _GUID).encode("ascii")
-    ).digest()
-    return base64.b64encode(digest).decode("ascii")
-
-
-@dataclass(frozen=True)
-class Frame:
-    """一个 WebSocket 帧。"""
-
-    opcode: int
-    payload: bytes
-    fin: bool = True
-
-    @property
-    def is_control(self) -> bool:
-        """控制帧（close/ping/pong）。控制帧不可分片，且载荷不超过 125 字节。"""
-        return self.opcode >= 0x8
-
-
-def encode_frame(
-    opcode: int, payload: bytes = b"", *, fin: bool = True, mask: bool = False
-) -> bytes:
-    """编码一个帧。服务端发出的帧**不掩码**（RFC 要求客户端掩码、服务端不掩码）。"""
-    if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
-        raise WebSocketError(f"未知 opcode {opcode!r}")
-    if opcode >= 0x8 and len(payload) > 125:
-        raise WebSocketError(f"控制帧载荷不能超过 125 字节，当前 {len(payload)}")
-
-    header = bytearray()
-    header.append((0x80 if fin else 0x00) | opcode)
-    mask_bit = 0x80 if mask else 0x00
-    length = len(payload)
-    if length < 126:
-        header.append(mask_bit | length)
-    elif length < 65536:
-        header.append(mask_bit | 126)
-        header.extend(length.to_bytes(2, "big"))
-    else:
-        header.append(mask_bit | 127)
-        header.extend(length.to_bytes(8, "big"))
-
-    if not mask:
-        return bytes(header) + payload
-    mask_key = b"\x00\x00\x00\x00"  # 掩码关键帧可预测：仅为协议完整性，不用于安全性
-    return bytes(header) + mask_key + bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
-
-
-def decode_frame(buffer: bytes) -> tuple[Frame, bytes] | None:
-    """从缓冲区解出一个帧，返回 ``(帧, 剩余字节)``；数据不够时返回 ``None``。
-
-    返回剩余字节而不是要求调用方自己切片：分片与粘包都会让「刚好一次读一帧」
-    不成立，把偏移算在调用方手里，一定会有人在某条分支上少加一个长度。
-    """
-    if len(buffer) < 2:
-        return None
-    first, second = buffer[0], buffer[1]
-    fin = bool(first & 0x80)
-    opcode = first & 0x0F
-    masked = bool(second & 0x80)
-    length = second & 0x7F
-    offset = 2
-
-    if length == 126:
-        if len(buffer) < offset + 2:
-            return None
-        length = int.from_bytes(buffer[offset : offset + 2], "big")
-        offset += 2
-    elif length == 127:
-        if len(buffer) < offset + 8:
-            return None
-        length = int.from_bytes(buffer[offset : offset + 8], "big")
-        offset += 8
-
-    mask_key = b""
-    if masked:
-        if len(buffer) < offset + 4:
-            return None
-        mask_key = buffer[offset : offset + 4]
-        offset += 4
-
-    if len(buffer) < offset + length:
-        return None
-
-    payload = buffer[offset : offset + length]
-    if masked:
-        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
-    return Frame(opcode=opcode, payload=payload, fin=fin), buffer[offset + length :]
 
 
 # ---------------------------------------------------------------- 连接
@@ -293,8 +173,7 @@ class WebSocket:
 
         早先这里尝试「看首字节判断控制帧」是错的：ASGI 的 bytes 消息是**数据**，
         一个以 ``0x08`` 开头的合法二进制载荷会被误判成 close 帧——连接莫名断开，
-        且没有任何日志能解释。裸 socket 场景请用 :class:`FrameReader`，
-        在那里帧边界才是真实的。
+        且没有任何日志能解释。帧边界只在服务器的解帧层是真实的，这里拿到的已经是消息。
         """
         while True:
             message = await self._receive()
@@ -363,76 +242,6 @@ class WebSocket:
 
     async def send_json(self, payload: Any) -> None:
         await self.send_text(json.dumps(payload, ensure_ascii=False))
-
-
-
-class FrameReader:
-    """把裸 socket 的字节流翻译成 ASGI 风格消息，并自动应答 ping。
-
-    给「自己写裸 socket 服务器」的接入方：他们拿不到 ``websocket.receive``，
-    只能自己解帧。有了它，同一个 :class:`WebSocket` 既能跑在 ASGI 上，
-    也能跑在自带 TCP 服务上——两边的业务代码一模一样。
-
-    ``read()`` 返回空字节视为对端关闭。帧边界、粘包与**分片拼接**都由本类负责，
-    调用方不需要算任何偏移，也不会拿到半个消息。
-    """
-
-    __slots__ = ("_buffer", "_read", "_write")
-
-    def __init__(
-        self,
-        read: Callable[[], Awaitable[bytes]],
-        write: Callable[[bytes], Awaitable[None]],
-    ) -> None:
-        if not callable(read) or not callable(write):
-            raise TypeError("read 与 write 都必须可调用")
-        self._read = read
-        self._write = write
-        self._buffer = b""
-
-    async def receive(self) -> dict[str, Any]:
-        chunks: list[bytes] = []
-        message_opcode: int | None = None
-
-        while True:
-            decoded = decode_frame(self._buffer)
-            if decoded is None:
-                chunk = await self._read()
-                if not chunk:
-                    return {"type": "websocket.disconnect", "code": CLOSE_GOING_AWAY}
-                self._buffer += chunk
-                continue
-
-            frame, self._buffer = decoded
-
-            if frame.opcode == OPCODE_PING:
-                await self._write(encode_frame(OPCODE_PONG, frame.payload))
-                continue
-            if frame.opcode == OPCODE_PONG:
-                continue
-            if frame.opcode == OPCODE_CLOSE:
-                # 回一个 close 再断：不回的话客户端会一直等到超时
-                await self._write(encode_frame(OPCODE_CLOSE, frame.payload))
-                return {"type": "websocket.disconnect", "code": CLOSE_NORMAL}
-
-            if frame.opcode in (OPCODE_TEXT, OPCODE_BINARY):
-                if message_opcode is not None:
-                    raise WebSocketError("上一条消息还没收完，就收到新的起始帧")
-                message_opcode = frame.opcode
-                chunks.append(frame.payload)
-            elif frame.opcode == OPCODE_CONTINUATION:
-                if message_opcode is None:
-                    raise WebSocketError("收到续帧但没有起始帧")
-                chunks.append(frame.payload)
-            else:
-                raise WebSocketError(f"未知 opcode {frame.opcode!r}")
-
-            if not frame.fin:
-                continue
-            payload = b"".join(chunks)
-            if message_opcode == OPCODE_TEXT:
-                return {"type": "websocket.receive", "text": payload.decode("utf-8")}
-            return {"type": "websocket.receive", "bytes": payload}
 
 
 # ---------------------------------------------------------------- 路由

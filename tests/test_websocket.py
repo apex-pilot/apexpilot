@@ -23,15 +23,11 @@ from apexpilot.adapters.http import (
     CLOSE_NORMAL,
     CLOSE_POLICY_VIOLATION,
     ApexHttpApp,
-    FrameReader,
     Router,
     WebSocket,
     WebSocketApp,
     WebSocketError,
     WebSocketRouter,
-    accept_key,
-    decode_frame,
-    encode_frame,
 )
 
 
@@ -71,56 +67,6 @@ def _socket(channel: Channel, **kwargs: Any) -> WebSocket:
 
 
 # ---------------------------------------------------------------- 握手与帧
-def test_accept_key_matches_rfc_example() -> None:
-    """RFC 6455 §1.3 的样例。这个值错了，所有浏览器握手都会失败。"""
-    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-
-
-def test_accept_key_rejects_empty() -> None:
-    with pytest.raises(WebSocketError):
-        accept_key("   ")
-
-
-@pytest.mark.parametrize("size", [0, 5, 125, 126, 65535, 65536, 70000])
-def test_frame_roundtrip_across_length_encodings(size: int) -> None:
-    """三档长度编码（<126 / 16 位 / 64 位）都要能原样回来。"""
-    payload = b"x" * size
-    encoded = encode_frame(0x2, payload)
-    decoded = decode_frame(encoded)
-    assert decoded is not None
-    frame, rest = decoded
-    assert frame.payload == payload
-    assert rest == b""
-
-
-def test_masked_client_frame_is_unmasked_on_decode() -> None:
-    frame, rest = decode_frame(encode_frame(0x1, b"hello", mask=True))  # type: ignore[misc]
-    assert frame.payload == b"hello"
-    assert rest == b""
-
-
-def test_partial_buffer_returns_none_instead_of_garbage() -> None:
-    encoded = encode_frame(0x1, b"payload")
-    for cut in range(len(encoded)):
-        assert decode_frame(encoded[:cut]) is None
-    assert decode_frame(encoded) is not None
-
-
-def test_two_frames_in_one_buffer_leave_the_rest() -> None:
-    """粘包：一次读进来两帧时，第二帧必须留在剩余缓冲区里。"""
-    buffer = encode_frame(0x1, b"one") + encode_frame(0x1, b"two")
-    first, rest = decode_frame(buffer)  # type: ignore[misc]
-    assert first.payload == b"one"
-    second, rest = decode_frame(rest)  # type: ignore[misc]
-    assert second.payload == b"two"
-    assert rest == b""
-
-
-def test_oversized_control_frame_is_rejected_at_encode() -> None:
-    with pytest.raises(WebSocketError, match="125"):
-        encode_frame(0x9, b"x" * 126)
-
-
 # ---------------------------------------------------------------- 连接语义
 def test_accept_then_send_writes_asgi_messages() -> None:
     channel = Channel()
@@ -177,34 +123,7 @@ def test_receive_returns_text_and_bytes() -> None:
     assert asyncio.run(socket.receive()) == ("bytes", b"\x00\x01")
 
 
-def test_frame_reader_answers_ping_and_assembles_fragments() -> None:
-    """裸 socket 场景：ping 在帧层自动应答，分片要拼成一条完整消息。"""
-    stream = (
-        encode_frame(0x1, "前半".encode(), fin=False)
-        + encode_frame(0x0, "后半".encode())
-        + encode_frame(0x9, b"beat")
-        + encode_frame(0x1, b"done")
-    )
-    written: list[bytes] = []
-    chunks = [stream[:3], stream[3:9], stream[9:]]  # 故意切在帧中间与帧边界上
-
-    async def read() -> bytes:
-        return chunks.pop(0) if chunks else b""
-
-    async def write(data: bytes) -> None:
-        written.append(data)
-
-    reader = FrameReader(read, write)
-    socket = WebSocket(lambda message: asyncio.sleep(0), reader.receive)
-
-    assert asyncio.run(socket.receive()) == ("text", "前半后半".encode())
-    assert asyncio.run(socket.receive()) == ("text", b"done")
-    # ping 的回复必须是一整帧 pong，而不是「一个以 0x0A 开头的二进制数据」
-    decoded = decode_frame(written[0])
-    assert decoded is not None and decoded[0].opcode == 0xA
-
-
-def test_frame_reader_treats_binary_payload_starting_with_0x08_as_data() -> None:
+def test_binary_payload_starting_with_0x08_is_data_not_close() -> None:
     """回归：ASGI 的 bytes 是数据，不能因为首字节像控制帧就当 close 处理。"""
     channel = Channel([{"type": "websocket.receive", "bytes": b"\x08payload"}])
     assert asyncio.run(_socket(channel).receive()) == ("bytes", b"\x08payload")

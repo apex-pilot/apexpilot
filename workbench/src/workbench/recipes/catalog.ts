@@ -878,7 +878,6 @@ export const RECIPES: Recipe[] = [
       'kernel.rbac',
       'gateway.ratelimit',
       'gateway.tenant',
-      'gateway.openapi',
       'kernel.observability',
     ],
     tutorial: '05-service.md',

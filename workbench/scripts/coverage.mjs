@@ -67,14 +67,6 @@ export const MATRIX = [
     note: '凭证 > 头 > 域名 > 默认；头不能覆盖凭证；未知租户不回退默认',
   },
   {
-    id: 'openapi',
-    name: 'OpenAPI 生成与注册表',
-    section: '9.1',
-    kind: 'code',
-    code: ['gateway/openapi'],
-    note: '注册 → 生成 → 查询/管理四条端点；漂移双向可查，文档不指向不存在的端点',
-  },
-  {
     id: 'websocket',
     name: 'WebSocket 接入',
     section: '9.1',
@@ -504,8 +496,10 @@ export const MATRIX = [
     name: '共享后端实现',
     section: 'Q15-27',
     kind: 'code',
-    code: ['adapters/redis_store.py', 'adapters/sql_store.py'],
-    note: 'Redis 五协议 + DB-API 关系库；键按 app 命名空间；不可用即报错不降级',
+    // redis_store.py 已于 2026-12-11 刻意移除（怎么连、连哪个集群是宿主的部署事实），
+    // 这里只剩 DB-API 关系库这一份参考实现。
+    code: ['adapters/sql_store.py'],
+    note: 'DB-API 关系库参考实现；键按 app 命名空间；不可用即报错不降级',
   },
 
   // 2026-12-07 补齐的 6 项：库内 API，用 demo_server 端点包一层让面板能真跑。
@@ -592,10 +586,6 @@ export const EXTRA = [
   {
     feature: 'gateway.tenant',
     reason: '框架级接入层：无独立 HTTP 端点，cli 型 manifest，commands 实跑 SDK 片段与 tests/test_tenant_layer.py',
-  },
-  {
-    feature: 'gateway.openapi',
-    reason: '框架级接入层：无独立 HTTP 端点，cli 型 manifest，commands 实跑 SDK 片段与 tests/test_openapi.py',
   },
   {
     feature: 'gateway.tool-bridge',

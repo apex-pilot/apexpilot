@@ -21,23 +21,31 @@ await 工具、await 数据库。把 async 节点塞进同步引擎，节点返�
 用它就是在事件循环里做同步 IO。本类改走 ``AsyncCheckpointStore``，并在构造期校验
 传入的确实是异步实现——同步版的方法名与异步版完全一样，只能看是不是协程函数。
 
-## 并行分支暂不支持
+## 并行分支
 
-``FanOut`` / ``SendBatch`` 需要把同步的 ``_run_parallel``（线程池）换成
-``asyncio.gather``。这一版不支持，遇到就抛错——静默降级成串行会把并行语义悄悄
-改掉，那比直接报错糟得多。需要时再补。
+``FanOut`` / ``SendBatch`` 用 ``asyncio.gather`` 并发跑：节点分支直接 await，子图
+分支（同步 ``Engine``）放进线程跑，避免在事件循环里阻塞。失败策略与同步版本同义：
+``fail_fast`` 在第一个分支出错时抛错、其余分支不再等待；``collect`` 收齐全部错误后
+汇总抛出。
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import time
 from typing import Any, Mapping
 
-from apexpilot.agentkit.checkpoint import Checkpoint, UnknownThreadError
+from apexpilot.agentkit.checkpoint import (
+    Checkpoint,
+    PendingInterrupt,
+    UnknownThreadError,
+    new_approval_id,
+)
 from apexpilot.agentkit.engine.errors import EngineError, LoopDetectedError, NodeExecutionError
 from apexpilot.agentkit.engine.errors import NodeExecutionError as _NodeExecutionError  # noqa: F401
 from apexpilot.agentkit.engine.events import (
+    FANOUT,
     INTERRUPT,
     NODE_END,
     NODE_ERROR,
@@ -59,9 +67,11 @@ from apexpilot.agentkit.engine.runner import (
     RunResult,
     SendBatch,
     State,
+    _aggregate,
     _checkpoint,
     _fingerprint,
     _Frame,
+    _parallel_items,
 )
 from apexpilot.agentkit.engine.runtime import runtime_scope
 
@@ -96,12 +106,12 @@ class AsyncEngine(Engine):
             **kwargs,
         )
 
-    async def _acurrent_version(self) -> int:
+    async def _acurrent_version(self, thread_id: str) -> int:
         """本线程当前最新的检查点版本；没有存储或没有历史时返回 0。"""
         if self._checkpoints is None:
             return 0
         try:
-            return (await self._checkpoints.latest(self._thread_id)).version
+            return (await self._checkpoints.latest(thread_id)).version
         except UnknownThreadError:
             return 0
 
@@ -113,6 +123,7 @@ class AsyncEngine(Engine):
         *,
         snapshot: Mapping[str, Any] | None,
         version: int,
+        thread_id: str,
     ) -> int:
         """提交一条节点事件：有 sink 交给它原子落库，没有就自己写异步存储。"""
         if sink is not None:
@@ -120,13 +131,53 @@ class AsyncEngine(Engine):
         if snapshot is not None and self._checkpoints is not None:
             await self._checkpoints.save(
                 Checkpoint(
-                    thread_id=self._thread_id,
+                    thread_id=thread_id,
                     version=version,
                     stack=tuple(snapshot["stack"]),
                     state=dict(snapshot["state"]),
                 )
             )
         return -1
+
+    async def _apersist(
+        self,
+        checkpoint: dict[str, Any],
+        node_id: str,
+        request: str,
+        payload: Mapping[str, Any],
+        *,
+        version: int,
+        thread_id: str,
+    ) -> str | None:
+        """中断时落库（协程版）：一个检查点 + 一条待审批。
+
+        同步版 ``_persist`` 调的是 ``self._checkpoints.save(...)``；异步存储的 ``save``
+        返回协程，不 ``await`` 就永远不落盘（只留一条 RuntimeWarning），于是「审批挂起了、
+        恢复时找不到检查点」。所以协程执行器必须走这个版本，不能复用同步那个。
+        """
+        if self._checkpoints is None or self._interrupts is None:
+            return None
+
+        await self._checkpoints.save(
+            Checkpoint(
+                thread_id=thread_id,
+                version=version,
+                stack=tuple(checkpoint["stack"]),
+                state=dict(checkpoint["state"]),
+            )
+        )
+        approval_id = new_approval_id()
+        await self._interrupts.create(
+            PendingInterrupt(
+                approval_id=approval_id,
+                thread_id=thread_id,
+                checkpoint_version=version,
+                node_id=node_id,
+                request=request,
+                payload=dict(payload),
+            )
+        )
+        return approval_id
 
     async def arun(
         self,
@@ -137,6 +188,7 @@ class AsyncEngine(Engine):
         on_event: EventSink | None = None,
         run_id: str | None = None,
         deadline: float | None = None,
+        thread_id: str | None = None,
     ) -> RunResult:
         """跑一次（协程版）。参数语义与 :meth:`Engine.run` 完全一致。
 
@@ -152,6 +204,7 @@ class AsyncEngine(Engine):
                 on_event=on_event,
                 run_id=run_id,
                 deadline=deadline,
+                thread_id=thread_id,
             )
 
     async def _arun(
@@ -162,9 +215,12 @@ class AsyncEngine(Engine):
         on_event: EventSink | None = None,
         run_id: str | None = None,
         deadline: float | None = None,
+        thread_id: str | None = None,
     ) -> RunResult:
         started = time.perf_counter()
-        resolved_run_id = str(run_id or self._thread_id)
+        # 线程号逐次解析（构造期值只是默认），与同步版语义一致。
+        resolved_thread_id = str(thread_id or self._thread_id)
+        resolved_run_id = str(run_id or resolved_thread_id)
         deadline_at = time.perf_counter() + deadline if deadline is not None else None
         if self._control is not None:
             self._control.set_state(resolved_run_id, RunState.RUNNING)
@@ -187,14 +243,14 @@ class AsyncEngine(Engine):
             trace = [f["graph_id"] + ":" + n for f in resume["stack"] for n in f["path"]]
 
         branch_errors: list[BranchError] = []
-        version_cursor = await self._acurrent_version()
+        version_cursor = await self._acurrent_version(resolved_thread_id)
 
         self._emit(
             on_event,
             RUN_START,
             {
                 "graph_id": self._graph.id,
-                "thread_id": self._thread_id,
+                "thread_id": resolved_thread_id,
                 "entry": self._graph.entry,
                 "resumed": resume is not None,
                 "stack_depth": len(stack),
@@ -213,6 +269,7 @@ class AsyncEngine(Engine):
                     started=started,
                     stack=stack,
                     on_event=on_event,
+                    thread_id=resolved_thread_id,
                 )
             if steps >= self._max_steps:
                 raise LoopDetectedError(
@@ -250,6 +307,7 @@ class AsyncEngine(Engine):
                 },
                 snapshot=start_snapshot,
                 version=version_cursor,
+                thread_id=resolved_thread_id,
             )
 
             if spec.type in self._subgraphs:
@@ -285,16 +343,18 @@ class AsyncEngine(Engine):
                     started=started,
                     stack=stack,
                     on_event=on_event,
+                    thread_id=resolved_thread_id,
                 )
             except NodeInterrupt as signal:
                 version_cursor += 1
                 checkpoint = _checkpoint(stack, work)
-                approval_id = self._persist(
+                approval_id = await self._apersist(
                     checkpoint,
                     frame.node_id,
                     signal.request,
                     signal.payload,
                     version=version_cursor,
+                    thread_id=resolved_thread_id,
                 )
                 self._emit(
                     on_event,
@@ -363,11 +423,26 @@ class AsyncEngine(Engine):
             )
 
             if isinstance(out, (FanOut, SendBatch)):
-                raise EngineError(
-                    "AsyncEngine 暂不支持并行分支（FanOut / SendBatch）；"
-                    "需要的话把 _run_parallel 的线程池换成 asyncio.gather"
+                items, strategy = _parallel_items(out)
+                self._emit(
+                    on_event,
+                    FANOUT,
+                    {
+                        "node_id": frame.node_id,
+                        "step": steps,
+                        "branches": [target for target, _ in items],
+                        "strategy": strategy,
+                    },
                 )
-            if isinstance(out, Command):
+                delta, errors = await _arun_parallel(
+                    self, items, frame.graph, work, strategy, tuple(trace), on_event
+                )
+                work.update(delta)
+                branch_errors.extend(errors)
+                nxt = self._route(
+                    frame.graph, spec, work, exclude=frozenset(t for t, _ in items)
+                )
+            elif isinstance(out, Command):
                 work.update(out.update)
                 nxt = out.goto
             else:
@@ -391,6 +466,7 @@ class AsyncEngine(Engine):
                         started=started,
                         stack=stack,
                         on_event=on_event,
+                        thread_id=resolved_thread_id,
                     )
                 status = "done_with_errors" if branch_errors else "done"
                 if self._control is not None:
@@ -437,3 +513,120 @@ def _require_async_store(store: Any, *, name: str, method: str) -> None:
             f"{name} 必须是异步实现（AsyncCheckpointStore / AsyncInterruptStore），"
             f"收到的是同步 store：{type(store).__name__}.{method} 不是协程"
         )
+
+
+async def _arun_parallel(
+    engine: "AsyncEngine",
+    items: list[tuple[str, Mapping[str, Any]]],
+    graph: Any,
+    state: State,
+    strategy: str,
+    path: tuple[str, ...],
+    on_event: EventSink | None = None,
+) -> tuple[State, list[BranchError]]:
+    """并发跑多个 ``(target, arg)``。
+
+    与同步版 ``Engine._run_parallel`` 同义，区别只在调度：异步节点直接 ``await``，
+    子图分支是同步 ``Engine``，用 ``asyncio.to_thread`` 放进线程跑，避免阻塞事件循环。
+    失败策略：``fail_fast`` 首个分支出错即抛；``collect`` 收齐后由 ``_aggregate`` 汇总。
+    """
+    if not items:
+        return {}, []
+
+    async def run_one(item: tuple[str, Mapping[str, Any]]) -> tuple[Mapping[str, Any], bool]:
+        target, arg = item
+        spec = engine._specs[(graph.id, target)]
+        local = dict(state)
+        local.update(arg)
+
+        engine._emit(
+            on_event,
+            NODE_START,
+            {"node_id": target, "node_type": spec.type, "graph_id": graph.id, "branch": True},
+        )
+        try:
+            if spec.type in engine._subgraphs:
+                sub = engine._subgraphs[spec.type]
+                sub_engine = Engine(
+                    sub,
+                    engine._nodes,
+                    engine._routers,
+                    subgraphs=engine._subgraphs,
+                    reducers=engine._reducers,
+                    max_steps=engine._max_steps,
+                    loop_window=engine._loop_window,
+                )
+                result = await asyncio.to_thread(sub_engine.run, local)
+                if result.status == "interrupted":
+                    raise EngineError(
+                        f"并行分支 {target!r} 内的子图在节点 "
+                        f"{result.interrupt.node_id if result.interrupt else '?'} 中断："
+                        "多分支各自的中断点无法收敛成一个恢复点"
+                    )
+                engine._emit(
+                    on_event,
+                    NODE_END,
+                    {"node_id": target, "branch": True, "entered_subgraph": sub.id},
+                )
+                return result.state, True
+
+            impl = engine._nodes.resolve(spec.type)
+            out = impl(spec.config, local)
+            if inspect.isawaitable(out):
+                out = await out
+        except Exception as exc:  # noqa: BLE001 - 记录后原样抛出，语义不变
+            engine._emit(
+                on_event,
+                NODE_ERROR,
+                {
+                    "node_id": target,
+                    "branch": True,
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                },
+            )
+            raise
+
+        engine._emit(
+            on_event,
+            NODE_END,
+            {
+                "node_id": target,
+                "branch": True,
+                "changed_keys": sorted(out.keys()) if isinstance(out, Mapping) else [],
+            },
+        )
+        return (out if isinstance(out, Mapping) else {}), False
+
+    def merge(merged: State, payload: Mapping[str, Any], from_subgraph: bool) -> None:
+        if from_subgraph:
+            merged.update(payload)  # 子图已自行归并，这里只覆盖
+            return
+        for key, value in payload.items():
+            engine._merge_value(merged, key, value, state)
+
+    merged: State = {}
+    errors: list[BranchError] = []
+
+    if strategy == "fail_fast":
+        results = await asyncio.gather(*(run_one(item) for item in items))
+        for payload, from_subgraph in results:
+            merge(merged, payload, from_subgraph)
+        return merged, errors
+
+    outcomes = await asyncio.gather(*(run_one(item) for item in items), return_exceptions=True)
+    for (target, _arg), outcome in zip(items, outcomes):
+        if isinstance(outcome, BaseException):
+            errors.append(
+                BranchError(
+                    branch=target,
+                    error=NodeExecutionError(target, path, outcome, branch=target),
+                )
+            )
+            continue
+        payload, from_subgraph = outcome
+        merge(merged, payload, from_subgraph)
+
+    if errors:
+        raise _aggregate(errors)
+    return merged, errors

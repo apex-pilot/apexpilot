@@ -1,8 +1,8 @@
 """HTTP 接入层的基础类型。
 
-不引入任何第三方库：手写 ASGI callable 就能被 uvicorn / FastAPI / Starlette 直接挂载，
-而引入框架会把「怎么暴露」变成 SDK 的决定。这里的定位是**能被挂载的样板**，
-不是框架。
+``Request`` / ``Response`` 是**业务契约**：处理器只认这两个类型，不认框架。
+ASGI 协议层（scope/receive/send、body 流、响应发送）由 :mod:`~apexpilot.adapters.http.app`
+交给 Starlette 处理，所以换底座不需要动任何一个处理器。
 """
 
 from __future__ import annotations

@@ -54,6 +54,7 @@ from .audit import (
     ResourceRef,
     scrub_extra,
 )
+from .blob_store import BoundedBlobStore
 from .budget import (
     Budget,
     BudgetExceededError,
@@ -120,6 +121,16 @@ from .execution import (
     fail,
     now_ms,
     ok,
+)
+from .execution_state import (
+    TERMINAL_EXECUTION_STATES,
+    TERMINAL_NODE_STATES,
+    ExecutionState,
+    NodeState,
+    is_terminal_execution_state,
+    is_terminal_node_state,
+    validate_execution_transition,
+    validate_node_transition,
 )
 from .graph import (
     SUPPORTED_SCHEMA_VERSION,
@@ -206,6 +217,7 @@ from .scheduler import (
     Scheduler,
 )
 from .settings import TENANT_ISOLATION_APP_MANAGED, VALID_ISOLATIONS, Settings
+from .signed_url import SignedUrlPolicy, UrlSigner
 from .storage import (
     FileStore,
     ObjectStore,
@@ -224,6 +236,7 @@ from .vector import (
     VectorStore,
     cosine_similarity,
 )
+from .workqueue import PriorityTaskQueue, QueueGroup, ResizableSemaphore
 
 __all__ = (
     # 工厂与外壳
@@ -414,6 +427,14 @@ __all__ = (
     "ErrorCategory",
     "ErrorInfo",
     "ExecutionResult",
+    "ExecutionState",
+    "NodeState",
+    "TERMINAL_EXECUTION_STATES",
+    "TERMINAL_NODE_STATES",
+    "is_terminal_execution_state",
+    "is_terminal_node_state",
+    "validate_execution_transition",
+    "validate_node_transition",
     "ok",
     "fail",
     "now_ms",
@@ -437,4 +458,13 @@ __all__ = (
     "ScheduleError",
     "CronError",
     "DuplicateJobError",
+    # 有界落盘 KV（内容寻址 + LRU + TTL）
+    "BoundedBlobStore",
+    # 短期签名 URL（HMAC + 用途隔离派生）
+    "SignedUrlPolicy",
+    "UrlSigner",
+    # 异步工作队列三件
+    "PriorityTaskQueue",
+    "QueueGroup",
+    "ResizableSemaphore",
 )

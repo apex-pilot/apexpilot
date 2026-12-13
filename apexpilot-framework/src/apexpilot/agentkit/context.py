@@ -55,13 +55,26 @@ __all__ = (
     "TemplateNotFoundError",
     "TemplateSource",
     "TemplateSourceError",
+    "MESSAGE_OVERHEAD",
+    "MESSAGE_OVERHEAD_DOC",
     "TokenCounter",
     "count_message",
     "count_tool",
 )
 
-#: 每条消息的固定开销（role 标记、分隔符）。低估它的后果是"明明算准了还是超"。
+#: 每条消息的固定开销（role 标记、分隔符）。
+#:
+#: 默认值刻意取保守侧（宁可高估）：高估只浪费一点预算，低估会算出「还放得下」
+#: 而实际发出去被供应商截断。
 MESSAGE_OVERHEAD = 4
+
+#: 供应商文档口径的每条消息开销（OpenAI Chat Completions：``tokens_per_message=3``；
+#: 另有末尾回复起始的 3，由各宿主的 ``count_messages`` 自己加）。
+#:
+#: 两个值同时存在不是口径分叉，而是两种用途：**预算守卫要保守（MESSAGE_OVERHEAD）**、
+#: **成本估算与展示要接近真值（本常量）**。具体取哪个由宿主在构造期决定，不要在
+#: 调用点用布尔开关切换。
+MESSAGE_OVERHEAD_DOC = 3
 
 
 class ContextOverflowError(ApexPilotError):
@@ -136,9 +149,17 @@ class HeuristicCounter:
         return cjk + (rest + 3) // 4
 
 
-def count_message(message: Message, counter: TokenCounter) -> int:
-    """一条消息的 token 数。工具调用已包含在 ``message_text`` 里，不重复加。"""
-    return MESSAGE_OVERHEAD + counter.count(message_text(message))
+def count_message(
+    message: Message, counter: TokenCounter, *, overhead: int = MESSAGE_OVERHEAD
+) -> int:
+    """一条消息的 token 数。工具调用已包含在 ``message_text`` 里，不重复加。
+
+    ``overhead`` 默认用保守值 :data:`MESSAGE_OVERHEAD`；要按供应商文档口径（OpenAI
+    ``tokens_per_message=3``）计的宿主显式传值。
+    """
+    if overhead < 0:
+        raise ValueError(f"overhead 不能为负，当前为 {overhead!r}")
+    return overhead + counter.count(message_text(message))
 
 
 def count_tool(tool: Any, counter: TokenCounter) -> int:

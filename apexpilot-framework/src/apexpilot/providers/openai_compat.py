@@ -28,8 +28,14 @@ import threading
 import urllib.request
 from typing import Any, AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 
-from ..agentkit.message import BlockKind, Message, Role, ToolCall
-from ..agentkit.model import BaseModelProvider, ModelCapabilities, ModelChunk, Usage
+from ..agentkit.message import BlockKind, ContentBlock, Message, Role, ToolCall
+from ..agentkit.model import (
+    BaseModelProvider,
+    ModelCapabilities,
+    ModelCapabilityError,
+    ModelChunk,
+    Usage,
+)
 
 __all__ = ("OpenAICompatibleProvider",)
 
@@ -299,22 +305,70 @@ def normalize_base_url(base_url: str) -> str:
     return (normalized or base_url).rstrip("/")
 
 
+def _text_of_blocks(message: Message) -> str:
+    """TEXT 与 JSON 块都按文本发出。"""
+    return "".join(
+        block.text or ""
+        for block in message.content
+        if block.kind in (BlockKind.TEXT, BlockKind.JSON)
+    )
+
+
+def _data_url_payload(block: ContentBlock) -> tuple[str, str]:
+    """``data:<mime>;base64,<data>`` → ``(mime, data)``。"""
+    url = block.url or ""
+    if not url.startswith("data:"):
+        raise ModelCapabilityError(
+            f"{block.kind.value} 块只支持 data: URL（OpenAI 兼容协议不接受外部媒体 URL），"
+            f"收到 {url[:60]!r}"
+        )
+    header, _, data = url.partition(",")
+    mime = header[len("data:") :].split(";")[0] or (block.mime or "")
+    return mime, data
+
+
+def _audio_part(block: ContentBlock) -> dict[str, Any]:
+    """AUDIO → ``input_audio``（OpenAI 规范形状，只接受 base64 内联）。"""
+    mime, data = _data_url_payload(block)
+    fmt = (mime.split("/")[-1] or "").lower() or "wav"
+    return {"type": "input_audio", "input_audio": {"data": data, "format": fmt}}
+
+
+def _video_part(block: ContentBlock) -> dict[str, Any]:
+    """VIDEO → ``video_url``。
+
+    非 OpenAI 标准形状（与 ``image_url`` 对称）：vLLM / 部分网关接受它，不支持的
+    供应商会返回 400。能不能走到这里由 ``ModelCapabilities.supports_video`` 决定，
+    默认 False。
+    """
+    return {"type": "video_url", "video_url": {"url": block.url}}
+
+
 def _to_openai(message: Message) -> dict[str, Any]:
     """``Message`` → OpenAI 兼容消息。
 
-    只映射文本块：图片 / 音频块在这里被**显式丢掉**，不假装支持多模态 —— 真要支持，
-    得按供应商的 ``image_url`` 形状逐块转换，而不是把 url 塞进 ``content``。
+    每类块要么落到请求里，要么**明确报错**。静默丢弃是这里最坏的失败方式：
+    请求成功、模型答非所问，调用方看不出任何异常（历史上图片和音频都吃过这个亏）。
     """
-    text = "".join(block.text or "" for block in message.content if block.kind is BlockKind.TEXT)
-    # 图片块走 image_url。不拼进来等于把宿主注入的图丢掉，而调用方看不出任何异常——
-    # 只会在「工具跑了、模型答非所问」这种症状上体现。
-    images = [block for block in message.content if block.kind is BlockKind.IMAGE and block.url]
-    if images:
-        parts: list[dict[str, Any]] = []
+    text = _text_of_blocks(message)
+    parts: list[dict[str, Any]] = []
+    for block in message.content:
+        if block.kind in (BlockKind.TEXT, BlockKind.JSON):
+            continue  # 已并入 text
+        if block.kind is BlockKind.IMAGE:
+            if block.url:
+                parts.append({"type": "image_url", "image_url": {"url": block.url}})
+        elif block.kind is BlockKind.AUDIO:
+            parts.append(_audio_part(block))
+        elif block.kind is BlockKind.VIDEO:
+            parts.append(_video_part(block))
+        else:  # FILE
+            raise ModelCapabilityError(
+                "OpenAI 兼容协议没有 file 块形状：请先把文件内容转成文本或图片再发送"
+            )
+    if parts:
         if text:
-            parts.append({"type": "text", "text": text})
-        for block in images:
-            parts.append({"type": "image_url", "image_url": {"url": block.url}})
+            parts.insert(0, {"type": "text", "text": text})
         content: Any = parts
     else:
         content = text
@@ -392,7 +446,17 @@ def _completed(calls: dict[int, dict[str, str]]) -> list[ToolCall]:
 def _usage_of(raw: Mapping[str, Any]) -> Usage:
     # 供应商口径是 prompt/completion，SDK 口径是 input/output：在这里翻译，
     # 不要指望上层记住两套名字
+    #
+    # 缓存命中量取两个字段：OpenAI 原生与多数网关填 prompt_tokens_details.cached_tokens；
+    # DeepSeek 的 OpenAI 兼容层不填该嵌套字段，只给 prompt_cache_hit_tokens。
+    details = raw.get("prompt_tokens_details")
+    cached = 0
+    if isinstance(details, Mapping):
+        cached = int(details.get("cached_tokens") or 0)
+    if not cached:
+        cached = int(raw.get("prompt_cache_hit_tokens") or 0)
     return Usage(
         input_tokens=int(raw.get("prompt_tokens") or 0),
         output_tokens=int(raw.get("completion_tokens") or 0),
+        cache_read_tokens=cached,
     )

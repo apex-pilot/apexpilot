@@ -38,7 +38,7 @@ import urllib.request
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping, Sequence
 
-__all__ = ("OAuthClient", "OAuthError", "OAuthToken")
+__all__ = ("OAuthClient", "OAuthError", "OAuthToken", "new_pkce_pair")
 
 logger = logging.getLogger(__name__)
 
@@ -183,12 +183,12 @@ class OAuthClient:
         返回 ``(url, code_verifier)``。用户把 url 交给浏览器，回调拿到 ``code`` 后
         调 :meth:`exchange`——``code_verifier`` 可以不传，本类会记住最近一次生成的。
         """
-        verifier = _new_verifier()
+        verifier, challenge = new_pkce_pair()
         self._pending_verifier = verifier
         params = {
             "response_type": "code",
             "client_id": self._client_id,
-            "code_challenge": _challenge(verifier),
+            "code_challenge": challenge,
             "code_challenge_method": "S256",
             "state": state or _new_state(),
         }
@@ -305,6 +305,23 @@ class OAuthClient:
 
 
 # --------------------------------------------------------------------- 工具
+
+
+def new_pkce_pair() -> tuple[str, str]:
+    """生成一对 PKCE 参数：``(code_verifier, code_challenge)``，方法固定 S256。
+
+    单独公开出来，是因为**不是所有宿主都能用 :class:`OAuthClient`**：ApexPilot
+    的 connector OAuth 要按自己的 state 存储、自己的 HTTP 客户端（json/form 两种
+    请求体、飞书的业务错误码）走流程，但它仍然需要一对**正确**的 PKCE 参数。
+    把这两行留在各宿主里重写，就等于把「S256 摘要是不是 base64url 无填充」这种
+    细节复制 N 份——写错的时候表现为「授权服务器说 code_verifier 不匹配」，
+    排查成本极高。
+
+    返回的 verifier 是 43~128 字符的 URL 安全串（RFC 7636 §4.1）；challenge 是
+    ``base64url(sha256(verifier))`` 去掉尾部 ``=``（§4.2）。
+    """
+    verifier = _new_verifier()
+    return verifier, _challenge(verifier)
 
 
 def _new_verifier() -> str:

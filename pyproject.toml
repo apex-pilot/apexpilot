@@ -34,3 +34,6 @@ known-first-party = ["apexpilot"]
 "scripts/*" = ["T20"]
 # demo 应用同样是「给人看的命令行产物」，不是被 import 的库代码。
 "examples/*" = ["T20"]
+# 内联管理页面的 HTML/CSS/JS 是「数据」不是 Python 代码：按 100 列拆行只会让它不可读，
+# 也不该为了过 lint 把一份单文件页面拆成拼接片段。
+"apexpilot-framework/src/apexpilot/gateway/tool_bridge/admin.py" = ["E501"]

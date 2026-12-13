@@ -198,6 +198,11 @@ class Engine:
         return self._node_checkpoints
 
     @property
+    def interrupts(self) -> InterruptStore | None:
+        """待审批存储。与 ``checkpoints`` **成对**存在：只给一半会在构造期就报错。"""
+        return self._interrupts
+
+    @property
     def checkpoints(self) -> CheckpointStore | None:
         return self._checkpoints
 
@@ -249,12 +254,12 @@ class Engine:
             _log.warning("事件 sink 处理 %s 失败，已忽略", event_type, exc_info=True)
             return -1
 
-    def _current_version(self) -> int:
+    def _current_version(self, thread_id: str) -> int:
         """本线程当前的最新检查点版本；没有存储或没有历史时返回 0。"""
         if self._checkpoints is None:
             return 0
         try:
-            return self._checkpoints.latest(self._thread_id).version
+            return self._checkpoints.latest(thread_id).version
         except UnknownThreadError:
             return 0
 
@@ -266,6 +271,7 @@ class Engine:
         *,
         snapshot: Mapping[str, Any] | None,
         version: int,
+        thread_id: str,
     ) -> int:
         """提交一条节点事件，按需把状态快照一起原子落库。
 
@@ -280,7 +286,7 @@ class Engine:
         if snapshot is not None and self._checkpoints is not None:
             self._checkpoints.save(
                 Checkpoint(
-                    thread_id=self._thread_id,
+                    thread_id=thread_id,
                     version=version,
                     stack=tuple(snapshot["stack"]),
                     state=dict(snapshot["state"]),
@@ -298,6 +304,7 @@ class Engine:
         on_event: EventSink | None = None,
         run_id: str | None = None,
         deadline: float | None = None,
+        thread_id: str | None = None,
     ) -> RunResult:
         """跑一次。
 
@@ -308,6 +315,9 @@ class Engine:
             **同一 thread 并发跑两次必须显式传不同的 run_id**，否则取消会串台。
         :param deadline: 软超时（秒）。到点后在**下一个节点边界**转成取消——不打断
             正在跑的节点，理由见 :mod:`apexpilot.agentkit.engine.runcontrol`。
+        :param thread_id: 本次运行落在哪个线程（检查点、待审批按它归档）。默认取构造期的
+            ``thread_id``；**一个引擎服务多个会话时必须逐次传**，否则所有会话的图状态会
+            写进同一个线程：``/compact`` 读不到自己的快照，会话之间还会互相污染。
 
         执行期间 sink 与 runtime 都放在上下文里：节点与工具用 :func:`~.events.emit`
         发业务事件、用 :func:`~.runtime.runtime_get` 取外部依赖，不必自己持有。
@@ -319,6 +329,7 @@ class Engine:
                 on_event=on_event,
                 run_id=run_id,
                 deadline=deadline,
+                thread_id=thread_id,
             )
 
     def _run(
@@ -329,9 +340,12 @@ class Engine:
         on_event: EventSink | None = None,
         run_id: str | None = None,
         deadline: float | None = None,
+        thread_id: str | None = None,
     ) -> RunResult:
         started = time.perf_counter()
-        resolved_run_id = str(run_id or self._thread_id)
+        # 线程号逐次解析（构造期值只是默认）：解析一次、往下传，运行期不再判断。
+        resolved_thread_id = str(thread_id or self._thread_id)
+        resolved_run_id = str(run_id or resolved_thread_id)
         deadline_at = time.perf_counter() + deadline if deadline is not None else None
         if self._control is not None:
             self._control.set_state(resolved_run_id, RunState.RUNNING)
@@ -354,14 +368,14 @@ class Engine:
             trace = [f["graph_id"] + ":" + n for f in resume["stack"] for n in f["path"]]
 
         branch_errors: list[BranchError] = []
-        version_cursor = self._current_version()
+        version_cursor = self._current_version(resolved_thread_id)
 
         self._emit(
             on_event,
             RUN_START,
             {
                 "graph_id": self._graph.id,
-                "thread_id": self._thread_id,
+                "thread_id": resolved_thread_id,
                 "entry": self._graph.entry,
                 "resumed": resume is not None,
                 "stack_depth": len(stack),
@@ -381,6 +395,7 @@ class Engine:
                     started=started,
                     stack=stack,
                     on_event=on_event,
+                    thread_id=resolved_thread_id,
                 )
             if steps >= self._max_steps:
                 raise LoopDetectedError(
@@ -422,6 +437,7 @@ class Engine:
                 },
                 snapshot=start_snapshot,
                 version=version_cursor,
+                thread_id=resolved_thread_id,
             )
 
             # 子图：压栈。也要发 node_end，否则 node_start 没有配对项，
@@ -457,6 +473,7 @@ class Engine:
                     started=started,
                     stack=stack,
                     on_event=on_event,
+                    thread_id=resolved_thread_id,
                 )
             except NodeInterrupt as signal:
                 version_cursor += 1
@@ -467,6 +484,7 @@ class Engine:
                     signal.request,
                     signal.payload,
                     version=version_cursor,
+                    thread_id=resolved_thread_id,
                 )
                 self._emit(
                     on_event,
@@ -586,6 +604,7 @@ class Engine:
                         started=started,
                         stack=stack,
                         on_event=on_event,
+                        thread_id=resolved_thread_id,
                     )
                 status = "done_with_errors" if branch_errors else "done"
                 if self._control is not None:
@@ -710,6 +729,7 @@ class Engine:
         started: float,
         stack: list[_Frame],
         on_event: EventSink | None,
+        thread_id: str,
     ) -> RunResult:
         """把"停止"收敛成一次可解释的结束：状态落地 + 审计 + 事件 + 返回。
 
@@ -720,7 +740,7 @@ class Engine:
             self._control.set_state(request.run_id, RunState.CANCELLED)
         self._write_cancel_audit(request)
 
-        checkpoint = self._latest_checkpoint(stack, work)
+        checkpoint = self._latest_checkpoint(stack, work, thread_id)
         self._emit(
             on_event,
             CANCEL,
@@ -753,11 +773,13 @@ class Engine:
             _checkpoint=checkpoint,
         )
 
-    def _latest_checkpoint(self, stack: list[_Frame], work: State) -> dict[str, Any]:
+    def _latest_checkpoint(
+        self, stack: list[_Frame], work: State, thread_id: str
+    ) -> dict[str, Any]:
         """取最近一次落盘的检查点；还没有（或没配存储）就用当前内存快照。"""
         if self._checkpoints is not None:
             try:
-                latest = self._checkpoints.latest(self._thread_id)
+                latest = self._checkpoints.latest(thread_id)
             except UnknownThreadError:
                 return _checkpoint(stack, work)
             return {"stack": list(latest.stack), "state": dict(latest.state)}
@@ -792,6 +814,7 @@ class Engine:
         payload: Mapping[str, Any],
         *,
         version: int,
+        thread_id: str,
     ) -> str | None:
         """中断时落库：一个检查点 + 一条待审批。没有配置存储就返回 ``None``。
 
@@ -804,7 +827,7 @@ class Engine:
 
         self._checkpoints.save(
             Checkpoint(
-                thread_id=self._thread_id,
+                thread_id=thread_id,
                 version=version,
                 stack=tuple(checkpoint["stack"]),
                 state=dict(checkpoint["state"]),
@@ -814,7 +837,7 @@ class Engine:
         self._interrupts.create(
             PendingInterrupt(
                 approval_id=approval_id,
-                thread_id=self._thread_id,
+                thread_id=thread_id,
                 checkpoint_version=version,
                 node_id=node_id,
                 request=request,

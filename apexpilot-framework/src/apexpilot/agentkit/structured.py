@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..kernel.errors import ApexPilotError
 from .message import Message
@@ -34,6 +34,7 @@ __all__ = (
     "parse_json_text",
     "to_instruction",
     "validate_json",
+    "Validator",
 )
 
 #: 能力位取值（与 ``ModelCapabilities.structured_output`` 同一套字符串）。
@@ -268,8 +269,25 @@ def parse_json_text(text: str) -> Any:
     return candidates[0]
 
 
+Validator = Callable[[Any, Mapping[str, Any]], tuple[bool, list[str]]]
+"""校验回调：``(候选, schema) -> (是否通过, 错误列表)``。
+
+宿主可以传自己的校验器，把「宿主口径」（如必填字段显式为 null 也算缺失、缺字段时
+补实际顶层键诊断）注入到择优过程；不传则用本模块的 :func:`validate_json`。
+注入的是**判定**，不是错误文案：文案仍由调用方组装。
+"""
+
+
+def _default_validator(data: Any, schema: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    errors = validate_json(data, schema)
+    return (not errors), errors
+
+
 def extract_json_for_schema(
-    text: str, schema: Optional[Mapping[str, Any]]
+    text: str,
+    schema: Optional[Mapping[str, Any]],
+    *,
+    validate: Optional[Validator] = None,
 ) -> tuple[Any, list[str]]:
     """提取 JSON 并挑选「最符合 schema」的候选。
 
@@ -287,7 +305,12 @@ def extract_json_for_schema(
     3. 一个候选都解析不出来时，明确提示疑似截断。
 
     返回 ``(data, errors)``。``errors`` 为空表示解析 + 校验均通过。
+
+    ``validate`` 传入时可替换校验判定（见 :data:`Validator`）：候选的择优顺序由本
+    函数的「第一个通过的候选」决定，所以宿主的口径必须在这一步生效，否则会出现
+    「SDK 认为通过、宿主认为缺字段」的双重结论。
     """
+    check = validate or _default_validator
     if not text or not text.strip():
         return None, ["输出为空"]
 
@@ -300,8 +323,8 @@ def extract_json_for_schema(
 
     all_errors: list[list[str]] = []
     for cand in candidates:
-        errors = validate_json(cand, schema)
-        if not errors:
+        ok, errors = check(cand, schema)
+        if ok:
             return cand, []
         all_errors.append(errors)
 

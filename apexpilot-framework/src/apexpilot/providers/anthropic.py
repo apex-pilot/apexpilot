@@ -26,10 +26,11 @@ import threading
 import urllib.request
 from typing import Any, AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 
-from ..agentkit.message import BlockKind, Message, Role, ToolCall
+from ..agentkit.message import BlockKind, ContentBlock, Message, Role, ToolCall
 from ..agentkit.model import (
     BaseModelProvider,
     ModelCapabilities,
+    ModelCapabilityError,
     ModelChunk,
     ModelError,
     ModelRateLimitedError,
@@ -181,6 +182,8 @@ class AnthropicProvider(BaseModelProvider):
         tools: dict[int, dict[str, str]] = {}
         input_tokens = 0
         output_tokens = 0
+        cache_read = 0
+        cache_write = 0
         stop_reason: str | None = None
 
         for raw in self._lines(url, headers, body):
@@ -210,7 +213,13 @@ class AnthropicProvider(BaseModelProvider):
 
             if kind == "message_start":
                 usage = (event.get("message") or {}).get("usage") or {}
-                input_tokens = int(usage.get("input_tokens") or 0)
+                # Anthropic 把输入拆成三段：input_tokens 是未命中也没写缓存的读入量，
+                # cache_read_input_tokens 是命中缓存、cache_creation_input_tokens 是写入缓存。
+                # SDK 口径的输入总量应是三者之和——只取第一段会在长上下文（命中率高）下
+                # 把上下文占用与命中率全算错。
+                cache_read = int(usage.get("cache_read_input_tokens") or 0)
+                cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+                input_tokens = int(usage.get("input_tokens") or 0) + cache_read + cache_write
             elif kind == "content_block_start":
                 block = event.get("content_block") or {}
                 if block.get("type") == "tool_use":
@@ -242,7 +251,12 @@ class AnthropicProvider(BaseModelProvider):
         # 收尾片：完整调用 + usage + 映射后的结束原因合成一片
         yield ModelChunk(
             delta_tool_calls=tuple(_completed(tools)) if tools else (),
-            usage=Usage(input_tokens=input_tokens, output_tokens=output_tokens),
+            usage=Usage(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
+            ),
             finish_reason=_FINISH.get(stop_reason or "", stop_reason),
         )
 
@@ -273,6 +287,23 @@ class AnthropicProvider(BaseModelProvider):
 
 
 # ---------------------------------------------------------------------- 转换
+def _image_part(block: ContentBlock) -> dict[str, Any]:
+    """IMAGE → Anthropic 的 base64 source。
+
+    Anthropic 只接受 base64 内联，或已上传到其 Files API 的图片；外部 http(s) URL
+    直传会 400。所以这里明确报错，不做静默丢弃。
+    """
+    url = block.url or ""
+    if not url.startswith("data:"):
+        raise ModelCapabilityError(
+            "Anthropic 只接受 base64 图片（data: URL）；外部图片需先下载或上传，"
+            f"收到 {url[:60]!r}"
+        )
+    header, _, data = url.partition(",")
+    media = header[len("data:") :].split(";")[0] or (block.mime or "image/png")
+    return {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}
+
+
 def _to_anthropic(messages: Sequence[Message]) -> tuple[str | None, list[dict[str, Any]]]:
     """``Message`` 序列 → ``(system, messages)``。
 
@@ -321,13 +352,25 @@ def _to_anthropic(messages: Sequence[Message]) -> tuple[str | None, list[dict[st
             converted.append({"role": "assistant", "content": blocks})
             continue
 
-        converted.append({"role": message.role.value, "content": [{"type": "text", "text": text}]})
+        blocks: list[dict[str, Any]] = []
+        if text:
+            blocks.append({"type": "text", "text": text})
+        if message.role is Role.USER:
+            for block in message.content:
+                if block.kind is BlockKind.IMAGE:
+                    blocks.append(_image_part(block))
+                elif block.kind in (BlockKind.AUDIO, BlockKind.VIDEO, BlockKind.FILE):
+                    raise ModelCapabilityError(
+                        f"Anthropic Messages 协议不支持 {block.kind.value} 块："
+                        "请先把内容转成文本或图片再发送"
+                    )
+        converted.append({"role": message.role.value, "content": blocks})
 
     return ("\n\n".join(system_parts) if system_parts else None), converted
 
 
 def _text_of(message: Message) -> str:
-    """只映射文本块。图片 / 音频块在这里被显式丢掉（不假装支持多模态）。"""
+    """只取文本块（图片由 _image_part 单独序列化）。"""
     return "".join(block.text or "" for block in message.content if block.kind is BlockKind.TEXT)
 
 

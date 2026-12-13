@@ -121,6 +121,16 @@ def test_unannotated_parameter_accepts_anything() -> None:
     assert build_schema(f)["required"] == ["x"]
 
 
+def test_skip_excludes_host_injected_params() -> None:
+    """宿主注入的上下文参数（如插件工具的 ``ctx``）不进 Schema，模型看不到也不该传。"""
+
+    def f(ctx, order_id: str, limit: int = 3) -> None: ...
+
+    schema = build_schema(f, skip=("ctx",))
+    assert set(schema["properties"]) == {"order_id", "limit"}
+    assert schema["required"] == ["order_id"]
+
+
 @pytest.mark.parametrize(
     "annotation",
     ["multi_union", "fixed_tuple", "int_key_dict", "dataclass", "var_args", "kwargs", "pos_only"],
@@ -377,3 +387,21 @@ def test_register_tools_honours_override() -> None:
     register_tools(registry, [second], override=True)
     assert registry.get("module:demo.echo") is second.fn
     assert registry.hidden("module:demo.echo") is first.fn
+
+
+def test_build_plugin_tool_validates_name_and_builds_schema() -> None:
+    """插件门面下沉到 SDK 后：名字校验与 Schema 推导都在 ``agentkit.tool``。"""
+    from apexpilot.agentkit.tool import PluginToolDef, build_plugin_tool
+
+    def add(a: int, b: int) -> int: ...
+
+    tool_def = build_plugin_tool(add, desc="两数相加")
+    assert isinstance(tool_def, PluginToolDef)
+    assert tool_def.name == "add"
+    assert tool_def.description == "两数相加"
+    assert set(tool_def.parameters["properties"]) == {"a", "b"}
+
+    with pytest.raises(ToolError):
+        build_plugin_tool(add, desc="   ")
+    with pytest.raises(ToolError):
+        build_plugin_tool(add, desc="x", name="1bad")

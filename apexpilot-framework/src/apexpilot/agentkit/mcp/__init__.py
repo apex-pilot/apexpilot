@@ -21,7 +21,7 @@ from .errors import (
     MCPToolError,
 )
 from .http_stream import StreamableHttpTransport
-from .oauth import OAuthClient, OAuthError, OAuthToken
+from .oauth import OAuthClient, OAuthError, OAuthToken, new_pkce_pair
 from .sse import LegacySseTransport
 from .stdio import StdioTransport
 from .tools import mcp_tools
@@ -45,4 +45,5 @@ __all__ = (
     "StreamableHttpTransport",
     "Transport",
     "mcp_tools",
+    "new_pkce_pair",
 )

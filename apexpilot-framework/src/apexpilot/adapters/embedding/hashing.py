@@ -63,7 +63,22 @@ class HashingEmbedding:
         return f"hashing-v1-dim{self._dim}-n{self._ngram}"
 
     async def aembed(self, texts: Sequence[str]) -> Tuple[Tuple[float, ...], ...]:
-        return tuple(self._embed_one(text) for text in texts)
+        return self.embed(texts)
+
+    def embed(self, texts: Sequence[str]) -> Tuple[Tuple[float, ...], ...]:
+        """同步批量嵌入。
+
+        纯 CPU、无 IO，所以同步版是**原生**的（``aembed`` 反过来委托它），
+        而不是「异步实现再包线程」。宿主在同步上下文里（批量入库前的预处理、
+        CLI 工具）可以直接用，也满足
+        :class:`~apexpilot.adapters.embedding.sync_adapter.SyncEmbeddingAdapter`
+        对「批量同步方法」的要求。
+        """
+        return tuple(self.embed_one(str(text)) for text in texts)
+
+    def embed_one(self, text: str) -> Tuple[float, ...]:
+        """单条嵌入（公开版 ``_embed_one``：确定性纯函数，同步调用方需要它）。"""
+        return self._embed_one(text)
 
     # ------------------------------------------------------------------ 内部
     def _embed_one(self, text: str) -> Tuple[float, ...]:

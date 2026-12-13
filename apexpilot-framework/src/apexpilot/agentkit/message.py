@@ -60,6 +60,7 @@ class BlockKind(StrEnum):
     TEXT = "text"
     IMAGE = "image"
     AUDIO = "audio"
+    VIDEO = "video"
     FILE = "file"
     JSON = "json"
 
@@ -127,6 +128,10 @@ class ContentBlock:
     @classmethod
     def audio(cls, url: str, *, mime: Optional[str] = None) -> ContentBlock:
         return cls(kind=BlockKind.AUDIO, url=url, mime=mime)
+
+    @classmethod
+    def video(cls, url: str, *, mime: Optional[str] = None) -> ContentBlock:
+        return cls(kind=BlockKind.VIDEO, url=url, mime=mime)
 
     @classmethod
     def file(cls, url: str, *, mime: Optional[str] = None) -> ContentBlock:

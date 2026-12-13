@@ -21,8 +21,18 @@ usage:
     bridge = ToolBridge(credentials=StaticCredentials(headers={"authorization": "Bearer ..."}))
     print(spec.tool_id, type(bridge).__name__)
   http: |
-    # 没有独立 HTTP 端点：它是装配期把接口登记成工具，运行时由 Agent 调用。
-    # 验证方式见 tester.commands；行为由 sdk/tests/test_tool_bridge.py 钉住。
+    # 声明管理面板（随 SDK 分发，使用者启服务即可见；写操作默认关闭）
+    from apexpilot.adapters.http import Router, create_asgi_app
+    from apexpilot.gateway.tool_bridge import JsonFileToolSpecStore, install_tool_admin, tool_admin_paths
+
+    router = Router()
+    install_tool_admin(router, store=JsonFileToolSpecStore("~/.apexpilot/tool_specs.json"))
+    app = create_asgi_app(router=router, public_paths=tool_admin_paths())   # 精确匹配
+
+    # GET  /_tools             → 单页管理面板（内联 HTML，无构建链）
+    # GET  /_tools/api/specs   → {"writable": false, "policy": {...}, "specs": [...]}
+    # POST /_tools/api/specs   ┐ 仅在 allow_write=True 时**注册**；默认 404（不是 403）
+    # DELETE /_tools/api/specs ┘
 
 inputs:
   - name: tool_id
@@ -66,6 +76,7 @@ tester:
   commands:
     - 'cd sdk && .venv/bin/python -c "from apexpilot.gateway.tool_bridge import ToolBridge, HttpToolSpec, StaticCredentials, BridgePolicyError; s=HttpToolSpec(\"deploy.latest_release\",\"GET\",\"https://example.invalid/x\"); print(s.tool_id, ToolBridge.__name__, StaticCredentials.__name__, BridgePolicyError.__name__)"'
     - 'cd sdk && .venv/bin/python -m pytest tests/test_tool_bridge.py -q --basetemp=/tmp/apexpilot-tool-bridge'
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.gateway.tool_bridge import MemoryToolSpecStore, tool_admin_paths, tool_admin_routes; from apexpilot.adapters.http import Request; r=tool_admin_routes(MemoryToolSpecStore()); p={x.path:x.handler for x in r.routes()}; resp=p[\"/_tools\"](Request(\"GET\", \"/_tools\")); assert resp.status==200 and b\"ToolBridge\" in resp.body; assert set(tool_admin_paths())==set(p); print(\"GET /_tools\", resp.status, len(resp.body), \"bytes\")"'
 
 related:
   - agentkit.tool-schema

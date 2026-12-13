@@ -112,6 +112,55 @@ async def test_text_streams_then_tail_carries_usage_and_finish() -> None:
     assert tail.usage.total_tokens == 5
 
 
+async def test_usage_carries_cache_read_tokens() -> None:
+    """命中缓存的量必须带出来，且两个字段名（OpenAI 嵌套 / DeepSeek 平铺）都要认。
+
+    漏掉它，长上下文下「缓存命中率」永远是 0；而命中率正是首字延迟的主变量。
+    """
+    nested = sse(
+        {
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 64},
+            },
+        },
+    )
+    tail = [chunk async for chunk in provider(nested).astream(HELLO)][-1]
+    assert tail.usage is not None
+    assert tail.usage.cache_read_tokens == 64
+    assert tail.usage.cache_miss_tokens == 36
+
+    # DeepSeek 的 OpenAI 兼容层不填 prompt_tokens_details，只给平铺字段
+    flat = sse(
+        {
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 5,
+                "prompt_cache_hit_tokens": 64,
+            },
+        },
+    )
+    tail = [chunk async for chunk in provider(flat).astream(HELLO)][-1]
+    assert tail.usage is not None
+    assert tail.usage.cache_read_tokens == 64
+
+
+async def test_usage_without_cache_fields_reports_zero() -> None:
+    """供应商没报缓存时如实记 0，不按输入量反推「假定全未命中」之外的东西。"""
+    lines = sse(
+        {
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 1},
+        },
+    )
+    tail = [chunk async for chunk in provider(lines).astream(HELLO)][-1]
+    assert tail.usage.cache_read_tokens == 0
+    assert tail.usage.cache_miss_tokens == 7
+
+
 async def test_tool_calls_are_accumulated_by_index_then_emitted_once() -> None:
     """参数是逐字符 push 的：拼错就是把半个 JSON 交给工具层。"""
     lines = sse(

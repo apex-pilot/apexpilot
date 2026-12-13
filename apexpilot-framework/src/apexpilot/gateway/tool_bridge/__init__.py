@@ -11,6 +11,18 @@
 
 from __future__ import annotations
 
+from .admin import (
+    ADMIN_HTML,
+    AsyncToolSpecStore,
+    JsonFileToolSpecStore,
+    MemoryToolSpecStore,
+    ToolSpecStore,
+    install_tool_admin,
+    spec_from_dict,
+    spec_to_dict,
+    tool_admin_paths,
+    tool_admin_routes,
+)
 from .bridge import CallRecord, ToolBridge
 from .credentials import CredentialProvider, StaticCredentials
 from .errors import (
@@ -28,6 +40,8 @@ from .spec import HttpToolSpec
 from .transport import HttpRequest, HttpResponse, HttpTransport, UrllibTransport
 
 __all__ = (
+    "ADMIN_HTML",
+    "AsyncToolSpecStore",
     "BridgeArgumentError",
     "BridgeCredentialError",
     "BridgeError",
@@ -43,7 +57,15 @@ __all__ = (
     "HttpResponse",
     "HttpToolSpec",
     "HttpTransport",
+    "JsonFileToolSpecStore",
+    "MemoryToolSpecStore",
     "StaticCredentials",
     "ToolBridge",
+    "ToolSpecStore",
     "UrllibTransport",
+    "install_tool_admin",
+    "spec_from_dict",
+    "spec_to_dict",
+    "tool_admin_paths",
+    "tool_admin_routes",
 )

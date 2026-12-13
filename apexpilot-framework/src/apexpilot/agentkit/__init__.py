@@ -13,15 +13,22 @@
 from __future__ import annotations
 
 from .agent import (
+    AGENT_NODE_TYPE,
+    AGENT_NODE_VERSIONS,
     Agent,
     AgentBudgetExceededError,
     AgentError,
     AgentEvent,
+    AgentGraph,
     AgentInputError,
     AgentLimits,
     AgentResult,
     EventType,
+    FanOutGraph,
     MemoryPolicy,
+    agent_node,
+    interrupt,
+    register_agent_node,
 )
 from .cache import (
     CacheEntry,
@@ -133,6 +140,14 @@ from .sandbox import (
     SandboxRegistry,
     SubprocessSandbox,
 )
+from .spawn_guard import (
+    SpawnLimitError,
+    SpawnLimits,
+    SpawnRegistry,
+    SpawnState,
+    limit_of,
+    root_key_for,
+)
 from .state import State, apply_reducers, fingerprint, merge_value
 from .structured import (
     ResponseFormat,
@@ -195,6 +210,13 @@ __all__ = (
     "chain",
     "fingerprint",
     "merge_value",
+    # 子 Agent 派生守卫
+    "SpawnLimitError",
+    "SpawnLimits",
+    "SpawnRegistry",
+    "SpawnState",
+    "limit_of",
+    "root_key_for",
     "system_message",
     "trim_history",
     # 单 agent
@@ -207,6 +229,13 @@ __all__ = (
     "AgentError",
     "AgentInputError",
     "AgentBudgetExceededError",
+    "AGENT_NODE_TYPE",
+    "AGENT_NODE_VERSIONS",
+    "agent_node",
+    "register_agent_node",
+    "AgentGraph",
+    "FanOutGraph",
+    "interrupt",
     # 消息
     "MESSAGE_SCHEMA_VERSION",
     "Role",

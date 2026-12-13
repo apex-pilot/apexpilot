@@ -8,18 +8,30 @@
 
 from __future__ import annotations
 
+from .cost import (
+    AGGREGATION_DIMENSIONS,
+    CostBreakdown,
+    UsageAggregator,
+    UsageRecord,
+    cost_of_tokens,
+)
 from .errors import MeteringError, QuotaExceededError
 from .meter import Meter, Recorder
 from .models import MeterEntry, Quota, UsageEvent, UsageTotal, utc_now
 
 __all__ = (
+    "AGGREGATION_DIMENSIONS",
+    "CostBreakdown",
     "Meter",
     "MeterEntry",
     "MeteringError",
     "Quota",
     "QuotaExceededError",
     "Recorder",
+    "UsageAggregator",
+    "UsageRecord",
     "UsageEvent",
     "UsageTotal",
+    "cost_of_tokens",
     "utc_now",
 )

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from .app import App
+from .bus import AgentBus
 from .errors import (
     AppError,
     DuplicateAgentError,
@@ -36,6 +37,7 @@ from .supervisor import (
 )
 
 __all__ = (
+    "AgentBus",
     "make_group_node",
     "GroupNodeConfig",
     "GROUP_NODE_TYPE",

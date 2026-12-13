@@ -23,7 +23,7 @@ import json
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, AsyncIterator, Iterable, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Iterable, Mapping, Optional, Sequence
 
 from .compress import SummaryCache, compress_history
 from .memory import trim_history
@@ -43,6 +43,13 @@ __all__ = (
     "AgentError",
     "AgentInputError",
     "AgentBudgetExceededError",
+    "AGENT_NODE_TYPE",
+    "AGENT_NODE_VERSIONS",
+    "agent_node",
+    "register_agent_node",
+    "AgentGraph",
+    "FanOutGraph",
+    "interrupt",
 )
 
 
@@ -480,3 +487,234 @@ def _text_of_result(result: ToolResult) -> str:
     if result.ok:
         return _text_of(result.value)
     return f"工具执行失败：{result.error}"
+
+
+# ------------------------------------------------------------------ 图编排
+#: ``agent_node`` 注册到 ``NodeRegistry`` 时使用的节点类型。
+AGENT_NODE_TYPE = "agent.react"
+
+#: 该节点类型的 config 版本列表（显式列举，见 ``kernel.module.NodeDecl``）。
+AGENT_NODE_VERSIONS = (1,)
+
+
+def agent_node(
+    agent: "Agent",
+    *,
+    state_key: str = "messages",
+    on_result: Optional[Callable[["AgentResult"], None]] = None,
+) -> Callable[[Mapping[str, Any], Mapping[str, Any]], Any]:
+    """把一次完整的 ReAct 循环包成 ``agentkit.engine`` 可编排的节点。
+
+    分工：「什么时候跑 agent、跑完去哪」由引擎的图决定；「一轮对话怎么跑完」由
+    ``Agent`` 决定。两者分开，单 agent 才能和 plan / 人工确认 / 反思这些节点拼进
+    同一张图——那些节点在 ``Agent`` 的「不做」清单里（见模块 docstring）。
+
+    节点从 ``state[state_key]`` 读历史，跑完把「原历史 + 最终 assistant 消息」写回
+    同一键。中间的工具调用与用量通过 ``on_result`` 交给装配方，**不塞进 state**：
+    图状态要能进检查点，必须保持可 JSON 序列化。
+
+    :param agent: 要执行的 agent。
+    :param state_key: 读写对话历史的 state 键。
+    :param on_result: 可选回调；拿到完整 ``AgentResult``（含 steps / usage /
+        tool_results / events），用于埋点或审计，不影响图状态。
+    """
+
+    async def _node(
+        node_config: Mapping[str, Any], state: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        history = tuple(state.get(state_key) or ())
+        result = await agent.run(history)
+        if on_result is not None:
+            on_result(result)
+        return {state_key: [*history, result.message]}
+
+    _node.__name__ = f"agent_node[{agent.name}]"
+    return _node
+
+
+def register_agent_node(
+    registry: Any,
+    agent: "Agent",
+    *,
+    node_type: str = AGENT_NODE_TYPE,
+    state_key: str = "messages",
+    on_result: Optional[Callable[["AgentResult"], None]] = None,
+) -> None:
+    """把 :func:`agent_node` 注册进 ``NodeRegistry``（同时声明类型与版本）。
+
+    等价于直接 ``registry.register(NodeDecl(...), fn)``，只是把「类型 + 版本」这对
+    必然一起出现的东西收在一处，装配方不必自己记版本号。
+    """
+    from ..kernel.module import NodeDecl
+    from .engine.registry import NodeRegistry
+
+    if not isinstance(registry, NodeRegistry):
+        raise TypeError(
+            f"registry 必须是 NodeRegistry，当前为 {type(registry).__name__}"
+        )
+    registry.register(
+        NodeDecl(type=node_type, versions=AGENT_NODE_VERSIONS),
+        agent_node(agent, state_key=state_key, on_result=on_result),
+    )
+
+
+# ------------------------------------------------------------------ 图编排装配
+def interrupt(request: str, payload: Mapping[str, Any] | None = None) -> Any:
+    """在节点里主动挂起，等外部审批 / 补参数后由引擎恢复。
+
+    返回的是 ``agentkit.engine.NodeInterrupt``；恢复时**该节点会从头再跑一遍**，
+    所以副作用要放在 ``raise`` 之后，或用幂等键包住（这是范式约束，不是实现缺陷）。
+    惰性 import 是为了避免 ``agentkit.agent`` 与 ``agentkit.engine`` 在包初始化时互相拖入。
+    """
+    from .engine.control import NodeInterrupt
+
+    return NodeInterrupt(request, payload)
+
+
+@dataclass
+class AgentGraph:
+    """把单个 ``Agent`` 装进一张图：调度、中断、检查点都交给引擎。
+
+    ``Agent`` 自己只负责「一轮对话怎么跑完」；「什么时候跑、跑完去哪、崩了从哪恢复」
+    由 ``agentkit.engine`` 负责。装上检查点与中断存储后，这张图就同时具备：
+
+    - **图节点调度**：agent 是图上的一个节点，前后可以接 plan / 审批 / 复盘节点；
+    - **interrupt 挂起恢复**：节点 raise ``interrupt(...)`` 后返回 ``interrupted``，
+      带 ``approval_id`` 恢复（节点从头重跑）；
+    - **状态持久化**：每个节点提交的 state 快照写进检查点，``thread_id`` 维度可恢复。
+    """
+
+    agent: "Agent"
+    state_key: str = "messages"
+    thread_id: str = "default"
+    checkpoints: Any = None
+    interrupts: Any = None
+    max_steps: int = 100
+    node_checkpoints: bool = False
+
+    def build(self) -> Any:
+        """装配一个 ``AsyncEngine``（同一 ``thread_id`` + 同一对存储即可接着跑）。"""
+        from ..kernel import GraphSpec, NodeSpec
+        from .engine import AsyncEngine, NodeRegistry, RouterRegistry
+
+        spec = GraphSpec(
+            id=f"agent.{self.agent.name}",
+            nodes=(NodeSpec(id="agent", type=AGENT_NODE_TYPE),),
+            edges=(),
+            entry="agent",
+        )
+        registry = NodeRegistry(app_id=f"agent.{self.agent.name}")
+        register_agent_node(registry, self.agent, state_key=self.state_key)
+        return AsyncEngine(
+            spec,
+            registry,
+            RouterRegistry(),
+            checkpoints=self.checkpoints,
+            interrupts=self.interrupts,
+            thread_id=self.thread_id,
+            max_steps=self.max_steps,
+            node_checkpoints=self.node_checkpoints,
+        )
+
+    async def run(
+        self,
+        messages: Iterable[Any],
+        *,
+        resume: Mapping[str, Any] | None = None,
+        on_event: Any = None,
+    ) -> Any:
+        """跑一轮（或从 ``resume`` 恢复）。返回引擎的 ``RunResult``。"""
+        return await self.build().arun(
+            {self.state_key: list(messages)},
+            resume=resume,
+            on_event=on_event,
+        )
+
+
+@dataclass
+class FanOutGraph:
+    """多个 agent 并行跑一张图（分支数在装配期固定）。
+
+    每个分支有自己的 state 键（``<state_key>.<branch_id>``），互不覆盖；分支用
+    ``FanOut`` 静态扇出，由引擎并发执行并在汇合节点等待全部完成。
+    """
+
+    agents: tuple["Agent", ...]
+    state_key: str = "messages"
+    join_id: str = "join"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "agents", tuple(self.agents))
+        if not self.agents:
+            raise AgentError("FanOutGraph 至少需要一个 agent")
+
+    @staticmethod
+    def _branch_id(index: int) -> str:
+        return f"agent_{index}"
+
+    def _branch_state_key(self, branch_id: str) -> str:
+        return f"{self.state_key}.{branch_id}"
+
+    def initial_state(self, messages: Iterable[Any]) -> dict[str, Any]:
+        """把同一份输入铺到每个分支的 state 键上。"""
+        seed = list(messages)
+        return {
+            self._branch_state_key(self._branch_id(i)): list(seed)
+            for i in range(len(self.agents))
+        }
+
+    def branch_messages(self, state: Mapping[str, Any]) -> dict[str, list[Any]]:
+        """按分支 id 取回每个分支产出的消息列表。"""
+        return {
+            self._branch_id(i): list(
+                state.get(self._branch_state_key(self._branch_id(i))) or ()
+            )
+            for i in range(len(self.agents))
+        }
+
+    def build(self) -> Any:
+        from ..kernel import EdgeSpec, GraphSpec, NodeSpec
+        from ..kernel.module import NodeDecl
+        from .engine import AsyncEngine, NodeRegistry, RouterRegistry
+        from .engine.control import FanOut
+
+        branch_ids = tuple(self._branch_id(i) for i in range(len(self.agents)))
+        nodes = (
+            NodeSpec(id="start", type="agent.fanout_start"),
+            *(
+                NodeSpec(id=bid, type=f"{AGENT_NODE_TYPE}.{bid}")
+                for bid in branch_ids
+            ),
+            NodeSpec(id=self.join_id, type="agent.fanout_join"),
+        )
+        edges = (
+            *(EdgeSpec(source="start", target=bid, router=None) for bid in branch_ids),
+            *(EdgeSpec(source=bid, target=self.join_id, router=None) for bid in branch_ids),
+        )
+        spec = GraphSpec(id="agent.fanout", nodes=nodes, edges=edges, entry="start")
+
+        registry = NodeRegistry(app_id="agent.fanout")
+        registry.register(
+            NodeDecl(type="agent.fanout_start", versions=(1,)),
+            lambda cfg, st: FanOut(branch_ids),
+        )
+        for bid, agent in zip(branch_ids, self.agents):
+            register_agent_node(
+                registry,
+                agent,
+                node_type=f"{AGENT_NODE_TYPE}.{bid}",
+                state_key=self._branch_state_key(bid),
+            )
+        registry.register(
+            NodeDecl(type="agent.fanout_join", versions=(1,)),
+            lambda cfg, st: {},
+        )
+        return AsyncEngine(spec, registry, RouterRegistry())
+
+    async def run(
+        self,
+        messages: Iterable[Any],
+        *,
+        on_event: Any = None,
+    ) -> Any:
+        return await self.build().arun(self.initial_state(messages), on_event=on_event)

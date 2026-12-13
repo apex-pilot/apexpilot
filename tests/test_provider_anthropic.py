@@ -236,6 +236,43 @@ async def test_text_stream_and_tail_usage_with_stop_reason_mapping() -> None:
     assert tail.finish_reason == "stop"
 
 
+async def test_usage_sums_cache_breakdown_into_input_tokens() -> None:
+    """Anthropic 把输入拆三段，输入总量 = input + cache_read + cache_creation。
+
+    只取第一段，命中缓存的长上下文会被算成「很小的输入」，上下文占用与命中率双错。
+    """
+    events = sse(
+        {
+            "type": "message_start",
+            "message": {
+                "usage": {
+                    "input_tokens": 10,
+                    "cache_read_input_tokens": 400,
+                    "cache_creation_input_tokens": 90,
+                }
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "你"},
+        },
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 3},
+        },
+        {"type": "message_stop"},
+    )
+    tail = [chunk async for chunk in provider(events)[0].astream(HELLO)][-1]
+
+    assert tail.usage is not None
+    assert tail.usage.input_tokens == 500
+    assert tail.usage.cache_read_tokens == 400
+    assert tail.usage.cache_write_tokens == 90
+    assert tail.usage.cache_miss_tokens == 100
+
+
 async def test_tool_use_arguments_accumulate_then_emit_once() -> None:
     events = sse(
         {"type": "message_start", "message": {"usage": {"input_tokens": 5}}},

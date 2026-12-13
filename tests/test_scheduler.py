@@ -64,6 +64,23 @@ def test_cron_daily_at_three() -> None:
     assert cron.next_after(BASE) == datetime(2026, 1, 2, 3, 0, tzinfo=timezone.utc)
 
 
+def test_cron_minute_scan_stays_inside_the_hour() -> None:
+    """分钟用尽后要回到外层跳到下一天，不能返回「下一小时的整点」。
+
+    ``0 10 * * *`` 在 10:00 那一刻触发的下一分钟起算：小时 10 命中、但分钟 0 已经过去，
+    正确结果是**次日** 10:00。曾经的实现把分钟扫描一路加到 11:00 就返回，漏掉了
+    「跨出这一小时之后 hour 已不再匹配」这一步——客户端拿这个错误的「下次执行」
+    会在 11:00 多跑一次。``30 9 * * *`` 在 09:10 仍应返回当天的 09:30（同小时内命中）。
+    """
+    daily_at_ten = Cron("0 10 * * *")
+    next_day_ten = datetime(2026, 1, 2, 10, 0, tzinfo=timezone.utc)
+    assert daily_at_ten.next_after(datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)) == next_day_ten
+    assert daily_at_ten.next_after(datetime(2026, 1, 1, 10, 3, tzinfo=timezone.utc)) == next_day_ten
+    assert Cron("30 9 * * *").next_after(
+        datetime(2026, 1, 1, 9, 10, tzinfo=timezone.utc)
+    ) == datetime(2026, 1, 1, 9, 30, tzinfo=timezone.utc)
+
+
 def test_cron_day_and_weekday_are_union() -> None:
     """POSIX 语义：日与周同时受限时取「或」，不是「与」。"""
     cron = Cron("0 0 1 * 1")  # 每月 1 号 或 每周一

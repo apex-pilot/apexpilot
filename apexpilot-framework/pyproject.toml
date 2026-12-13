@@ -42,7 +42,8 @@ apex = "apexpilot.cli:main"
 
 [project.optional-dependencies]
 # gateway 才需要；嵌入式形态（无 fastapi）必须仍可 import apexpilot.kernel
-http = ["fastapi>=0.110", "uvicorn>=0.27"]
+# starlette 是 adapters.http 的底座（HTTP 协议层），fastapi 只在想用 FastAPI 写法时才需要
+http = ["starlette>=0.37", "fastapi>=0.110", "uvicorn>=0.27"]
 # 标准库 sqlite3 即可，无需额外依赖
 sqlite = []
 # 本地持久化向量库（桌面客户端 / 单机部署）。chromadb 会带进来 numpy / onnxruntime
@@ -56,8 +57,6 @@ chroma = ["chromadb>=0.5,<2"]
 # etcd + minio，Lite 版不支持 Windows。客户端默认用 chroma
 # 同理封顶：pymilvus 3.x 会移除 ORM 接口，将来可能影响兼容
 milvus = ["pymilvus>=2.4,<3"]
-# 多副本共享实现（Q-22）：限流桶 / 事件中继 / 幂等 / 取消信号 / 熔断
-redis = ["redis>=5,<7"]
 # 关系库实现（Q-22）：RelationalStore / CheckpointStore / ChatStore
 postgres = ["psycopg[binary]>=3.1"]
 mysql = ["pymysql>=1.1"]
@@ -70,7 +69,18 @@ sandbox-docker = []
 sandbox-microvm = []
 # aiosqlite：异步存储的实现只有真驱动才测得出问题（占位符翻译、rowcount、事务边界），
 # 假的 await 壳子只能测字符串拼接
-test = ["pytest>=7.4", "pytest-asyncio>=0.23", "aiosqlite>=0.19"]
+# fastapi 是给 admin_fastapi / mount_tool_admin 那批 FastAPI 形态的用例：
+# 不装的话 tests/test_tool_bridge_admin_fastapi.py 会整文件 skip，README 里
+# 「create_app 怎么挂面板」那段 import 也没法被 test_docs_snippets 校验。
+test = [
+    "pytest>=7.4",
+    "pytest-asyncio>=0.23",
+    "aiosqlite>=0.19",
+    "starlette>=0.37",
+    "fastapi>=0.110",
+    # fastapi.testclient 的底座；不装的话 admin_fastapi 那 8 个用例只能整文件 skip
+    "httpx>=0.27",
+]
 # 开发侧检查工具；不属于运行时依赖，安装本包的人不会拿到它
 dev = ["ruff>=0.6"]
 

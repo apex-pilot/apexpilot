@@ -241,7 +241,7 @@ class MemoryBreakerStore:
     """进程内实现。
 
     只适合单副本：多副本时每个进程各熔一段，整体失效时间变成 N×``open_seconds``。
-    多副本请换 Redis 实现（``apexpilot.adapters.redis_store`` 里同一接口）。
+    多副本请自己实现一个走共享存储的同类（同一组方法，SDK 只认这个形状）。
     """
 
     __slots__ = ("_cells", "_policy")

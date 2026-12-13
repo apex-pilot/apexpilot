@@ -86,6 +86,9 @@ class ModelCapabilities:
     supports_streaming: bool = True
     supports_vision: bool = False
     supports_audio: bool = False
+    #: 视频输入。主流协议里只有少数（Gemini 的 ``inline_data``、部分网关的``video_url``）
+    #: 接受它，所以默认 False：声明支持却发不出去，不如在出站前就拒绝。
+    supports_video: bool = False
     max_context_tokens: Optional[int] = None
     #: 结构化输出档位：``json_schema`` / ``json_object`` / ``none``（默认 none）。
     #: 由 ``agentkit/structured`` 读取决定降级链；供应商适配器按真实能力覆写。
@@ -94,14 +97,31 @@ class ModelCapabilities:
 
 @dataclass(frozen=True)
 class Usage:
-    """token 用量。缺字段时为 0——不得因为供应商没给用量就报错。"""
+    """token 用量。缺字段时为 0——不得因为供应商没给用量就报错。
+
+    ``input_tokens`` 是**输入总量**（含命中缓存的部分），这样上下文占用、命中率
+    在跨供应商之间可比；各家把缓存拆在不同字段，归一在各自的适配层做。
+    """
 
     input_tokens: int = 0
     output_tokens: int = 0
+    #: 命中「提示词前缀缓存」的输入 token 数。
+    #: OpenAI 及其兼容层是 ``prompt_tokens_details.cached_tokens``，
+    #: DeepSeek 原生是 ``prompt_cache_hit_tokens``，Anthropic 是 ``cache_read_input_tokens``。
+    #: 0 表示没命中或供应商没报（后者无法与前者区分，如实记 0）。
+    cache_read_tokens: int = 0
+    #: 写入缓存的新 token 数（Anthropic 的 ``cache_creation_input_tokens``）。
+    #: 只有 Anthropic 报这个字段，其余供应商为 0。
+    cache_write_tokens: int = 0
 
     @property
     def total_tokens(self) -> int:
         return self.input_tokens + self.output_tokens
+
+    @property
+    def cache_miss_tokens(self) -> int:
+        """未命中缓存的输入 token 数（输入总量 - 命中量）。"""
+        return max(self.input_tokens - self.cache_read_tokens, 0)
 
 
 @dataclass(frozen=True)
@@ -284,4 +304,8 @@ class BaseModelProvider(ABC):
                 if block.kind is BlockKind.AUDIO and not caps.supports_audio:
                     raise ModelCapabilityError(
                         f"模型 {self.model_id} 未声明支持音频输入（supports_audio=False）"
+                    )
+                if block.kind is BlockKind.VIDEO and not caps.supports_video:
+                    raise ModelCapabilityError(
+                        f"模型 {self.model_id} 未声明支持视频输入（supports_video=False）"
                     )
