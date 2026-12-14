@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "apexpilot-framework"
-version = "0.1.1"
-description = "ApexPilot Framework 内核：零第三方依赖的 SDK 内核骨架，支持一进程多实例隔离"
+version = "1.0.0"
+description = "ApexPilot Framework：Python Agent 框架内核，一进程多实例隔离，开箱即用"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -23,8 +23,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 
-# 硬性约束：核心依赖必须为空。
-# 任何第三方依赖只能出现在下面的 optional-dependencies 里，由使用方按需安装。
+# 核心 dependencies 保持为空：装这个包本身不需要先装任何第三方库。
+# 能力型第三方依赖（模型网关底座、向量库、数据库驱动）放在 optional-dependencies，
+# 由使用方按需安装。反过来不设限：任何一层实现上需要第三方库，都可以直接引入。
 dependencies = []
 
 # 注意：这张表必须放在 [project] 的所有字段之后。TOML 的表一旦开始，
@@ -47,9 +48,7 @@ http = ["starlette>=0.37", "fastapi>=0.110", "uvicorn>=0.27"]
 # 标准库 sqlite3 即可，无需额外依赖
 sqlite = []
 # 本地持久化向量库（桌面客户端 / 单机部署）。chromadb 会带进来 numpy / onnxruntime
-# 等重依赖（上百 MB），所以只能放在 extras 里——核心包必须保持零依赖
-# 本地持久化向量库（桌面客户端 / 单机部署）。chromadb 会带进来 numpy / onnxruntime
-# 等重依赖（上百 MB），所以只能放在 extras 里——核心包必须保持零依赖。
+# 等重依赖（上百 MB），所以放在 extras 里按需安装，避免拖累只用嵌入式形态的宿主。
 # 上界是必要的：chromadb 跨大版本经常改 API，不封顶就等于承诺支持未来所有版本。
 # 也可以不用 extras，直接 pip install "chromadb>=0.5,<2"
 chroma = ["chromadb>=0.5,<2"]

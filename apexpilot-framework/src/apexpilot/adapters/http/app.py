@@ -1,6 +1,6 @@
 """ASGI 应用：把 SDK 能力暴露成 HTTP。
 
-手写 ASGI callable（零依赖），可被 uvicorn 直接跑，也可 ``app.mount("/apex", ...)``
+手写 ASGI callable（只用标准库），可被 uvicorn 直接跑，也可 ``app.mount("/apex", ...)``
 挂到 FastAPI/Starlette 里。
 
 三个不能妥协的点：

@@ -1,11 +1,11 @@
 feature: knowledge.embedding
-title: 真语义 embedding（零第三方依赖）
+title: 真语义 embedding（只用标准库）
 module: knowledge
 status: stable
 
 description:
   what: 走 POST {base_url}/embeddings 的嵌入实现。和 HashingEmbedding 一样满足 EmbeddingProvider 协议，但产出的是**真语义**向量——「模型网关」与「model gateway」在它眼里是相关的。
-  why: HashingEmbedding 能跑通链路，但没有同义词语义，RAG 在默认配置下只有词面能力，而开源用户装完跑 knowledge 拿到无语义结果会判定「框架是坏的」。这个实现用标准库 urllib 发请求，**零第三方依赖**，守住了 dependencies=[] 这条硬约束。
+  why: HashingEmbedding 能跑通链路，但没有同义词语义，RAG 在默认配置下只有词面能力，而开源用户装完跑 knowledge 拿到无语义结果会判定「框架是坏的」。这个实现用标准库 urllib 发请求，**只用标准库**，守住了 dependencies=[] 这条硬约束。
   notDoing: 不做本地模型推理（那要 onnx/模型文件，属 extras 且体积大）；不做维度自动探测（VectorStore 需要事先知道维度才能建索引，未传 dim 时按已知模型表推断，查不到就要求显式给）；不支持 HTTP/2 与连接复用（低频调用可忽略，真要高频请注入自己的 transport）。
 
 usage:

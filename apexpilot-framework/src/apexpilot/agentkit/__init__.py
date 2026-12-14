@@ -6,8 +6,9 @@
 - :mod:`~apexpilot.agentkit.tool`：工具定义、JSON Schema 生成、参数校验、调用封装；
 - :mod:`~apexpilot.agentkit.model`：模型适配抽象，流式与非流式只有一套实现。
 
-依赖纪律：不 import ``gateway`` / ``adapters`` / ``modules``，也不引入第三方库；
-``tool`` 与 ``model`` 之间零依赖，只通过 ``message`` 里的 ``ToolCall`` 交换数据。
+依赖纪律：不 import ``gateway`` / ``adapters`` / ``modules``（只向下依赖 ``kernel``）；
+实现上需要第三方库时可直接引入；
+``tool`` 与 ``model`` 之间互不依赖，只通过 ``message`` 里的 ``ToolCall`` 交换数据。
 """
 
 from __future__ import annotations

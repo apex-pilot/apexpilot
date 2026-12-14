@@ -72,7 +72,7 @@ export const MATRIX = [
     section: '9.1',
     kind: 'code',
     code: ['adapters/http/websocket.py'],
-    note: '零依赖 ASGI 通道 + 帧编解码 + FrameReader 裸 socket 桥；不自动 accept',
+    note: '只用标准库 ASGI 通道 + 帧编解码 + FrameReader 裸 socket 桥；不自动 accept',
   },
   {
     id: 'sandbox-backends',
@@ -119,7 +119,7 @@ export const MATRIX = [
     kind: 'feature',
     features: ['knowledge.ingest', 'knowledge.search', 'knowledge.stats'],
     code: ['modules/knowledge'],
-    note: '切分 / 向量 / 重排三段可替换，零依赖实现可跑',
+    note: '切分 / 向量 / 重排三段可替换，标准库实现可跑',
   },
 
   {
@@ -223,7 +223,7 @@ export const MATRIX = [
       'model.anthropic',
     ],
     code: ['agentkit/model.py', 'providers/openai_compat.py', 'providers/anthropic.py'],
-    note: 'provider 协议 + 流式；真 SSE 由 adapters/http 分块送出；内置两个协议适配器（各为一个协议族，零依赖，供应商仍由宿主定）',
+    note: 'provider 协议 + 流式；真 SSE 由 adapters/http 分块送出；内置两个协议适配器（各为一个协议族，只用标准库，供应商仍由宿主定）',
   },
   {
     id: 'connector',

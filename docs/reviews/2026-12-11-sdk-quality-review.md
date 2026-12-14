@@ -6,11 +6,16 @@
 - **审查方式**：静态工具扫描（ruff / mypy / 自定义 AST 扫描）+ 关键路径人工通读 + **实机复现验证**（脚本实测，非纸面推断）
 - **结论**：**整体质量高，可以继续迭代上线；存在 1 个 Critical、4 个 Major，建议在下次发版前处理**
 
+> **依赖口径变更（2026-12-14）**：本报告记录的是 2026-12-11 当时的审查结论，其中涉及「第三方依赖约束」的表述反映**当时的项目规则**。
+> 该规则已于 2026-12-14 废止 —— 框架各层实现上如需要，**均可直接引入第三方库**，不再限制 kernel / agentkit 的第三方 import。
+> 对应的可执行校验（`apex doctor` 的内核纯度检查、`tests/test_agentkit_deps.py` 的第三方禁令、CI 中 `dependencies == []` 的独立断言）已随之移除。
+> 下文涉及该约束的记载保留原貌并加「当时」限定，仅作历史留痕，**不作为现行规则引用**。
+
 ---
 
 ## 概览
 
-这是本仓库里质量最好的一块代码：零依赖约束真的守住了，测试全绿且覆盖率 93%，安全原语（签名、JWT、路径穿越）写法正确，两个"最容易写错的地方"（MCP 传输阻塞事件循环、SSE 关闭死锁）都用工程手段解决了。
+这是本仓库里质量最好的一块代码：当时的第三方依赖约束确实守住了，测试全绿且覆盖率 93%，安全原语（签名、JWT、路径穿越）写法正确，两个"最容易写错的地方"（MCP 传输阻塞事件循环、SSE 关闭死锁）都用工程手段解决了。
 
 问题集中在**「API 表面承诺」与「实际行为」的落差**上——不是逻辑写错，而是文档/签名说了一件事、运行时做的是另一件：`timeout` 参数对同步工具不生效、`except ApexPilotError` 兜不住十四个模块的异常、`save` 文档说"交由调用方告警"但没有任何可观测出口、`apex version` 报的版本号与 PyPI 上的不一致。这类问题的共同代价是**把排查成本转嫁给使用者**。
 
@@ -33,7 +38,7 @@
 | # | 位置（文件:行号） | 级别 | 问题 | 影响 / 触发条件 | 建议修复 |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `agentkit/tool.py:542-566`（`ToolSpec.ainvoke` / `_call`） | **Critical** | `timeout` 对**同步**工具完全无效，且同步工具直接在事件循环里调用。实测：`timeout=0.1s` 的同步工具（`time.sleep(1)`）实际耗时 **1.01s** 并返回 `ok=True`——超时既未触发也未报错 | 宿主最常见的写法是把 `requests.post` / 同步 SDK 包成工具（README 与 `adapters/embedding/sync_adapter.py` 都在鼓励"同步实现直接接入"）。此时 ① `timeout` 形同虚设（承诺了却不生效）；② 一次慢调用会**阻塞整个事件循环**——多租户 / 多会话并部署下，所有会话一起卡住 | 把"是否丢线程池"与 `timeout` 一起在**构造期定型**：`from_function`/`from_schema` 用 `inspect.iscoroutinefunction` 判定，同步工具走 `asyncio.to_thread`。现有 `_invoker: _Invoker` 字段就是现成的落点（符合项目「不打补丁、构造期定型」的规范）。若不打算支持同步工具的 timeout，则应**在构造期显式拒绝**（或文档里删掉该参数的承诺），不要留"看起来能生效"的表面 |
-| 2 | `kernel/errors.py`（docstring）vs 14 处模块级基类 | **Major** | 异常基类**名义唯一、实际有 15 个**。`kernel/errors.py` 明写"异常基类只有一个，使用方可 `except ApexPilotError` 统一兜"，但实测下列基类**都不继承** `ApexPilotError`：`ToolError`(agentkit/tool.py:54)、`ModelError`(agentkit/model.py:48)、`AgentError`(agentkit/agent.py:50)、`EngineError`、`CheckpointError`、`StreamError`、`ApprovalError`、`MCPError`、`KnowledgeError`、`ConnectorError`、`BridgeError`、`AuthError`、`A2AError`、`ModelGatewayError`。只有 `TenantError`、`ScheduleError`、`ModuleError` 等少数继承 | 宿主按文档写 `except ApexPilotError` 会**漏接 14 个模块的错误**，且是"上线后才发现"的漏接（异常穿透到宿主进程）。跨模块错误处理被迫枚举十余个基类 | 让全部模块级错误基类继承 `ApexPilotError`（多继承保留原语义，如 `class ToolError(ApexPilotError, ValueError)`，与 `SettingsError` 的写法一致）。`kernel` 不能反向依赖 `agentkit`，把 `ApexPilotError` 放到一个零依赖的公共位置由各层 import 即可（`kernel/errors.py` 本身就是零依赖，直接 import 即可，`gateway/tenant` 已经这么做） |
+| 2 | `kernel/errors.py`（docstring）vs 14 处模块级基类 | **Major** | 异常基类**名义唯一、实际有 15 个**。`kernel/errors.py` 明写"异常基类只有一个，使用方可 `except ApexPilotError` 统一兜"，但实测下列基类**都不继承** `ApexPilotError`：`ToolError`(agentkit/tool.py:54)、`ModelError`(agentkit/model.py:48)、`AgentError`(agentkit/agent.py:50)、`EngineError`、`CheckpointError`、`StreamError`、`ApprovalError`、`MCPError`、`KnowledgeError`、`ConnectorError`、`BridgeError`、`AuthError`、`A2AError`、`ModelGatewayError`。只有 `TenantError`、`ScheduleError`、`ModuleError` 等少数继承 | 宿主按文档写 `except ApexPilotError` 会**漏接 14 个模块的错误**，且是"上线后才发现"的漏接（异常穿透到宿主进程）。跨模块错误处理被迫枚举十余个基类 | 让全部模块级错误基类继承 `ApexPilotError`（多继承保留原语义，如 `class ToolError(ApexPilotError, ValueError)`，与 `SettingsError` 的写法一致）。`kernel` 不能反向依赖 `agentkit`，把 `ApexPilotError` 放到一个不引入第三方依赖的公共位置由各层 import 即可（`kernel/errors.py` 当时不依赖任何第三方库，直接 import 即可，`gateway/tenant` 已经这么做） |
 | 3 | `kernel/memory.py:57` | **Major** | `class MemoryError(Exception)` **遮蔽内置 `MemoryError`**，且被 `apexpilot/kernel/__init__.py` 导出（在 `__all__` 里）。实测 `apexpilot.kernel.MemoryError is builtins.MemoryError == False` | ① 使用方若写 `from apexpilot.kernel import *` 或同模块内 `except MemoryError`，捕获的是**业务记忆错误**而不是内存耗尽——"OOM 被静默当成业务异常处理"或反之；② 这是全 SDK 唯一一处内置名遮蔽（已全量扫描确认） | 改名为 `MemoryStoreError` / `MemoryConflictError`；若必须保留兼容名，至少在 `__all__` 里**不导出**、并在 docstring 里显式警告遮蔽风险 |
 | 4 | `agentkit/checkpoint/json_file.py:71`（写）与 `:100-107`（`load_all` 容错） | **Major** | **非原子写 + 损坏静默丢弃**。`save()` 直接 `open(path, "w")` 写目标文件（无 tmp + `os.replace`）；进程/断电中断即留下半截 JSON。而 `load_all()` 对损坏文件的处理是 `except (OSError, ValueError, TypeError): continue`——**静默跳过、无返回、无回调**。同时 docstring 声称"失败不抛出，交由调用方决定是否告警"，但 `save()` 既不抛异常也无返回值/`on_error` 参数，调用方**没有任何途径**知道失败了 | 检查点文件是本类唯一产物，"崩溃 → 检查点静默丢失 → 会话从更早状态恢复"是最难查的一类数据一致性问题。对照 `kernel/blob_store.py:237` 已采用 tmp + rename 的正确写法 | ① `save()` 改为写临时文件后 `os.replace`（同目录，保证原子）；② `load_all()` 把坏文件收集成 `errors` 返回（或接受 `on_error` 回调），让宿主能告警；③ docstring 与实现对齐 |
 | 5 | `apexpilot/__init__.py:14` vs `apexpilot-framework/pyproject.toml` | **Major** | **版本号漂移**：`__version__ = "0.1.0"`，而 `pyproject.toml` 是 `version = "0.1.1"`（`egg-info/PKG-INFO` 亦为 0.1.1）。实测 `apex version` 输出 `apexpilot-framework 0.1.0`，`apex doctor` 的「包可导入」项也报 `apexpilot 0.1.0` | 用户报障时提供的版本号与发布物不符（少报一个补丁版本）；`apex doctor` 的自检结论"版本信息"不可信；发版流程里没有把版本号收敛到单一来源 | 单一来源：优先 `importlib.metadata.version("apexpilot-framework")`，取不到（源码目录直跑）再 fallback 常量；并在 CI 里加一条"包内版本 == pyproject 版本"的断言 |
@@ -89,7 +94,7 @@
 
 ## 备注（做得好的地方，建议保持）
 
-1. **零依赖约束是真的**：自定义 AST 扫描 247 个源文件，**唯一**一处模块级第三方 import 是 `gateway/tool_bridge/admin_fastapi.py` 的 `fastapi`——README 已显式说明该文件"只从子模块导出"，口径与实现一致；`apex doctor` 的「kernel 零依赖」自检通过。
+1. **当时的第三方依赖约束是真的**：自定义 AST 扫描 247 个源文件，**唯一**一处模块级第三方 import 是 `gateway/tool_bridge/admin_fastapi.py` 的 `fastapi`——README 已显式说明该文件"只从子模块导出"，口径与实现一致；`apex doctor` 中当时的「kernel 零第三方 import」自检通过（该自检已于 2026-12-14 随规则废止一并移除）。
 2. **安全原语写法正确**：`UrlSigner.verify` 先挡长度再用 `hmac.compare_digest`（`kernel/signed_url.py:187-190`）；`TokenManager.verify` 拒绝非 HS256 并校验 `exp`+leeway（`gateway/auth/token.py:121,131,150`）。
 3. **两个经典并发坑都避开了**：`agentkit/mcp/sse.py:178-193` 用 `sock.shutdown` 唤醒读线程（注释记录了"直接 close 会与读线程抢 BufferedReader 锁 → macOS 必现死锁"的实测结论，并已有一条测试守着）；`mcp/http_stream.py` 逐行逐事件推送，避免"等流关闭才返回"的假死。
 4. **构造期 fail-fast 贯彻到位**：`RetryPolicy.__post_init__` 拒绝"负 max_attempts / base>max / 拼错的分类名"，`Agent.__post_init__` 拒绝工具扁平名撞车与矛盾的记忆窗口，`_require_async_store` 拒绝同步 store——都是"上线后才发现"的类型，全部提前到构造期。

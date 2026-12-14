@@ -6,7 +6,7 @@
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
-| [真语义 embedding（零第三方依赖）](#knowledgeembedding) | 可用 | 走 POST {base_url}/embeddings 的嵌入实现。和 HashingEmbedding 一样满足 EmbeddingProvider 协议，但产出的是**真语义**向量——「模型网关」与「model gateway」在它眼里是相关的。 |
+| [真语义 embedding（只用标准库）](#knowledgeembedding) | 可用 | 走 POST {base_url}/embeddings 的嵌入实现。和 HashingEmbedding 一样满足 EmbeddingProvider 协议，但产出的是**真语义**向量——「模型网关」与「model gateway」在它眼里是相关的。 |
 | [混合检索（向量 + BM25，RRF 融合）](#knowledgehybrid) | 可用 | 补一条 BM25 关键词召回，与向量路各自排序后用 RRF 只合并**名次**得出最终排序。可选接查询改写器。 |
 | [文档入库](#knowledgeingest) | 可用 | 把一篇纯文本按选定策略切块、嵌入、写入知识库；同 doc_id 是整体替换而非追加。 |
 | [知识库文档解析](#knowledgeparsers) | 可用 | 把 PDF / Word / HTML / Markdown / 纯文本字节解析成「文本 + 定位信息」的 ParsedDocument，每个块带 locator（页 / 段 / 行 / 标题路径）；四个内置解析器 + DocumentParser 协议，宿主可注册 OCR / 表格等自己的实现。 |
@@ -17,14 +17,14 @@
 
 <a id="knowledgeembedding"></a>
 
-### 真语义 embedding（零第三方依赖）
+### 真语义 embedding（只用标准库）
 
 - 标识：`knowledge.embedding`
 - 状态：**可用**
 
 **是什么。** 走 POST {base_url}/embeddings 的嵌入实现。和 HashingEmbedding 一样满足 EmbeddingProvider 协议，但产出的是**真语义**向量——「模型网关」与「model gateway」在它眼里是相关的。
 
-**解决什么。** HashingEmbedding 能跑通链路，但没有同义词语义，RAG 在默认配置下只有词面能力，而开源用户装完跑 knowledge 拿到无语义结果会判定「框架是坏的」。这个实现用标准库 urllib 发请求，**零第三方依赖**，守住了 dependencies=[] 这条硬约束。
+**解决什么。** HashingEmbedding 能跑通链路，但没有同义词语义，RAG 在默认配置下只有词面能力，而开源用户装完跑 knowledge 拿到无语义结果会判定「框架是坏的」。这个实现用标准库 urllib 发请求，**只用标准库**，守住了 dependencies=[] 这条硬约束。
 
 **不做什么。** 不做本地模型推理（那要 onnx/模型文件，属 extras 且体积大）；不做维度自动探测（VectorStore 需要事先知道维度才能建索引，未传 dim 时按已知模型表推断，查不到就要求显式给）；不支持 HTTP/2 与连接复用（低频调用可忽略，真要高频请注入自己的 transport）。
 

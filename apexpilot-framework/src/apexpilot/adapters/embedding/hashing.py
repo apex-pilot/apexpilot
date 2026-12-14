@@ -1,4 +1,4 @@
-"""确定性哈希嵌入：零依赖、可重复、**不是语义模型**。
+"""确定性哈希嵌入：只用标准库、可重复、**不是语义模型**。
 
 它把文本的字符 n-gram 与词项哈希到固定维度。相似文本（共享 n-gram 多）会得到
 较高的余弦相似度，所以「切分 → 入库 → 检索 → 重排」整条链路能在没有任何外部
@@ -10,7 +10,7 @@
 - 真实场景请换 OpenAI / bge / 本地 embedding 服务——它们才实现
   :class:`~apexpilot.kernel.embedding.EmbeddingProvider` 要的那个语义质量。
 
-之所以还要在 SDK 里带一个，是因为「零依赖也能跑通」是这层的验收标准（架构 §2
+之所以还要在 SDK 里带一个，是因为「不装任何第三方库也能跑通」是这层的验收标准（架构 §2
 的 Embedded 形态）。少了它，每个集成方都要先配一个嵌服务才能看到第一条检索结果。
 
 哈希用 ``zlib.crc32`` 而不是内置 ``hash()``：后者对 str 有随机化种子
@@ -93,7 +93,7 @@ class HashingEmbedding:
     def _tokens(self, text: str) -> list[str]:
         lowered = text.lower()
         tokens = _WORD.findall(lowered)
-        # 去掉空白后按字符 n-gram 切：中文没有词边界，n-gram 是零依赖下最实用的近似
+        # 去掉空白后按字符 n-gram 切：中文没有词边界，n-gram 是只用标准库时最实用的近似
         compact = _SPACE.sub("", lowered)
         for index in range(len(compact) - self._ngram + 1):
             tokens.append(compact[index : index + self._ngram])

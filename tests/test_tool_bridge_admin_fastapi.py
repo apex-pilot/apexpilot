@@ -1,7 +1,7 @@
 """FastAPI 版管理面板：挂载、只读默认、写操作与策略拒绝。
 
-在没装 fastapi 的环境里自动 skip（``pytest.importorskip``），保证 SDK 核心的
-零依赖测试不受影响。
+在没装 fastapi 的环境里自动 skip（``pytest.importorskip``），保证 SDK 核心那批
+不依赖 fastapi 的测试不受影响。
 """
 
 from __future__ import annotations

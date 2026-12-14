@@ -1,4 +1,4 @@
-"""标准库 ASGI server：只为 demo 能零依赖跑起来。
+"""标准库 ASGI server：只为 demo 能不装第三方依赖跑起来。
 
 生产请用 uvicorn / hypercorn。这里主动牺牲了性能与并发（每个请求起一个
 ``asyncio.run``），换取「clone 下来 ``python -m demo_server`` 就能跑」。

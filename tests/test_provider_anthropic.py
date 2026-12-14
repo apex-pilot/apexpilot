@@ -1,4 +1,4 @@
-"""``AnthropicProvider``（Anthropic Messages 协议，零依赖）的契约。
+"""``AnthropicProvider``（Anthropic Messages 协议，只用标准库）的契约。
 
 重点不在「能不能发请求」，而在四处**结构差异**——宿主自己写最容易错的地方：
 
@@ -362,7 +362,7 @@ async def test_transport_failure_surfaces_unchanged() -> None:
         [chunk async for chunk in provider(RuntimeError("连接被重置"))[0].astream(HELLO)]
 
 
-def test_module_is_zero_dependency() -> None:
+def test_module_uses_only_stdlib() -> None:
     import sys
 
     assert "anthropic" not in sys.modules

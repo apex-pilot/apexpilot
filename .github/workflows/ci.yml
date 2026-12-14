@@ -24,21 +24,6 @@ jobs:
       # ci.sh 优先用 uv 拉 ruff；装上它后本地与 CI 走同一条路径
       - uses: astral-sh/setup-uv@v5
 
-      # 这条必须独立于 ci.sh：「零第三方依赖」是本项目的核心承诺，
-      # 一旦有人往 dependencies 里加东西，装包变重、嵌入式形态不再成立，
-      # 而 pytest 全是绿的——只有显式断言能挡住它。
-      - name: 核心依赖必须为空
-        run: |
-          python3 - <<'PY'
-          import sys, tomllib
-          with open("apexpilot-framework/pyproject.toml", "rb") as handle:
-              data = tomllib.load(handle)
-          deps = data["project"].get("dependencies", [])
-          if deps:
-              sys.exit(f"❌ 核心 dependencies 必须为空，当前为：{deps}")
-          print("✓ dependencies = []")
-          PY
-
       # ci.sh 直接调 pytest，但 setup-python 只提供解释器本身。本地靠 .venv 里的
       # 依赖才能跑，CI 里必须先把它们装上——否则第一步 ruff 过了、第二步直接
       # `No module named pytest`。只用 [test] extras，不把 dev 工具带进来。

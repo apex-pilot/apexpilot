@@ -4,7 +4,7 @@
 要适配的东西差异太大（数据库连接、HTTP 客户端、Redis、浏览器上下文）。但它们
 共享同一套骨架：**有上限、可复用、空闲要收、出错别放回池**。这就是本实现。
 
-零依赖：只用 ``threading`` / ``asyncio`` + ``time`` + ``contextlib``。
+只用 ``threading`` / ``asyncio`` + ``time`` + ``contextlib``。
 
 同步（:class:`PooledSessionProvider`）与异步（:class:`AsyncPooledSessionProvider`）
 **两份**，不是重复：宿主的事件循环里不能出现阻塞 ``wait``，而同步版的锁根本挡不住

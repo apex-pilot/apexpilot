@@ -1,6 +1,6 @@
 """对象 / 文件存储实现。
 
-- :class:`LocalFileStore` —— 把本地目录当作 ``ObjectStore`` 用，**零依赖**；
+- :class:`LocalFileStore` —— 把本地目录当作 ``ObjectStore`` 用，**只用标准库**；
   宿主在测试、单机部署、或还没接对象存储时用它兜底。
 
 **云存储实现（S3 / COS / MinIO）SDK 侧不提供**。定位是「快速实现智能体产品开发」，

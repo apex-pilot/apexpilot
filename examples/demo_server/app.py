@@ -795,7 +795,7 @@ def build(
         ledger=MemoryQuotaLedger(),
         meter=meter,
     )
-    # 知识库：嵌入与向量都用零依赖实现。共享同一套存储，策略（切分/重排）按请求
+    # 知识库：嵌入与向量都用标准库实现。共享同一套存储，策略（切分/重排）按请求
     # 现建——KnowledgeBase 只持有引用，不持有状态，所以换策略不用重建索引。
     knowledge_stores = {
         "embeddings": HashingEmbedding(dim=256),
@@ -812,7 +812,7 @@ def build(
             **knowledge_stores,
         )
 
-    # 长期记忆：与知识库共用零依赖实现，但**各自一套向量库**。共用会把「共享语料」
+    # 长期记忆：与知识库共用标准库实现，但**各自一套向量库**。共用会把「共享语料」
     # 和「用户私有记忆」混进同一个近邻空间——检索时互相污染，而且按 scope 过滤
     # 也就失去意义了。
     memory = MemoryService(
@@ -850,7 +850,7 @@ def build(
 
     # 沙箱实现的名字表。demo 只装了内置两项（inprocess / subprocess）；
     # 宿主在这里 register 自己的 Docker / microVM —— SDK 不内置它们，
-    # 那两者都要求外部守护进程与镜像，做进 SDK 就把「零依赖可嵌入」变成假的
+    # 那两者都要求外部守护进程与镜像，做进 SDK 就把「轻量可嵌入」变成假的
     sandboxes = SandboxRegistry()
     plugins = PluginLoader(_Assembly(app_ctx))
     # A2A：服务端侧。executor 真调一次模型，所以面板上的 artifact 是模型真产出的
@@ -898,7 +898,7 @@ def build(
     summary_cache = SummaryCache(capacity=4)
 
     # 连接器：熔断阈值 3 次 / 5 秒——面板上连点三次就打开，等 5 秒再点就能看到半开。
-    # 通道用零依赖的 EchoChannel：它把消息收进内存并返回编号，``fail`` 开关用来造假故障。
+    # 通道用标准库实现的 EchoChannel：它把消息收进内存并返回编号，``fail`` 开关用来造假故障。
     connector = ConnectorService(
         circuit=CircuitBreaker(failure_threshold=3, open_seconds=5.0),
     )
@@ -2296,7 +2296,7 @@ def build(
         """同一批文本两种 provider 的可观测差异：词面 vs 语义。
 
         **不代用户调外部**：面板一旦依赖某个 key，就变成「没 key 跑不了」。
-        所以这里真跑零依赖实现拿相似度，同时对真语义实现跑它的两条构造期
+        所以这里真跑标准库实现拿相似度，同时对真语义实现跑它的两条构造期
         校验——那正是使用者最常踩的两脚坑。
         """
         payload = _as_object(request.json())
@@ -2375,7 +2375,7 @@ def build(
             keyword.add(doc_id, text)
         keyword_rank = keyword.search(query, top_k=len(docs))
 
-        # 路 2：向量余弦。实现是词面级的（零依赖），但排序算法与 BM25 完全不同，
+        # 路 2：向量余弦。实现是词面级的（只用标准库），但排序算法与 BM25 完全不同，
         # 两路名次天然会不一致——RRF 的必要性就这么看出来了。
         embeddings = HashingEmbedding(dim=256)
         query_vector = (await embeddings.aembed([query]))[0]

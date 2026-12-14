@@ -115,7 +115,7 @@ export const knowledgeApi = {
   stats: () => demoCall<KnowledgeStats>('/knowledge/stats'),
 
   /**
-   * 两种 embedding 的可观测差异。**余弦为 0 就是重点**：零依赖实现是词面级的，
+   * 两种 embedding 的可观测差异。**余弦为 0 就是重点**：标准库实现是词面级的，
    * 「模型网关」与「model gateway」在它眼里毫不相干。
    */
   embedding: (texts?: string[]) =>

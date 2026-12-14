@@ -10,7 +10,7 @@
 # 路径一律相对**仓库根**，由 guide.contract.test.ts 逐条校验真实存在，写错文件名会红。
 
 title: SDK 全景说明
-tagline: 零第三方依赖的 Python 内核 —— 一个进程里跑多个互不干扰的 app 实例；没装 fastapi 时嵌入式形态照常可用。
+tagline: 开箱即用的 Python 内核 —— 一个进程里跑多个互不干扰的 app 实例；没装 fastapi 时嵌入式形态照常可用。
 
 # ---------------------------------------------------------------- 分层
 # 依赖方向由源码 import 关系实测得出，不是设计愿望：
@@ -20,7 +20,7 @@ tagline: 零第三方依赖的 Python 内核 —— 一个进程里跑多个互�
 layers:
   - name: kernel
     role: 应用外壳与能力件。create_app 造 App，AppContext 挂载全部可变状态（事件、工具、策略、队列、会话池、模型缓存），另有 event / policy / graph / storage / scheduler / metering / abi / plugin / chat。
-    boundary: 不 import agentkit / gateway / adapters / modules；不 import 任何第三方库（fastapi 只在函数体内惰性 import）；import 零副作用，不读 env、不建连接、不建 logger。
+    boundary: 不 import agentkit / gateway / adapters / modules；第三方库不设限，但重依赖建议在函数体内惰性 import，别拖慢 `import apexpilot.kernel`；import 零副作用，不读 env、不建连接、不建 logger。
     entry:
       - sdk/apexpilot-framework/src/apexpilot/kernel/app.py
       - sdk/apexpilot-framework/src/apexpilot/kernel/context.py

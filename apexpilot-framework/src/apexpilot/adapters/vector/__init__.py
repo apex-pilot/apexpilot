@@ -2,7 +2,7 @@
 
 两个内置实现，按「要不要起服务」选：
 
-- :class:`MemoryVectorStore` —— 进程内暴力检索，零依赖；单机/测试/demo 适用，
+- :class:`MemoryVectorStore` —— 进程内暴力检索，只用标准库；单机/测试/demo 适用，
   规模上限约「几万条 × 几百维」；
 - :class:`ChromaVectorStore` —— ChromaDB 嵌入式持久化，**需要 ``[chroma]`` extras**；
   装完即用、不用起外部服务，适合单机部署与嵌入式形态；

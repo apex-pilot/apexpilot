@@ -1,6 +1,6 @@
 # ApexPilot Framework
 
-**零第三方依赖的 Python Agent 框架。** 一个进程里可以创建多个互不干扰的 agent 应用，不装 fastapi 也能跑。
+**开箱即用的 Python Agent 框架。** 一个进程里可以创建多个互不干扰的 agent 应用，不装 fastapi 也能跑。
 
 ```python
 from apexpilot.kernel import Settings, create_app
@@ -10,13 +10,15 @@ b = create_app(Settings(app_name="b", env="test"))
 print(a.ctx.app_id, b.ctx.app_id)   # a-3f2c1d9b7a01 b-8e4d5c6a1b02
 ```
 
-核心包的 `dependencies = []`。不是"依赖很少"，是**一个都没有**。
+核心包的 `dependencies = []`：**装它本身不需要先装任何第三方库**。
+模型网关底座、向量库、数据库驱动这些能力型依赖放在 extras 里，按需安装。
+反过来不设限：**任何一层实现上需要第三方库，都可以直接引入**。
 
 ---
 
 ## 为什么用它
 
-**装完就能跑，不用先搭基础设施。** 没有 Redis、没有 Postgres、没有消息队列也能启动一个完整应用。需要多副本共享时再按需装 `apexpilot-framework[redis]` / `[postgres]` / `[mysql]`——不装就一直零依赖。
+**装完就能跑，不用先搭基础设施。** 没有 Redis、没有 Postgres、没有消息队列也能启动一个完整应用。需要多副本共享时再按需装 `apexpilot-framework[postgres]` / `[mysql]`——不装就走进程内实现。Redis 不设 extra：限流、租户这类需要共享存储的地方，由宿主自己注入异步客户端。
 
 **一个进程跑多个应用，彼此不串。** 事件、工具、策略、队列、会话池、模型缓存都跟着 app 实例走。没有模块级单例、没有 `_registry = {}`、import 不带副作用。宿主进程里能安全地并排放多个租户。
 
@@ -42,7 +44,7 @@ apex plugin new user_profile  # 插件脚手架（manifest + 装配入口 + 契�
 apex contract ./user_profile  # 插件契约检查，全绿才算合规
 ```
 
-`apex doctor` 查的都是"装错了才发现"的事：Python 版本、是从源码目录还是 site-packages 加载、ABI 声明是否自洽、kernel 里有没有混进第三方 import。
+`apex doctor` 查的都是"装错了才发现"的事：Python 版本、是从源码目录还是 site-packages 加载、ABI 声明是否自洽、可选能力（`[http]`）装没装。
 
 ---
 
@@ -55,7 +57,7 @@ apex contract ./user_profile  # 插件契约检查，全绿才算合规
 | `kernel` | 应用工厂、事件总线、追踪、策略、RBAC、审计、指标、存储、调度、插件、ABI |
 | `agentkit` | Agent 循环、工具调用、引擎与图、检查点、审批中断、上下文压缩、记忆召回、重放、沙箱、MCP |
 | `gateway` | HTTP 接入、认证、限流、租户、A2A、MCP、JSON-RPC、工具桥 |
-| `adapters` | 嵌入、向量库、记忆存储、会话池、HTTP、SQLite、Redis、关系库 |
+| `adapters` | 嵌入、向量库、记忆存储、会话池、HTTP、SQLite、关系库 |
 | `modules` | 知识库、记忆、对话、连接器、定时、应用装配 |
 | `providers` | OpenAI 兼容、Anthropic |
 | `cli` / `contract` | 命令行、插件契约检查 |

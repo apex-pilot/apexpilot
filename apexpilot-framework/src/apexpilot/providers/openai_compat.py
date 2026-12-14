@@ -1,4 +1,4 @@
-"""OpenAI 兼容协议的适配器 —— **零第三方依赖**。
+"""OpenAI 兼容协议的适配器 —— **只用标准库**。
 
 它适配的是**协议**，不是某一家供应商：``POST {base_url}/chat/completions``、SSE 分帧、
 ``tool_calls`` 按 index 分片累积、``stream_options.include_usage``。DeepSeek / 通义 /

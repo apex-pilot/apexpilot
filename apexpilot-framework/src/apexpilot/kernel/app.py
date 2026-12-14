@@ -214,7 +214,7 @@ def _build_http_router(ctx: AppContext) -> Any:
     """按需构建 HTTP 路由容器：``fastapi`` 不在 → 返回 ``None``（不报错、不告警失败）。
 
     函数体内 import 是刻意的：让 ``import apexpilot.kernel.app`` 在无 fastapi 的环境里
-    也零第三方依赖。这里只建对象，不 accept 端口。
+    也只用标准库。这里只建对象，不 accept 端口。
     """
     try:
         from fastapi import FastAPI  # noqa: PLC0415 - 惰性导入是硬约束

@@ -6,7 +6,7 @@
 1. **能力位**：``ModelCapabilities.structured_output`` 声明供应商到哪一档
    （``json_schema`` / ``json_object`` / ``none``），装配期就能判断要走哪条路；
 2. **降级链**：原生 schema → 原生 JSON 模式 + 本地校验 → 提示词约束 + 本地校验 + 有限次修复；
-3. **本地校验**：零依赖的最小 JSON Schema 子集校验器，失败抛
+3. **本地校验**：只用标准库的最小 JSON Schema 子集校验器，失败抛
    :class:`StructuredOutputError`（带原始文本），**绝不返回"看起来像"的半成品**。
 
 **流式不参与**：半截 JSON 无法校验，边流边校验必然失败或误判。

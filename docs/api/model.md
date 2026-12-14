@@ -21,8 +21,8 @@
 | [运行时模型配置（接你自己的模型）](#modelruntime-config) | 可用 | 在面板上把 `kind` / `base_url` / `model` / `api_key` 下发给 demo_server，之后 `/agent/run` 就走**你的**模型，而不是 demo 的脚本 provider。三个端点——`POST /model/config` 下发、`GET` 读状态、`DELETE` 清除。配置只存进程内存，重启即回到脚本。响应里的 `provider` 是唯一权威：`scripted` 表示没接上，`real:<vendor>:<model>` 才是真接上了。 |
 | [模型调用（真 SSE）](#modelsse) | 可用 | 经 ModelGateway 发起流式调用，并把 Provider 的每一片**即刻**推给客户端（`text/event-stream`）。帧类型三种：`chunk` / `done` / `error`，每帧到达时刻就是时间轴上的时刻。 |
 | [模型调用（流式）](#modelstream) | 可用 | 经 ModelGateway 发起流式调用，逐片拿到增量文本；网关在流结束、调用方中断、provider 抛错三种退出路径上都结算用量。 |
-| [Anthropic Messages 协议适配器](#modelanthropic) | 灰度 | 内置一份零依赖的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。 |
-| [OpenAI 兼容协议适配器](#modelopenai-compat) | 灰度 | 内置一份零依赖的 `ModelProvider` 实现，认的是 **OpenAI 兼容协议**（`POST {base_url}/chat/completions`、SSE 分帧、tool_calls 按 index 分片累积、`stream_options.include_usage`）。DeepSeek / 通义 / 月之暗面 / vLLM / Ollama / one-api 对外都是这套，一份实现覆盖一片。 |
+| [Anthropic Messages 协议适配器](#modelanthropic) | 灰度 | 内置一份只用标准库的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。 |
+| [OpenAI 兼容协议适配器](#modelopenai-compat) | 灰度 | 内置一份只用标准库的 `ModelProvider` 实现，认的是 **OpenAI 兼容协议**（`POST {base_url}/chat/completions`、SSE 分帧、tool_calls 按 index 分片累积、`stream_options.include_usage`）。DeepSeek / 通义 / 月之暗面 / vLLM / Ollama / one-api 对外都是这套，一份实现覆盖一片。 |
 
 ---
 
@@ -1416,7 +1416,7 @@ curl -s -X POST localhost:8000/model/stream \
 - 标识：`model.anthropic`
 - 状态：**灰度**
 
-**是什么。** 内置一份零依赖的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。
+**是什么。** 内置一份只用标准库的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。
 
 **解决什么。** 它不能靠 `base_url` 复用 OpenAI 适配器，因为四处结构不同且每处都有坑：`system` 是顶层字段（塞进 messages 直接 400）；SSE 是 `message_start` / `content_block_delta` 这类命名事件；工具声明叫 `input_schema`、参数叫 `input`；**同一轮的多个 `tool_result` 必须合并进同一条 user 消息**。最后一条最阴——它不报错，只是模型开始胡答。
 
@@ -1493,7 +1493,7 @@ curl -s localhost:8000/model/anthropic/probe \
 - 标识：`model.openai-compat`
 - 状态：**灰度**
 
-**是什么。** 内置一份零依赖的 `ModelProvider` 实现，认的是 **OpenAI 兼容协议**（`POST {base_url}/chat/completions`、SSE 分帧、tool_calls 按 index 分片累积、`stream_options.include_usage`）。DeepSeek / 通义 / 月之暗面 / vLLM / Ollama / one-api 对外都是这套，一份实现覆盖一片。
+**是什么。** 内置一份只用标准库的 `ModelProvider` 实现，认的是 **OpenAI 兼容协议**（`POST {base_url}/chat/completions`、SSE 分帧、tool_calls 按 index 分片累积、`stream_options.include_usage`）。DeepSeek / 通义 / 月之暗面 / vLLM / Ollama / one-api 对外都是这套，一份实现覆盖一片。
 
 **解决什么。** 宿主自己写适配器的成本不在「发 HTTP 请求」，而在三件反复踩的事上——流式 tool_calls 参数是逐字符分片的；usage 不显式索取就恒为 0（配额统计直接作废）；重试放错层会让一次请求在账本上变成多次消耗。把它们固定一份，比每个宿主各踩一遍划算。
 

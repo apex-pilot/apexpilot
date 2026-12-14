@@ -1,4 +1,4 @@
-"""ApexPilot Kernel —— 零第三方依赖的内核，必装。
+"""ApexPilot Kernel —— 内核，必装。
 
 对外暴露四类东西：
 

@@ -335,7 +335,7 @@ SDK 只要一个 `verify(token) -> Claims`，不关心 token 是 JWT、session �
 最常见的一条路是 RS256 + JWKS（公钥轮换不用重启）：
 
 ```python
-# 宿主自己装 PyJWT：它属于你的依赖，不是 SDK 的（SDK 零第三方依赖）
+# 宿主自己装 PyJWT：它属于你的依赖，SDK 不替你选库
 import jwt
 from apexpilot.adapters.http import create_asgi_app
 from apexpilot.gateway.auth import AuthGateway, Claims, RateLimit

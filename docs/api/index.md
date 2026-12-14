@@ -4,13 +4,13 @@
 
 共 94 项能力，覆盖 17 个模块。按模块查看明细：
 
-- [agentkit](agentkit.md)（18 项）
+- [agentkit](agentkit.md)（19 项）
 - [auth](auth.md)（3 项）
 - [cli](cli.md)（2 项）
 - [connector](connector.md)（2 项）
 - [context](context.md)（1 项）
 - [event](event.md)（4 项）
-- [gateway](gateway.md)（8 项）
+- [gateway](gateway.md)（7 项）
 - [kernel](kernel.md)（12 项）
 - [knowledge](knowledge.md)（6 项）
 - [mcp](mcp.md)（6 项）
@@ -34,7 +34,8 @@
 | [agentkit](agentkit.md) | 异步检查点存储 | 可用 | 异步宿主（SQLAlchemy async engine 那类）的库访问是 `await` 的。AsyncEngine 只接受异步检查点存储（`AsyncCheckpointStore` / `AsyncInterruptStore`，含内存与 SQL 两套实现），类型不对在**构造期**报 `EngineError`；`node_checkpoints=True` 才按节点写版本，默认不写。 |
 | [agentkit](agentkit.md) | 引擎执行期发业务事件 | 可用 | 执行期间把 sink 放进上下文，节点与工具调 `emit(event_type, payload)` 就能发事件，返回值是 sink 给的 offset（`-1` 表示没有 sink 或 sink 抛了异常）。事件类型不限于引擎自己会发的那 9 种——`tool_started` / `llm_call` / `view` 这类业务事件走同一条通道。 |
 | [agentkit](agentkit.md) | 运行时上下文（不进检查点的外部依赖） | 可用 | 参数 run(runtime={...}) 把「这次运行才成立的外部依赖」（数据库连接、模型客户端、会话对象、取消句柄）放进上下文，节点用 `runtime_get(key, default)` 取；缺省返回 `None` 而不是抛错。它**不进 state、不进检查点**，恢复时要重新传。 |
-| [agentkit](agentkit.md) | 检索式注入（按 query 捞原话） | 可用 | 从早期历史里按 query 捞出最相关的几条**原话**，拼成一条可插入的消息（带「【相关历史片段】」前缀）。默认用字符 bigram 覆盖率打分，零依赖；要向量相似度就注入自己的 `scorer`。 |
+| [agentkit](agentkit.md) | 提示词模板、少样本与系统提示预算 | 可用 | 提示词模板（只替换声明过的变量，未声明的花括号原样保留，避免 JSON 示例被 str.format 破坏）、少样本消息序列（user/assistant 成对，不拼成一段文本）、系统提示字符预算（超预算时优先退到句子/段落边界，退得太多就硬截，并带「已截断」标记）。 |
+| [agentkit](agentkit.md) | 检索式注入（按 query 捞原话） | 可用 | 从早期历史里按 query 捞出最相关的几条**原话**，拼成一条可插入的消息（带「【相关历史片段】」前缀）。默认用字符 bigram 覆盖率打分，只用标准库；要向量相似度就注入自己的 `scorer`。 |
 | [agentkit](agentkit.md) | 执行重放（模型响应 tape） | 可用 | 把一次模型调用的完整响应录成 tape（单文件 JSON，按请求内容哈希索引），之后用**同一份请求**放回来，逐 chunk 一致。`record` 打真实模型并落盘，`replay` 的 provider 是 `None`——回放这条路径上没有任何供应商可打，所以 CI 里不需要 API key。 |
 | [agentkit](agentkit.md) | 工具调用序列对比（执行重放的 A 层） | 可用 | 同输入跑两遍，比**模型的工具调用序列**——还是不是按原来的顺序调同样的工具、传同样的参数。基准可以从 tape 里直接读（`tool_sequence_from_chunks`），也可以来自上一次真实执行（`tool_sequence` 读 `AgentEvent` 流）。结论给一个布尔，证据给「首个分歧在第几位、哪种形态、参数路径从什么变成了什么」。 |
 | [agentkit](agentkit.md) | 后台执行与事件级断线续推 | 可用 | 把一次执行的每个节点事件（RUN_START / NODE_START / NODE_END / NODE_ERROR / INTERRUPT / RESUME / RUN_END）按 seq 写进 ExecutionStore，客户端带 Last-Event-ID 重连时从断点接着收，而不是从头重放一遍。 |
@@ -59,24 +60,23 @@
 | [gateway](gateway.md) | A2A 智能体间协议（服务端） | 可用 | 让别的智能体来调你——`AgentCard` 声明能力（skills / 输入输出模态 / 是否支持流式），`message/send` 建任务，`tasks/get` 查状态，`tasks/cancel` 取消。任务走六态状态机（submitted / working / input-required / completed / failed / canceled），`input-required` 用来向调用方要补充信息。三个方法都是标准 JSON-RPC 2.0，复用与 MCP 同一份信封实现。 |
 | [gateway](gateway.md) | 幂等（同键只执行一次） | 可用 | 带 `Idempotency-Key` 头的写请求（POST/PUT/PATCH）在进程内只执行一次：首个请求执行并缓存结果，后续同键请求直接重放，响应头标 `x-idempotent-replay: true`。并发同键的后来者等首个结果；等不到回 409 而不是再执行一遍。 |
 | [gateway](gateway.md) | 中间件链（10 层固定序） | 可用 | 十条槽位按 ADR-008 固定顺序装配：Trace / SubdomainPreview（留槽）/ CORS / Idempotency / Identity / TenantContext / QuotaMeter / RateLimit / Audit / UnifiedResponse。没装的槽位直接跳过，装了的层顺序不可能被传入顺序改掉。 |
-| [gateway](gateway.md) | OpenAPI 生成与漂移检测 | 可用 | 从路由注册表与真实 ASGI 路由生成 OpenAPI 文档，逐项比对声明与实现，报告新增 / 缺失 / 冲突的操作，并把每次变更记成 ChangeEntry。 |
 | [gateway](gateway.md) | 限流接入层（分路由令牌桶） | 可用 | 可替换桶存储的令牌桶限流器，按路由与方法配规则、按主体分桶，返回放行与否、剩余额度与重试等待时间。挂在十层中间件链的 RateLimit 槽位上。存储与判定各有同步与异步两份：宿主用 redis.asyncio 这类异步客户端时走 AsyncBucketStore + AsyncRateLimitService，规则选择与键计算两份共用同一实现。 |
 | [gateway](gateway.md) | 多租户接入层（解析 / 目录 / 隔离前缀） | 可用 | 从凭证、请求头或域名解析租户，查租户目录校验状态与套餐，再给出 isolated/shared 两种拓扑下的隔离分域键。挂在中间件链的 TenantContext 槽位。目录有同步与异步两份：宿主查关系库时用 AsyncTenantService + AsyncTenantStore，解析优先级与「存在/在服务」的判定两份共用，不会给出两种答案。 |
 | [gateway](gateway.md) | HTTP 接口转工具（ToolBridge） | 可用 | 把一个已有 HTTP 接口描述成 ToolSpec 交给 Agent：主机白名单、凭证注入、超时重试、响应裁剪四件事在这一层统一处理，最终产物与 @tool / MCP 工具形状一致。 |
 | [gateway](gateway.md) | 统一响应封装 | 可用 | 纯 ASGI 中间件把业务返回与异常包成 `{"code","message","data","trace_id"}`；`text/event-stream` 与多分片响应原样透传，不改写一个字节。只包 `paths` 显式点名的路径。 |
 | [kernel](kernel.md) | 应用工厂与生命周期 | 可用 | create_app(Settings) 构建一个 app 实例，startup/shutdown 管理生命周期；不启动端口、不连库、不读环境变量。 |
 | [kernel](kernel.md) | 审计事件契约 | 可用 | AuditEvent + AuditSink 协议 + 十个必发触发点（REQUIRED_ACTIONS）。SDK 只出契约与触发点，落库表、保留期、查询接口全部由宿主实现；写入失败只累加 dropped，不影响业务。 |
-| [kernel](kernel.md) | 会话账本（消息只追加 + 游标翻页） | 可用 | ChatStore / AsyncChatStore 两个协议：建会话、查会话、列会话、追加消息、按 after_seq 翻页。 消息只追加不修改——没有 update_message / delete_message，历史是证据。 InMemoryChatStore / AsyncInMemoryChatStore 是零依赖参考实现（异步版包装同步版， 校验与序号分配只写一份）。  |
+| [kernel](kernel.md) | 会话账本（消息只追加 + 游标翻页） | 可用 | ChatStore / AsyncChatStore 两个协议：建会话、查会话、列会话、追加消息、按 after_seq 翻页。 消息只追加不修改——没有 update_message / delete_message，历史是证据。 InMemoryChatStore / AsyncInMemoryChatStore 是只用标准库参考实现（异步版包装同步版， 校验与序号分配只写一份）。  |
 | [kernel](kernel.md) | 多实例隔离 | 可用 | 同进程内两个 app 的事件总线、工具注册表、策略、任务队列、模型缓存、模块清单各自独立，互不可见。 |
 | [kernel](kernel.md) | 计量与账单口径（Meter） | 可用 | 记录每次模型 / 工具调用的 UsageEvent，按主体与路由聚合出输入、输出 token、调用次数、失败数与耗时，并支持 Quota 上限判定。写入失败只累加 dropped，不拖垮业务链路。 |
 | [kernel](kernel.md) | 指标聚合与埋点钩子 | 可用 | 进程内 counter / gauge / timer 聚合器，11 个标准指标名，通过 set_metrics_hook(observer) 把样本交给宿主；未设钩子时热路径只判一次 None，不建字典、不取时钟。 |
-| [kernel](kernel.md) | 可观测底座（日志 / trace / 指标钩子） | 可用 | 零第三方依赖的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。 |
+| [kernel](kernel.md) | 可观测底座（日志 / trace / 指标钩子） | 可用 | 只用标准库的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。 |
 | [kernel](kernel.md) | 细粒度权限（RBAC / ABAC） | 可用 | 角色（capability 集合 + 单链继承）与 ABAC 策略（资源归属 / 租户 / 环境 / 额外 scope）两层判定，结果三态（allow / deny / abstain），默认 fail-closed。 |
 | [kernel](kernel.md) | 定时调度器（Cron / Interval / At） | 可用 | 三档时间表达式（间隔带抖动、一次性时间点、标准五字段 Cron）加上 Scheduler / Job / Schedule；任务按名字引用处理器而不是存函数对象，进程重启能把库里的任务装回来，并支持错过时间点的 MisfirePolicy。Cron 另外提供 matches(moment) 直接回答「这一刻是否命中」，与 next_after 同一口径。周字段 0-7，7 与 0 都是周日。 |
 | [kernel](kernel.md) | SQLite 持久化适配器（会话 / 任务） | 可用 | 用 SQLite 落地会话、消息与任务的存储实现，按 seq 游标分页拉历史、按 scope 隔离；实现的是 kernel/storage.py 定义的协议，不反过来定义协议。 |
 | [kernel](kernel.md) | 策略判定 | 可用 | 用三条内置规则（拒匿名 → 需 scope → 租户归属）判定一次操作，返回放行与否、命中的规则，以及拒绝理由。 |
 | [kernel](kernel.md) | 租户分域键 | 可用 | 取当前请求的分域键——isolated 拓扑返回 app_id，shared 拓扑返回主体的 tenant_id。 |
-| [knowledge](knowledge.md) | 真语义 embedding（零第三方依赖） | 可用 | 走 POST {base_url}/embeddings 的嵌入实现。和 HashingEmbedding 一样满足 EmbeddingProvider 协议，但产出的是**真语义**向量——「模型网关」与「model gateway」在它眼里是相关的。 |
+| [knowledge](knowledge.md) | 真语义 embedding（只用标准库） | 可用 | 走 POST {base_url}/embeddings 的嵌入实现。和 HashingEmbedding 一样满足 EmbeddingProvider 协议，但产出的是**真语义**向量——「模型网关」与「model gateway」在它眼里是相关的。 |
 | [knowledge](knowledge.md) | 混合检索（向量 + BM25，RRF 融合） | 可用 | 补一条 BM25 关键词召回，与向量路各自排序后用 RRF 只合并**名次**得出最终排序。可选接查询改写器。 |
 | [knowledge](knowledge.md) | 文档入库 | 可用 | 把一篇纯文本按选定策略切块、嵌入、写入知识库；同 doc_id 是整体替换而非追加。 |
 | [knowledge](knowledge.md) | 知识库文档解析 | 可用 | 把 PDF / Word / HTML / Markdown / 纯文本字节解析成「文本 + 定位信息」的 ParsedDocument，每个块带 locator（页 / 段 / 行 / 标题路径）；四个内置解析器 + DocumentParser 协议，宿主可注册 OCR / 表格等自己的实现。 |
@@ -108,8 +108,8 @@
 | [model](model.md) | 运行时模型配置（接你自己的模型） | 可用 | 在面板上把 `kind` / `base_url` / `model` / `api_key` 下发给 demo_server，之后 `/agent/run` 就走**你的**模型，而不是 demo 的脚本 provider。三个端点——`POST /model/config` 下发、`GET` 读状态、`DELETE` 清除。配置只存进程内存，重启即回到脚本。响应里的 `provider` 是唯一权威：`scripted` 表示没接上，`real:<vendor>:<model>` 才是真接上了。 |
 | [model](model.md) | 模型调用（真 SSE） | 可用 | 经 ModelGateway 发起流式调用，并把 Provider 的每一片**即刻**推给客户端（`text/event-stream`）。帧类型三种：`chunk` / `done` / `error`，每帧到达时刻就是时间轴上的时刻。 |
 | [model](model.md) | 模型调用（流式） | 可用 | 经 ModelGateway 发起流式调用，逐片拿到增量文本；网关在流结束、调用方中断、provider 抛错三种退出路径上都结算用量。 |
-| [model](model.md) | Anthropic Messages 协议适配器 | 灰度 | 内置一份零依赖的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。 |
-| [model](model.md) | OpenAI 兼容协议适配器 | 灰度 | 内置一份零依赖的 `ModelProvider` 实现，认的是 **OpenAI 兼容协议**（`POST {base_url}/chat/completions`、SSE 分帧、tool_calls 按 index 分片累积、`stream_options.include_usage`）。DeepSeek / 通义 / 月之暗面 / vLLM / Ollama / one-api 对外都是这套，一份实现覆盖一片。 |
+| [model](model.md) | Anthropic Messages 协议适配器 | 灰度 | 内置一份只用标准库的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。 |
+| [model](model.md) | OpenAI 兼容协议适配器 | 灰度 | 内置一份只用标准库的 `ModelProvider` 实现，认的是 **OpenAI 兼容协议**（`POST {base_url}/chat/completions`、SSE 分帧、tool_calls 按 index 分片累积、`stream_options.include_usage`）。DeepSeek / 通义 / 月之暗面 / vLLM / Ollama / one-api 对外都是这套，一份实现覆盖一片。 |
 | [modules](modules.md) | 会话与消息 | 可用 | 多轮对话的账本：一条会话（`Conversation`）由若干条消息组成，消息带角色、正文与完整消息体（能原样回灌给模型），按 `seq` 游标分页拉取历史，并与 Agent 串成「追加用户消息 → 跑一轮 → 落库答复」的完整对话。 |
 | [modules](modules.md) | 多 Agent 编排（角色协作） | 可用 | 把多个 Agent 装进同一张图，按角色轮流发言；每轮重建上下文，后一位能看到前一位的发言。四种编排（group / planner / supervisor / module）共用同一套检查点、流式与审批底座。 |
 | [plugins](plugins.md) | 已装插件 | 可用 | 列出当前 app 上已装配好的插件（包名、模块 id、提供的工具），以及可试装的示例包。 |

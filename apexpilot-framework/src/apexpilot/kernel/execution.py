@@ -1,4 +1,4 @@
-"""统一执行结果与标准错误（内核级，零第三方依赖）。
+"""统一执行结果与标准错误（内核级，只用标准库）。
 
 统一结果：``{success, data, error, artifacts, usage, duration_ms}``
 统一错误：``{code, message, retryable, request_id, trace_id, category,

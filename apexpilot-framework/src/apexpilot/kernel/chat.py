@@ -5,7 +5,7 @@
 
 **为什么收 ``payload`` 而不是 ``Message``**：kernel 是 L0，``agentkit.message`` 依赖它
 而不是相反。收一个 ``Mapping`` 就能同时满足「原样回灌给 Agent」（调用方 ``to_dict()``）
-与「零依赖」两件事；role / text 另外冗余一份，是为了列表页不必每次都解析整份 payload。
+与「不绑定具体序列化格式」两件事；role / text 另外冗余一份，是为了列表页不必每次都解析整份 payload。
 
 三条硬口径（见 ``docs/实施/P3-Chat规格.md``）：
 

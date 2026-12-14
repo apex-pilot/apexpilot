@@ -2,7 +2,7 @@
 
 # agentkit
 
-共 18 项：可用 18。
+共 19 项：可用 19。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
@@ -14,7 +14,8 @@
 | [异步检查点存储](#agentkitengine-checkpoint-async) | 可用 | 异步宿主（SQLAlchemy async engine 那类）的库访问是 `await` 的。AsyncEngine 只接受异步检查点存储（`AsyncCheckpointStore` / `AsyncInterruptStore`，含内存与 SQL 两套实现），类型不对在**构造期**报 `EngineError`；`node_checkpoints=True` 才按节点写版本，默认不写。 |
 | [引擎执行期发业务事件](#agentkitengine-events) | 可用 | 执行期间把 sink 放进上下文，节点与工具调 `emit(event_type, payload)` 就能发事件，返回值是 sink 给的 offset（`-1` 表示没有 sink 或 sink 抛了异常）。事件类型不限于引擎自己会发的那 9 种——`tool_started` / `llm_call` / `view` 这类业务事件走同一条通道。 |
 | [运行时上下文（不进检查点的外部依赖）](#agentkitengine-runtime) | 可用 | 参数 run(runtime={...}) 把「这次运行才成立的外部依赖」（数据库连接、模型客户端、会话对象、取消句柄）放进上下文，节点用 `runtime_get(key, default)` 取；缺省返回 `None` 而不是抛错。它**不进 state、不进检查点**，恢复时要重新传。 |
-| [检索式注入（按 query 捞原话）](#agentkitrecall) | 可用 | 从早期历史里按 query 捞出最相关的几条**原话**，拼成一条可插入的消息（带「【相关历史片段】」前缀）。默认用字符 bigram 覆盖率打分，零依赖；要向量相似度就注入自己的 `scorer`。 |
+| [提示词模板、少样本与系统提示预算](#agentkitprompt) | 可用 | 提示词模板（只替换声明过的变量，未声明的花括号原样保留，避免 JSON 示例被 str.format 破坏）、少样本消息序列（user/assistant 成对，不拼成一段文本）、系统提示字符预算（超预算时优先退到句子/段落边界，退得太多就硬截，并带「已截断」标记）。 |
+| [检索式注入（按 query 捞原话）](#agentkitrecall) | 可用 | 从早期历史里按 query 捞出最相关的几条**原话**，拼成一条可插入的消息（带「【相关历史片段】」前缀）。默认用字符 bigram 覆盖率打分，只用标准库；要向量相似度就注入自己的 `scorer`。 |
 | [执行重放（模型响应 tape）](#agentkitreplay) | 可用 | 把一次模型调用的完整响应录成 tape（单文件 JSON，按请求内容哈希索引），之后用**同一份请求**放回来，逐 chunk 一致。`record` 打真实模型并落盘，`replay` 的 provider 是 `None`——回放这条路径上没有任何供应商可打，所以 CI 里不需要 API key。 |
 | [工具调用序列对比（执行重放的 A 层）](#agentkitreplay-sequence) | 可用 | 同输入跑两遍，比**模型的工具调用序列**——还是不是按原来的顺序调同样的工具、传同样的参数。基准可以从 tape 里直接读（`tool_sequence_from_chunks`），也可以来自上一次真实执行（`tool_sequence` 读 `AgentEvent` 流）。结论给一个布尔，证据给「首个分歧在第几位、哪种形态、参数路径从什么变成了什么」。 |
 | [后台执行与事件级断线续推](#agentkitstream) | 可用 | 把一次执行的每个节点事件（RUN_START / NODE_START / NODE_END / NODE_ERROR / INTERRUPT / RESUME / RUN_END）按 seq 写进 ExecutionStore，客户端带 Last-Event-ID 重连时从断点接着收，而不是从头重放一遍。 |
@@ -24,7 +25,6 @@
 | [工具定义与参数校验](#agentkittool-schema) | 可用 | 用 @tool 装饰器把 Python 函数变成工具，自动生成 JSON Schema 并按 Schema 校验模型传来的参数。 |
 | [工具分层下发](#agentkittool-tiering) | 可用 | 把完整工具清单转成三层形状：常驻（完整 schema）、延迟（仍在 tools 数组里，但 input_schema 换空壳、description 截断并追「需先查参数」标记）、已激活（被检索过的升级回完整 schema）。入口 `apply_tiers(tools, policy=, activated=)`，返回分层后的清单与延迟名单；下发前必须 `strip_internal` 清掉内部字段。 |
 | [引擎事件自动配对成 trace span](#agentkittrace-sink) | 可用 | 一个 EventSink 实现：收到 run_start / node_start / node_end / node_error / run_end 时自动开合 Span，跑完就能拿到一棵完整 span 树。 |
-| [提示词模板与系统提示预算](#agentkitprompt) | 可用 | 只替换声明过的变量（未声明的花括号原样保留，JSON 示例不会被 str.format 破坏）；少样本是 user/assistant 消息对而不是一段文本；系统提示超预算时优先退到句子/段落边界（退得太多不如硬截），并带截断标记。入口 `PromptTemplate` / `apply_budget`。 |
 
 ---
 
@@ -682,6 +682,54 @@ POST /agent/engine-runtime —— 真跑两遍同一张图：带 runtime 与不�
 
 相关：`agentkit.engine-async`、`agentkit.approval`
 
+<a id="agentkitprompt"></a>
+
+### 提示词模板、少样本与系统提示预算
+
+- 标识：`agentkit.prompt`
+- 状态：**可用**
+
+**是什么。** 提示词模板（只替换声明过的变量，未声明的花括号原样保留，避免 JSON 示例被 str.format 破坏）、少样本消息序列（user/assistant 成对，不拼成一段文本）、系统提示字符预算（超预算时优先退到句子/段落边界，退得太多就硬截，并带「已截断」标记）。
+
+**解决什么。** 提示词是每轮都付的钱。模型侧的截断你**看不到丢了什么**，也不带标记；提示词里常写 JSON 示例，用 str.format 会让 `{"a": 1}` 变成 KeyError。这三件事都不改变行为、只在提示词变短或报错误时才显形，所以要有入口一次点出来。
+
+**不做什么。** 不做提示词的段落编排（哪些段落、什么顺序、静态/动态分流都是宿主的产品结构）；不做按 token 的精确预算（那是 tokenizer 的事）；不做变量拼错时的静默兜底（声明了没给值直接报错，并一次列全）。
+
+#### SDK 用法
+
+```python
+from apexpilot.agentkit.prompt import PromptTemplate, FewShot, apply_budget
+
+template = PromptTemplate(
+    text="你是 {name}，只回答与 {domain} 相关的问题。",
+    variables={"name": "助手", "domain": "售后"},
+    examples=(FewShot(user="退货怎么走？", assistant="在订单页点申请退货。"),),
+    max_system_chars=2000,
+)
+messages = template.messages(user="耳机坏了能换吗")
+text = apply_budget(long_text, 60, suffix="…")   # 退到句子边界，退太多就硬截
+```
+
+#### HTTP 用法
+
+```bash
+暂无独立 HTTP 入口；宿主按段落渲染时调用 apply_budget。
+```
+
+#### 输入
+
+无输入参数。
+
+#### 输出
+
+无输出字段。
+
+#### 错误
+
+
+| 错误码 | 含义 | 怎么复现 |
+|---|---|---|
+
 <a id="agentkitrecall"></a>
 
 ### 检索式注入（按 query 捞原话）
@@ -689,7 +737,7 @@ POST /agent/engine-runtime —— 真跑两遍同一张图：带 runtime 与不�
 - 标识：`agentkit.recall`
 - 状态：**可用**
 
-**是什么。** 从早期历史里按 query 捞出最相关的几条**原话**，拼成一条可插入的消息（带「【相关历史片段】」前缀）。默认用字符 bigram 覆盖率打分，零依赖；要向量相似度就注入自己的 `scorer`。
+**是什么。** 从早期历史里按 query 捞出最相关的几条**原话**，拼成一条可插入的消息（带「【相关历史片段】」前缀）。默认用字符 bigram 覆盖率打分，只用标准库；要向量相似度就注入自己的 `scorer`。
 
 **解决什么。** 压缩解决「放不下」，注入解决「压掉了但还想要」。摘要留结论、丢原话，而后续问题常常正好要某一句原话（「你上次说的保留策略具体是什么」）。只做压缩的话，模型只看到「用户提过保留策略」，却看不到「保留 90 天」——而那个数字恰好就是被追问的东西。另一个容易忽略的点是**别重复注入**：最近几条本来就在上下文里，再捞一遍只是白烧 token。
 
@@ -1349,8 +1397,6 @@ print(echo.schema()["parameters"])
 
 **不做什么。** 不做工具检索与激活态存储（检索用什么索引、激活态存哪、何时清理都是产品决策）；不替宿主改 system prompt（那段「没 schema 的工具要先查」的引导语归宿主）；不做按上下文长度自动分层（需要更复杂策略时实现 TierPolicy 协议）。
 
-**宿主可用的三个补充。** ①工具 dict 带 `_always_full` 时不降级——运行时动态注册的工具（插件、MCP）永远不在常驻名单里，不打这个标记就会被 100% 压成空壳；②`strip_internal(tools, keep=(...))` 可只保留下发给 API 认识的字段，避免多带字段被严格校验拒掉；③`strip_deferred_mark(desc)` 公开了剥标记的入口，宿主存原描述、判断「是否已降级」时要用。
-
 #### SDK 用法
 
 ```python
@@ -1358,7 +1404,8 @@ from apexpilot.agentkit.tiering import AlwaysOnPolicy, apply_tiers, strip_intern
 
 policy = AlwaysOnPolicy(always_on=frozenset({"builtin.read_file", "builtin.write_file"}))
 tiered, deferred = apply_tiers(tools, policy=policy, activated=["docs.search"])
-payload_tools = strip_internal(tiered)      # 下发给 LLM 之前必须清内部字段
+payload_tools = strip_internal(tiered, keep=("name", "description", "parameters"))
+# 动态注册的工具打 _always_full=True 后永不降级；宿主可用 strip_deferred_mark 存原描述
 print(deferred)                             # ['billing__refund', ...]
 ```
 
@@ -1449,33 +1496,3 @@ for span in tracer.spans():
 | `NONE_RAISED` | 本类不向上抛异常（EventSink 协议硬约束） | 传入脏 payload 时只会记 debug 日志，不影响业务运行 |
 
 相关：`agentkit.agent-run`、`kernel.observability`
-
-<a id="agentkitprompt"></a>
-
-### 提示词模板与系统提示预算
-
-- 标识：`agentkit.prompt`
-- 状态：**可用**
-
-**是什么。** 三件事：①`PromptTemplate(text, variables=, examples=, max_system_chars=)` 只替换 ``variables`` 里声明过的变量，未声明的 `{...}` 原样保留——提示词里常写 JSON 示例（`{"a": 1}`），`str.format` 会让它变成 `KeyError`；②少样本是 `FewShot(user=, assistant=)` 的消息序列，按声明顺序插在系统提示之后、用户输入之前（拼成一段文本会让模型把「用户说的」和「助手回的」当成同一段）；③`apply_budget(text, max_chars, suffix=)` 按预算截断，优先退到句子/段落边界（``BUDGET_SEPARATORS``），回退点低于预算 60% 时不如硬截。
-
-**解决什么。** 提示词是每轮都重发的钱；模型侧截断你看不到丢了什么、也不带标记；漏传变量如果只在模型表现异常时才发现，归因成本极高。
-
-**不做什么。** 不做段落编排（哪些段、什么顺序、静态/动态分流是宿主的产品结构）；不做 token 级预算；变量漏传直接报错并一次列全，不做静默兜底。
-
-#### SDK 用法
-
-```python
-from apexpilot.agentkit.prompt import PromptTemplate, FewShot, apply_budget
-
-template = PromptTemplate(
-    text="你是 {name}，只回答与 {domain} 相关的问题。",
-    variables={"name": "助手", "domain": "售后"},
-    examples=(FewShot(user="退货怎么走？", assistant="在订单页点申请退货。"),),
-    max_system_chars=2000,
-)
-messages = template.messages(user="耳机坏了能换吗")
-text = apply_budget(long_text, 60, suffix="…")   # 退到句子边界，退太多就硬截
-```
-
-相关：`server/context/prompt_orchestrator._apply_budget` 调用它

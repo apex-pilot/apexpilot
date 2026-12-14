@@ -425,7 +425,7 @@ async def test_empty_query_raises_25() -> None:
 
 
 async def test_end_to_end_with_hashing_embedding() -> None:
-    """真实零依赖链路：哈希嵌入 + 内存向量库 + 关键词重排。"""
+    """纯标准库链路：哈希嵌入 + 内存向量库 + 关键词重排。"""
     kb, vectors = make_kb(embedding=HashingEmbedding(dim=512))
     await kb.ingest(
         Document(

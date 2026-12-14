@@ -254,8 +254,8 @@ def test_mounted_app_serves_page_and_json():
         assert status == expect, path
 
 
-def test_async_store_served_through_zero_dep_app():
-    """零依赖入口同样认异步仓库：面板不因宿主是异步会话就用不了。"""
+def test_async_store_served_through_stdlib_app():
+    """标准库实现的面板入口同样认异步仓库：面板不因宿主是异步会话就用不了。"""
 
     class _AsyncStore:
         def __init__(self) -> None:

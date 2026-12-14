@@ -6,7 +6,7 @@
 本模块在模块级 import fastapi，因此只能由显式使用方导入——``tool_bridge/__init__``
 不 re-export 它，否则 ``import apexpilot.gateway`` 会立刻要求安装 fastapi。
 
-## 与零依赖版的取舍
+## 与标准库版的取舍
 
 - ``tool_bridge.admin``：手写 Router + ``ApexHttpApp``，给「只有 ASGI、没装 fastapi」
   的嵌入式场景；
@@ -62,7 +62,7 @@ DEFAULT_PREFIX = "/_tools"
 
 
 def _error(status: int, code: str, message: str) -> JSONResponse:
-    """与零依赖版同形状的错误体：``{"error": {"code", "message"}}``。"""
+    """与标准库版同形状的错误体：``{"error": {"code", "message"}}``。"""
     return JSONResponse(
         status_code=status, content={"error": {"code": code, "message": message}}
     )

@@ -46,7 +46,7 @@ def build_anthropic_provider():
 | `AnthropicProvider` | `POST /v1/messages` + 命名事件 SSE | Anthropic / 兼容 Messages 协议的网关 |
 
 所以「换供应商」通常只是改 `base_url` 和 `model`；只有当对方协议都不一样时才换适配器。
-两者都是零依赖实现，不重试、不猜多模态。
+两者都是标准库实现，不重试、不猜多模态。
 
 ### 在测试台上把自己的模型接进来
 

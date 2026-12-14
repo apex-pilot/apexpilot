@@ -7,7 +7,7 @@ description:
   what: >
     ChatStore / AsyncChatStore 两个协议：建会话、查会话、列会话、追加消息、按 after_seq 翻页。
     消息只追加不修改——没有 update_message / delete_message，历史是证据。
-    InMemoryChatStore / AsyncInMemoryChatStore 是零依赖参考实现（异步版包装同步版，
+    InMemoryChatStore / AsyncInMemoryChatStore 是只用标准库参考实现（异步版包装同步版，
     校验与序号分配只写一份）。
   why: >
     会话历史最容易被各写一份：同一套表上出现两种读法时，字段一漂移就会有「同一条消息在两处

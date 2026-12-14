@@ -5,7 +5,7 @@
 
 四套实现各有代价，没有免费的：
 
-- :class:`KeywordReranker`（默认）——零依赖、微秒级，靠字面重叠补向量的盲区；
+- :class:`KeywordReranker`（默认）——只用标准库、微秒级，靠字面重叠补向量的盲区；
 - :class:`NoReranker`——不排，直接截断。确定、可预测，适合「向量已经很准」的场景；
 - :class:`LLMReranker`——用模型打分，效果好但每次检索多一次模型调用；
 - :class:`HttpReranker`——调专用的交叉编码器服务（Cohere / BGE / SiliconFlow 形状），
@@ -80,7 +80,7 @@ class NoReranker:
 def _terms(text: str) -> frozenset[str]:
     """取词项：英文/数字按词，中文按字符二元组。
 
-    不引入分词库。中文没有词边界，二元组是零依赖下最实用的近似——`"模型网关"`
+    不引入分词库。中文没有词边界，二元组是只用标准库时最实用的近似——`"模型网关"`
     → `{模型, 型网, 网关}`，足够判断「这段话里有没有出现过这串字」。
     """
     lowered = text.lower()
@@ -145,7 +145,7 @@ def _sigmoid(value: float) -> float:
 def _urllib_transport(
     url: str, headers: Mapping[str, str], body: bytes, timeout: float
 ) -> Mapping[str, Any]:
-    """默认发送函数：零依赖 urllib。"""
+    """默认发送函数：只用标准库 urllib。"""
     request = urllib.request.Request(
         url, data=body, headers=dict(headers), method="POST"
     )

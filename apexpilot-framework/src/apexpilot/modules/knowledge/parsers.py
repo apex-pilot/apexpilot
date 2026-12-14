@@ -270,7 +270,7 @@ class HtmlParser:
 def _load(module: str) -> Any:
     """惰性导入可选依赖。
 
-    零依赖是核心包的硬约束：``import apexpilot`` 时**不能**碰 pypdf / docx，
+    ``import apexpilot`` 时**不能**碰 pypdf / docx（装了 extra 也一样惰性加载），
     只有真的解析这类文件才 import。
     """
     try:

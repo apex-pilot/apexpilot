@@ -2,7 +2,7 @@
 
 # gateway
 
-共 8 项：可用 8。
+共 7 项：可用 7。
 
 | 功能 | 状态 | 一句话 |
 |---|---|---|
@@ -475,8 +475,18 @@ print(spec.tool_id, type(bridge).__name__)
 #### HTTP 用法
 
 ```bash
-# 没有独立 HTTP 端点：它是装配期把接口登记成工具，运行时由 Agent 调用。
-# 验证方式见 tester.commands；行为由 sdk/tests/test_tool_bridge.py 钉住。
+# 声明管理面板（随 SDK 分发，使用者启服务即可见；写操作默认关闭）
+from apexpilot.adapters.http import Router, create_asgi_app
+from apexpilot.gateway.tool_bridge import JsonFileToolSpecStore, install_tool_admin, tool_admin_paths
+
+router = Router()
+install_tool_admin(router, store=JsonFileToolSpecStore("~/.apexpilot/tool_specs.json"))
+app = create_asgi_app(router=router, public_paths=tool_admin_paths())   # 精确匹配
+
+# GET  /_tools             → 单页管理面板（内联 HTML，无构建链）
+# GET  /_tools/api/specs   → {"writable": false, "policy": {...}, "specs": [...]}
+# POST /_tools/api/specs   ┐ 仅在 allow_write=True 时**注册**；默认 404（不是 403）
+# DELETE /_tools/api/specs ┘
 ```
 
 #### 输入

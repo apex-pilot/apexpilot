@@ -20,7 +20,7 @@
 
 ## 实现形态
 
-- :class:`EgressPolicy` —— 纯数据结构 + 判定逻辑，零依赖、可单测；
+- :class:`EgressPolicy` —— 纯数据结构 + 判定逻辑，只用标准库、可单测；
 - :class:`EgressProxy` —— 可运行的默认实现：一个最小的 HTTP ``CONNECT`` 代理，
   按 policy 判定后转发。容器只连它，它替容器决定能去哪。
 - :class:`EgressGateway` —— 宿主要换成 iptables / 云安全组 / 商业代理时实现这个协议，

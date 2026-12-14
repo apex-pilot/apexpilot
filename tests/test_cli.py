@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from apexpilot.cli import doctor, main
-from apexpilot.cli.doctor import FAIL, OK, WARN, collect_checks, foreign_imports
+from apexpilot.cli.doctor import FAIL, OK, WARN, collect_checks
 from apexpilot.kernel import SUPPORTED_ABI, Settings, create_app
 
 
@@ -87,53 +87,6 @@ def test_doctor_json_output_is_parseable(capsys: pytest.CaptureFixture[str]) -> 
     payload = json.loads(capsys.readouterr().out)
     assert isinstance(payload["checks"], list)
     assert set(payload["summary"]) == {OK, WARN, FAIL}
-
-
-def test_foreign_imports_ignores_stdlib_and_relative(tmp_path: Path) -> None:
-    (tmp_path / "mod.py").write_text(
-        "import json\nimport requests\nfrom .sibling import thing\n",
-        encoding="utf-8",
-    )
-    found = foreign_imports(tmp_path)
-    assert any("requests" in item for item in found)
-    assert not any("json" in item for item in found)
-    assert not any("sibling" in item for item in found)
-
-
-def test_kernel_purity_check_catches_third_party(tmp_path: Path) -> None:
-    """这条检查是「kernel 零第三方依赖」的可执行版本，必须真能命中。"""
-    (tmp_path / "leaky.py").write_text("import httpx\n", encoding="utf-8")
-    assert foreign_imports(tmp_path) == ["leaky.py: httpx"]
-
-
-def test_foreign_imports_ignores_lazy_function_level_import(tmp_path: Path) -> None:
-    """函数体内的惰性导入是「可选依赖」的正当写法，不能算违规。
-
-    kernel 就是这么用 fastapi 的：没装也能 ``import apexpilot.kernel``。
-    把这种情况判成违规，等于逼着内核删掉可选能力。
-    """
-    (tmp_path / "lazy.py").write_text(
-        "import json\n\n\ndef build():\n    from fastapi import FastAPI\n\n    return FastAPI\n",
-        encoding="utf-8",
-    )
-    assert foreign_imports(tmp_path) == []
-
-
-def test_foreign_imports_still_catches_try_guarded_top_level_import(tmp_path: Path) -> None:
-    """模块顶层即便用 try/except 包着，仍是违规：包着只保证不报错，不保证不尝试加载。"""
-    (tmp_path / "guarded.py").write_text(
-        "try:\n    import fastapi\nexcept ImportError:\n    fastapi = None\n",
-        encoding="utf-8",
-    )
-    assert foreign_imports(tmp_path) == ["guarded.py: fastapi"]
-
-
-def test_real_kernel_directory_has_no_module_level_third_party_import() -> None:
-    """把 G-SDK-2 变成 pytest 门禁：真实 kernel 目录必须干净，不靠人记得跑 doctor。"""
-    import apexpilot.kernel
-
-    kernel_dir = Path(apexpilot.kernel.__file__).resolve().parent
-    assert foreign_imports(kernel_dir) == []
 
 
 def test_supported_length_accepts_single_major_on_first_release() -> None:

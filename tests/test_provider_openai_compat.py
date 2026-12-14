@@ -1,4 +1,4 @@
-"""``OpenAICompatibleProvider``（OpenAI 兼容协议，零第三方依赖）的契约。
+"""``OpenAICompatibleProvider``（OpenAI 兼容协议，只用标准库）的契约。
 
 这里不需要网络、不需要 ``openai`` 包：适配器的传输层可注入，测试直接喂 SSE 行。
 覆盖的是**协议细节**——而这正是宿主自己写适配器时最容易写错的部分：
@@ -315,7 +315,7 @@ async def test_empty_history_is_rejected_by_the_base_class() -> None:
 
 
 def test_module_imports_without_any_third_party_package() -> None:
-    """协议适配器零依赖：核心 ``dependencies = []`` 不因为多了它而破。"""
+    """协议适配器只用标准库：核心 ``dependencies = []`` 不因为多了它而破。"""
     import importlib
     import sys
 

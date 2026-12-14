@@ -31,7 +31,7 @@ class DedupeStore(Protocol):
 
 
 class InMemoryDedupe:
-    """零依赖的去重表：dict 保持插入序，头部就是最旧的。"""
+    """只用标准库的去重表：dict 保持插入序，头部就是最旧的。"""
 
     __slots__ = ("_clock", "_items", "_lock", "_max_items", "_ttl")
 

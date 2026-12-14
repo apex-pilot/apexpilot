@@ -9,7 +9,7 @@
 #   ├── apexpilot-framework/src/         ← SDK 源码（PYTHONPATH 指向它，不装包）
 #   └── examples/demo_server/            ← 演示后端（systemd: apexpilot-sdk-demo）
 #
-# 为什么不用 pip 安装：SDK 核心零第三方依赖，PYTHONPATH 直跑就够。
+# 为什么不用 pip 安装：SDK 核心只用标准库，PYTHONPATH 直跑就够。
 # 省掉 venv、pip、网络，也省掉「线上装了个和源码不一样的版本」这类问题。
 #
 # 用法：

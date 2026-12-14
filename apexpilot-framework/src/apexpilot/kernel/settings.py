@@ -2,7 +2,7 @@
 
 设计约束：
 
-1. **不引入 pydantic**：内核零第三方依赖，用 ``dataclasses`` + 手写校验。
+1. **不引入 pydantic**：内核只用 ``dataclasses`` + 手写校验，少一个重量依赖。
 2. **模块顶层零副作用**：import 本文件不读 ``os.environ``、不建连接、不建 logger。
 3. **读取环境变量只能显式调用** ``Settings.from_env()``，不由 import 或 ``create_app`` 隐式触发。
 4. **密钥类配置不给默认值**：``db_url`` 默认 ``None``（含义是“内核无 DB 启动”，

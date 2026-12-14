@@ -1,4 +1,4 @@
-"""依赖规则：agentkit 只能向下依赖 kernel，且 tool 与 model 之间零依赖。
+"""依赖规则：agentkit 只能向下依赖 kernel，且 tool 与 model 互不 import。
 
 这类规则靠人记一定会破，所以直接扫源码里的 import 语句。两条被守住的边界：
 
@@ -6,12 +6,14 @@
    就不再成立，业务模块一 import 就把整条依赖链拖进来；
 2. tool 与 model 互不 import —— 它们只通过 message 里的 ToolCall 交换数据，
    这是 agent 能把两者拼起来的前提。
+
+注意：这里**不限制**第三方库。任何一层需要第三方依赖都可以直接 import，
+本文件只守「包与包之间的依赖方向」，不管包外依赖。
 """
 
 from __future__ import annotations
 
 import ast
-import sys
 from pathlib import Path
 from typing import Iterator
 
@@ -64,9 +66,6 @@ def _violations() -> list[str]:
                     problems.append(f"{where} 只允许依赖 kernel 或 agentkit 自身")
                 continue
 
-            # 第三方库：stdlib 之外的顶层模块一律不允许（嵌入式形态要求零依赖）
-            if top not in sys.stdlib_module_names:
-                problems.append(f"{where} 引入了第三方依赖 {top}")
     return problems
 
 

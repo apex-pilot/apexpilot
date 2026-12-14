@@ -10,7 +10,7 @@
 
 ```
 ├── apexpilot-framework/     # 唯一的发布物：uv build 的输入，pip 安装的对象
-│   ├── pyproject.toml       #   核心 dependencies = []（零第三方依赖）
+│   ├── pyproject.toml       #   核心 dependencies = []；能力型第三方放 extras
 │   └── src/apexpilot/       #   全部产品代码
 ├── workbench/               # 功能试验台（Vue 3 + Vite）—— 能力清单的真相源
 │   ├── features/            #   78 份 manifest：每份 = 一项能力的契约
@@ -91,7 +91,7 @@ python3 -m demo_server            # 或 PYTHONPATH=examples python3 -m demo_serv
 
 | # | 约束 | 原因 |
 |---|---|---|
-| 1 | **`kernel` 零第三方依赖** | 嵌入式形态要求"无 DB / 无 Redis / 无 fastapi 也能跑"；fastapi 只在 `app` 内函数体惰性 import。CI 里有独立断言守着这条 |
+| 1 | **`kernel` 不 import 上层包** | `kernel` 只定义契约，不依赖 agentkit / gateway / adapters / modules。**第三方库不受此限**：哪一层实现上需要就直接引入；重依赖建议在函数体内惰性 import，别拖慢 `import apexpilot.kernel` |
 | 2 | **不用模块级 / class 级可变状态** | 一进程多 app 隔离的唯一前提。`_app = None`、`_registry = {}` 一律禁止 |
 | 3 | **import 零副作用** | 不读 env、不建连接、不建 logger、不写全局——否则污染宿主进程 |
 | 4 | **不给密钥类配置设随机或空串默认值** | 空串参与派生等于密钥公开；随机值导致重启即失效 |

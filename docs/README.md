@@ -14,13 +14,13 @@
 
 | 模块 | 能力数 | 其中可用 |
 |---|---|---|
-| [agentkit](api/agentkit.md) | 18 | 18 |
+| [agentkit](api/agentkit.md) | 19 | 19 |
 | [auth](api/auth.md) | 3 | 3 |
 | [cli](api/cli.md) | 2 | 2 |
 | [connector](api/connector.md) | 2 | 2 |
 | [context](api/context.md) | 1 | 1 |
 | [event](api/event.md) | 4 | 4 |
-| [gateway](api/gateway.md) | 8 | 8 |
+| [gateway](api/gateway.md) | 7 | 7 |
 | [kernel](api/kernel.md) | 12 | 12 |
 | [knowledge](api/knowledge.md) | 6 | 6 |
 | [mcp](api/mcp.md) | 6 | 4 |

@@ -48,7 +48,7 @@ class HttpTransport(Protocol):
 
 
 class UrllibTransport:
-    """标准库实现。零依赖，够用即止。
+    """标准库实现。够用即止。
 
     只在**没有拿到 HTTP 响应**时抛异常（连不上、超时），拿到响应就如实返回，
     哪怕状态码是 500。

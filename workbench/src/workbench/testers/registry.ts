@@ -3337,13 +3337,13 @@ export const TESTER_REGISTRY: Record<string, TesterHandler> = {
     hitsBackend: true,
     async run(_input, emit) {
       const started = performance.now()
-      emit({ at: now(), label: 'knowledgeApi.embedding()', detail: '两批文本进零依赖实现，算两两余弦' })
+      emit({ at: now(), label: 'knowledgeApi.embedding()', detail: '两批文本进标准库实现，算两两余弦' })
       try {
         const data = await knowledgeApi.embedding()
         const maxCosine = Math.max(...data.hashing.pairs.map((pair) => pair.cosine))
         emit({
           at: now(),
-          label: '零依赖实现',
+          label: '标准库实现',
           detail: `${data.hashing.impl} dim=${data.hashing.dim} is_semantic=${data.hashing.is_semantic}、最高余弦 ${maxCosine}`,
           data: data.hashing.pairs,
         })

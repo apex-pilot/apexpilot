@@ -8,11 +8,11 @@
 |---|---|---|
 | [应用工厂与生命周期](#kernelapp-factory) | 可用 | create_app(Settings) 构建一个 app 实例，startup/shutdown 管理生命周期；不启动端口、不连库、不读环境变量。 |
 | [审计事件契约](#kernelaudit) | 可用 | AuditEvent + AuditSink 协议 + 十个必发触发点（REQUIRED_ACTIONS）。SDK 只出契约与触发点，落库表、保留期、查询接口全部由宿主实现；写入失败只累加 dropped，不影响业务。 |
-| [会话账本（消息只追加 + 游标翻页）](#kernelchat) | 可用 | ChatStore / AsyncChatStore 两个协议：建会话、查会话、列会话、追加消息、按 after_seq 翻页。 消息只追加不修改——没有 update_message / delete_message，历史是证据。 InMemoryChatStore / AsyncInMemoryChatStore 是零依赖参考实现（异步版包装同步版， 校验与序号分配只写一份）。  |
+| [会话账本（消息只追加 + 游标翻页）](#kernelchat) | 可用 | ChatStore / AsyncChatStore 两个协议：建会话、查会话、列会话、追加消息、按 after_seq 翻页。 消息只追加不修改——没有 update_message / delete_message，历史是证据。 InMemoryChatStore / AsyncInMemoryChatStore 是只用标准库参考实现（异步版包装同步版， 校验与序号分配只写一份）。  |
 | [多实例隔离](#kernelinstance-isolation) | 可用 | 同进程内两个 app 的事件总线、工具注册表、策略、任务队列、模型缓存、模块清单各自独立，互不可见。 |
 | [计量与账单口径（Meter）](#kernelmetering) | 可用 | 记录每次模型 / 工具调用的 UsageEvent，按主体与路由聚合出输入、输出 token、调用次数、失败数与耗时，并支持 Quota 上限判定。写入失败只累加 dropped，不拖垮业务链路。 |
 | [指标聚合与埋点钩子](#kernelmetrics) | 可用 | 进程内 counter / gauge / timer 聚合器，11 个标准指标名，通过 set_metrics_hook(observer) 把样本交给宿主；未设钩子时热路径只判一次 None，不建字典、不取时钟。 |
-| [可观测底座（日志 / trace / 指标钩子）](#kernelobservability) | 可用 | 零第三方依赖的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。 |
+| [可观测底座（日志 / trace / 指标钩子）](#kernelobservability) | 可用 | 只用标准库的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。 |
 | [细粒度权限（RBAC / ABAC）](#kernelrbac) | 可用 | 角色（capability 集合 + 单链继承）与 ABAC 策略（资源归属 / 租户 / 环境 / 额外 scope）两层判定，结果三态（allow / deny / abstain），默认 fail-closed。 |
 | [定时调度器（Cron / Interval / At）](#kernelscheduler) | 可用 | 三档时间表达式（间隔带抖动、一次性时间点、标准五字段 Cron）加上 Scheduler / Job / Schedule；任务按名字引用处理器而不是存函数对象，进程重启能把库里的任务装回来，并支持错过时间点的 MisfirePolicy。Cron 另外提供 matches(moment) 直接回答「这一刻是否命中」，与 next_after 同一口径。周字段 0-7，7 与 0 都是周日。 |
 | [SQLite 持久化适配器（会话 / 任务）](#kernelsqlite) | 可用 | 用 SQLite 落地会话、消息与任务的存储实现，按 seq 游标分页拉历史、按 scope 隔离；实现的是 kernel/storage.py 定义的协议，不反过来定义协议。 |
@@ -143,7 +143,7 @@ curl -s -X POST http://127.0.0.1:8000/audit/emit -d '{"action":"authz.denied"}'
 - 标识：`kernel.chat`
 - 状态：**可用**
 
-**是什么。** ChatStore / AsyncChatStore 两个协议：建会话、查会话、列会话、追加消息、按 after_seq 翻页。 消息只追加不修改——没有 update_message / delete_message，历史是证据。 InMemoryChatStore / AsyncInMemoryChatStore 是零依赖参考实现（异步版包装同步版， 校验与序号分配只写一份）。
+**是什么。** ChatStore / AsyncChatStore 两个协议：建会话、查会话、列会话、追加消息、按 after_seq 翻页。 消息只追加不修改——没有 update_message / delete_message，历史是证据。 InMemoryChatStore / AsyncInMemoryChatStore 是只用标准库参考实现（异步版包装同步版， 校验与序号分配只写一份）。
 
 
 **解决什么。** 会话历史最容易被各写一份：同一套表上出现两种读法时，字段一漂移就会有「同一条消息在两处 顺序不同」。把归属（tenant + owner 两段）、序号、翻页游标定成协议后，换存储实现不改变行为。 序号是必须的：同一毫秒的多条消息靠时间戳排不出先后，而游标必须是稳定的整数。
@@ -335,7 +335,6 @@ metrics = MetricsRegistry()
 metrics.set_hook(lambda sample: print(sample.as_dict()))   # 你的 exporter 写在这里
 
 metrics.counter(LLM_TOKENS, 128, route="smart", kind="in")
-metrics.observe(LLM_LATENCY, 812.5, model="gpt-4o")   # 已经算好毫秒数时用这个
 with metrics.timer(API_LATENCY, route="/chat", status="200"):
     ...
 ```
@@ -381,7 +380,7 @@ curl -s -X POST http://127.0.0.1:8000/metrics/hook -d '{"enabled":true}'
 - 标识：`kernel.observability`
 - 状态：**可用**
 
-**是什么。** 零第三方依赖的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。
+**是什么。** 只用标准库的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。
 
 **解决什么。** 一个进程里跑多个 app 实例时，日志混在一起等于没日志——分不清哪条属于谁。把 app_id / trace_id 做成过滤器的固有字段，比在每个业务函数里手拼前缀可靠。指标钩子未设置时热路径只判一次 None，不建字典、不取时钟，观测不能反过来拖慢业务。
 
@@ -615,7 +614,7 @@ print(type(nightly).__name__, type(every).__name__, type(once).__name__, Schedul
 
 **是什么。** 用 SQLite 落地会话、消息与任务的存储实现，按 seq 游标分页拉历史、按 scope 隔离；实现的是 kernel/storage.py 定义的协议，不反过来定义协议。
 
-**解决什么。** 会话与任务在进程内放着，重启就没了，出问题时连「当时跑到哪一步」都查不到。给一个零依赖、开箱可用的落盘实现，宿主可以先跑起来，等需要多副本再换成自己的存储后端——换的是适配器，不是业务代码。
+**解决什么。** 会话与任务在进程内放着，重启就没了，出问题时连「当时跑到哪一步」都查不到。给一个只用标准库、开箱可用的落盘实现，宿主可以先跑起来，等需要多副本再换成自己的存储后端——换的是适配器，不是业务代码。
 
 **不做什么。** 不做数据库迁移框架与 schema 版本管理；不做多副本同步与连接池；不把 SQLite 当成唯一存储（同协议还有内存 / SQL / Redis 实现）。
 

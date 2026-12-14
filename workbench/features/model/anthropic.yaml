@@ -4,7 +4,7 @@ module: model
 status: beta
 
 description:
-  what: 内置一份零依赖的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。
+  what: 内置一份只用标准库的 `ModelProvider` 实现，认的是 **Anthropic Messages 协议**（`POST /v1/messages`、`x-api-key` 头、SSE 命名事件、`tool_use` / `tool_result` content block）。
   why: 它不能靠 `base_url` 复用 OpenAI 适配器，因为四处结构不同且每处都有坑：`system` 是顶层字段（塞进 messages 直接 400）；SSE 是 `message_start` / `content_block_delta` 这类命名事件；工具声明叫 `input_schema`、参数叫 `input`；**同一轮的多个 `tool_result` 必须合并进同一条 user 消息**。最后一条最阴——它不报错，只是模型开始胡答。
   notDoing: 不绑定任何厂商（端点 / 模型 / 凭证 / 计量归属全由宿主传）；不做重试（归上层 engine）；不假装支持多模态（图片块被丢弃，`supports_vision` 保持 False）；不实现 prompt caching / batch / 文件上传这些 Messages 之外的能力。
 

@@ -4,7 +4,7 @@ module: kernel
 status: stable
 
 description:
-  what: 零第三方依赖的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。
+  what: 只用标准库的日志过滤器、TraceContext / Tracer / SpanExporter 协议，以及 11 个标准指标名与 set_metrics_hook 埋点钩子；app_id 与 trace_id 自动注入每条日志。
   why: 一个进程里跑多个 app 实例时，日志混在一起等于没日志——分不清哪条属于谁。把 app_id / trace_id 做成过滤器的固有字段，比在每个业务函数里手拼前缀可靠。指标钩子未设置时热路径只判一次 None，不建字典、不取时钟，观测不能反过来拖慢业务。
   notDoing: 不做 Prometheus / OTLP exporter 实现（由宿主接自己的 exporter）；不做日志落库与检索；不改标准库 logging 的全局配置。
 
