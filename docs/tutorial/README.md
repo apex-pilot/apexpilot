@@ -66,7 +66,6 @@
 | 事件总线 / 对外事件流 | `kernel/event.py`、`gateway/event` | 13 |
 | 连接器（入站去重 / 出站熔断） | `modules/connector` | 13 |
 | 接口转工具 | `gateway/tool_bridge` | 03 |
-| OpenAPI 生成与漂移检测 | `gateway/openapi` | 13 |
 | 计量 | `kernel/metering` | 14 |
 | 限流接入层 | `gateway/ratelimit` | 06 |
 | 多租户接入层 | `gateway/tenant` | 06 |

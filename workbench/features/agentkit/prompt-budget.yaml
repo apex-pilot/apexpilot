@@ -24,5 +24,57 @@ usage:
   http: |
     暂无独立 HTTP 入口；宿主按段落渲染时调用 apply_budget。
 
+inputs:
+  - name: text
+    type: string
+    required: true
+    description: 待渲染的模板正文，花括号里的名字必须是已声明的变量
+    example: 你是 {name}，只回答与 {domain} 相关的问题。
+  - name: variables
+    type: object
+    required: false
+    description: 变量默认值；调用时可用 overrides 覆盖，声明了却没给值会一次列出全部缺失项
+    example: '{"name": "助手", "domain": "售后"}'
+  - name: max_system_chars
+    type: integer
+    required: false
+    description: 系统提示字符预算；超预算时先退到句子/段落边界，退得太多就硬截并带标记
+    example: 2000
+  - name: budget
+    type: integer
+    required: false
+    description: 直接调用 apply_budget 时的字符上限
+    example: 60
+
+outputs:
+  - name: messages
+    type: array
+    description: 渲染后的消息序列（少样本 user/assistant 成对展开，再接本轮 user 消息）
+  - name: text
+    type: string
+    description: 应用预算后的正文；发生截断时末尾带「已截断」标记，标记长度计入预算
+
+errors:
+  - code: prompt
+    message: 模板里声明了变量但没有给值（一次列出全部缺失的变量名，而不是逐个抛）
+    trigger: PromptTemplate(text="你是 {name}").messages() 不传 name
+  - code: prompt
+    message: FewShot.user 或 FewShot.assistant 不是非空字符串
+    trigger: FewShot(user="", assistant="在订单页点申请退货。")
+  - code: prompt
+    message: PromptTemplate.text 为空，或 max_system_chars 小于 1
+    trigger: PromptTemplate(text="", max_system_chars=0)
+
+tester:
+  type: cli
+  preset: none
+  commands:
+    - 'cd sdk && .venv/bin/python -c "from apexpilot.agentkit.prompt import PromptTemplate, FewShot, apply_budget; print(PromptTemplate.__name__, FewShot.__name__, apply_budget.__name__)"'
+    - 'cd sdk && .venv/bin/python -m pytest tests/test_prompt_budget.py -q'
+
 tests:
   - sdk/tests/test_prompt_budget.py
+
+related:
+  - agentkit.compress
+  - agentkit.agent-run

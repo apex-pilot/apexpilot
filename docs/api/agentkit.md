@@ -718,17 +718,30 @@ text = apply_budget(long_text, 60, suffix="…")   # 退到句子边界，退太
 
 #### 输入
 
-无输入参数。
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `text` | `string` | 是 | 待渲染的模板正文，花括号里的名字必须是已声明的变量<br>例：`"你是 {name}，只回答与 {domain} 相关的问题。"` |
+| `variables` | `object` | 否 | 变量默认值；调用时可用 overrides 覆盖，声明了却没给值会一次列出全部缺失项<br>例：`"{\"name\": \"助手\", \"domain\": \"售后\"}"` |
+| `max_system_chars` | `integer` | 否 | 系统提示字符预算；超预算时先退到句子/段落边界，退得太多就硬截并带标记<br>例：`2000` |
+| `budget` | `integer` | 否 | 直接调用 apply_budget 时的字符上限<br>例：`60` |
 
 #### 输出
 
-无输出字段。
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `messages` | `array` | 否 | 渲染后的消息序列（少样本 user/assistant 成对展开，再接本轮 user 消息） |
+| `text` | `string` | 否 | 应用预算后的正文；发生截断时末尾带「已截断」标记，标记长度计入预算 |
 
 #### 错误
 
 
 | 错误码 | 含义 | 怎么复现 |
 |---|---|---|
+| `prompt` | 模板里声明了变量但没有给值（一次列出全部缺失的变量名，而不是逐个抛） | PromptTemplate(text="你是 {name}").messages() 不传 name |
+| `prompt` | FewShot.user 或 FewShot.assistant 不是非空字符串 | FewShot(user="", assistant="在订单页点申请退货。") |
+| `prompt` | PromptTemplate.text 为空，或 max_system_chars 小于 1 | PromptTemplate(text="", max_system_chars=0) |
+
+相关：`agentkit.compress`、`agentkit.agent-run`
 
 <a id="agentkitrecall"></a>
 

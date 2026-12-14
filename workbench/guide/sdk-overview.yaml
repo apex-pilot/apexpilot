@@ -35,13 +35,13 @@ layers:
       - sdk/apexpilot-framework/src/apexpilot/agentkit/replay/consistency.py
       - sdk/apexpilot-framework/src/apexpilot/agentkit/sandbox/docker.py
   - name: gateway
-    role: 对外接入协议。认证、独立限流接入层（分路由规则 + 可替换桶存储）、多租户接入层（凭证/头/域名解析 + 目录 + 隔离前缀）、OpenAPI 生成与注册表、MCP、A2A、事件网关（SSE）、模型网关与配额、HTTP 接口转工具、JSON-RPC。
+    role: 对外接入协议。认证、独立限流接入层（分路由规则 + 可替换桶存储）、多租户接入层（凭证/头/域名解析 + 目录 + 隔离前缀）、MCP、A2A、事件网关（SSE）、模型网关与配额、HTTP 接口转工具、JSON-RPC。
     boundary: 只做协议翻译与校验，不实现业务决策；鉴权只有一个入口 authenticate()；对外暴露面由 manifest 白名单控制。
     entry:
       - sdk/apexpilot-framework/src/apexpilot/gateway/auth/service.py
       - sdk/apexpilot-framework/src/apexpilot/gateway/ratelimit/service.py
       - sdk/apexpilot-framework/src/apexpilot/gateway/tenant/resolver.py
-      - sdk/apexpilot-framework/src/apexpilot/gateway/openapi/generator.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/a2a/server.py
       - sdk/apexpilot-framework/src/apexpilot/gateway/mcp/server.py
   - name: adapters
     role: 可替换实现。HTTP 接入（路由 + 十层中间件）、WebSocket 接入（ASGI 通道 + 帧编解码 + 裸 socket 桥）、内存与向量存储、嵌入、会话池、SQLite 存储。
@@ -137,12 +137,12 @@ reading:
       - sdk/apexpilot-framework/src/apexpilot/modules/knowledge/manifest.py
       - sdk/apexpilot-framework/src/apexpilot/modules/app/supervisor.py
   - title: 接入层的三件套
-    question: 一个请求进来，租户、限流、文档分别在哪一步生效？
-    note: 顺序不是随意排的：先定身份（auth）→ 定租户（tenant）→ 定额度（ratelimit）→ 文档只是描述。OpenAPI 的生成不碰运行时，它读注册表与真实路由做漂移校验。
+    question: 一个请求进来，认证、租户、限流分别在哪一步生效？
+    note: 顺序不是随意排的：先定身份（auth）→ 定租户（tenant）→ 定额度（ratelimit）。三层在中间件槽位里顺序固定，不能按需重排。
     paths:
       - sdk/apexpilot-framework/src/apexpilot/gateway/tenant/service.py
       - sdk/apexpilot-framework/src/apexpilot/gateway/ratelimit/service.py
-      - sdk/apexpilot-framework/src/apexpilot/gateway/openapi/routes.py
+      - sdk/apexpilot-framework/src/apexpilot/gateway/auth/service.py
   - title: 长连接与隔离执行
     question: 为什么要区分「ASGI 消息」和「帧」？沙箱凭什么说自己隔离了？
     note: ASGI 下 ping/close 由服务器处理，把 bytes 消息当帧解析会把二进制载荷误判成 close；沙箱的 capabilities() 只报真正强制了的项，容器参数与 microVM 的 assume 是唯一的依据。
@@ -157,12 +157,11 @@ reading:
       - sdk/apexpilot-framework/src/apexpilot/agentkit/replay/consistency.py
       - sdk/apexpilot-framework/src/apexpilot/agentkit/state.py
   - title: 哪些能力没有 HTTP 面板，改用 cli 验证
-    question: 限流、多租户、OpenAPI、计量、调度这些，为什么点开不是表单而是一串命令？
+    question: 限流、多租户、计量、调度这些，为什么点开不是表单而是一串命令？
     note: 它们是框架级接入层，没有独立的 HTTP 端点。能力面板里登记的是 cli 型 manifest：commands 实跑 SDK 片段与对应单测，而不是编一个「演示得很好」的假表单——「面板能点」和「能力真的在」是两件事。G-COVER 同时按 kind=code 用源码路径定位；使用方案页把它们挂在最贴近的方案上，教程里也有对应章节。
     paths:
       - sdk/apexpilot-framework/src/apexpilot/gateway/ratelimit/service.py
       - sdk/apexpilot-framework/src/apexpilot/gateway/tenant/service.py
-      - sdk/apexpilot-framework/src/apexpilot/gateway/openapi/generator.py
       - sdk/apexpilot-framework/src/apexpilot/gateway/tool_bridge/bridge.py
       - sdk/apexpilot-framework/src/apexpilot/kernel/scheduler.py
       - sdk/apexpilot-framework/src/apexpilot/kernel/metering/meter.py
