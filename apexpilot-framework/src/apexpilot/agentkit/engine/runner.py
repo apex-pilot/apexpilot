@@ -305,6 +305,7 @@ class Engine:
         run_id: str | None = None,
         deadline: float | None = None,
         thread_id: str | None = None,
+        max_steps: int | None = None,
     ) -> RunResult:
         """跑一次。
 
@@ -318,10 +319,15 @@ class Engine:
         :param thread_id: 本次运行落在哪个线程（检查点、待审批按它归档）。默认取构造期的
             ``thread_id``；**一个引擎服务多个会话时必须逐次传**，否则所有会话的图状态会
             写进同一个线程：``/compact`` 读不到自己的快照，会话之间还会互相污染。
+        :param max_steps: 本次运行的步数预算，覆盖构造期的 ``max_steps``。宿主按轮次动态
+            调整预算时用它；**别改构造期值**——一个引擎实例被多个会话共享，写到 ``self``
+            上会让并发会话盯同一个计数器。不传就沿用构造期值。
 
         执行期间 sink 与 runtime 都放在上下文里：节点与工具用 :func:`~.events.emit`
         发业务事件、用 :func:`~.runtime.runtime_get` 取外部依赖，不必自己持有。
         """
+        if max_steps is not None and max_steps < 1:
+            raise ValueError(f"max_steps 至少为 1，当前为 {max_steps!r}")
         with event_scope(on_event), runtime_scope(runtime):
             return self._run(
                 state,
@@ -330,6 +336,7 @@ class Engine:
                 run_id=run_id,
                 deadline=deadline,
                 thread_id=thread_id,
+                max_steps=max_steps,
             )
 
     def _run(
@@ -341,6 +348,7 @@ class Engine:
         run_id: str | None = None,
         deadline: float | None = None,
         thread_id: str | None = None,
+        max_steps: int | None = None,
     ) -> RunResult:
         started = time.perf_counter()
         # 线程号逐次解析（构造期值只是默认）：解析一次、往下传，运行期不再判断。
@@ -350,6 +358,8 @@ class Engine:
         if self._control is not None:
             self._control.set_state(resolved_run_id, RunState.RUNNING)
         steps = 0
+        # 步数预算：本次传入的覆盖值优先，否则用构造期默认（口径与异步版一致）
+        budget = max_steps if max_steps is not None else self._max_steps
         trace: list[str] = []
         seen: dict[tuple[str, str], list[str]] = {}
 
@@ -397,9 +407,9 @@ class Engine:
                     on_event=on_event,
                     thread_id=resolved_thread_id,
                 )
-            if steps >= self._max_steps:
+            if steps >= budget:
                 raise LoopDetectedError(
-                    frame.node_id, tuple(trace), f"超过步数预算 {self._max_steps}"
+                    frame.node_id, tuple(trace), f"超过步数预算 {budget}"
                 )
             steps += 1
             frame.path.append(frame.node_id)
@@ -569,7 +579,8 @@ class Engine:
                     },
                 )
                 delta, errors = self._run_parallel(
-                    items, frame.graph, work, strategy, tuple(trace), on_event
+                    items, frame.graph, work, strategy, tuple(trace), on_event,
+                    max_steps=budget,
                 )
                 # delta 是「已按 reducer 合并完全部并行分支」的结果，直接叠上
                 work.update(delta)
@@ -855,6 +866,8 @@ class Engine:
         strategy: OnBranchError,
         path: tuple[str, ...],
         on_event: EventSink | None = None,
+        *,
+        max_steps: int | None = None,
     ) -> tuple[State, list[BranchError]]:
         """并发跑多个 (target, arg)。
 
@@ -900,7 +913,7 @@ class Engine:
                         self._routers,
                         subgraphs=self._subgraphs,
                         reducers=self._reducers,
-                        max_steps=self._max_steps,
+                        max_steps=max_steps if max_steps is not None else self._max_steps,
                         loop_window=self._loop_window,
                     )
                     result = sub_engine.run(local)

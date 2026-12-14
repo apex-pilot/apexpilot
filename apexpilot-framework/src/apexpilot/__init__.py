@@ -11,6 +11,6 @@
 本模块 import 时零副作用：不读环境变量、不建连接、不建 logger。
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = ("__version__",)

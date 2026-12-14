@@ -189,6 +189,7 @@ class AsyncEngine(Engine):
         run_id: str | None = None,
         deadline: float | None = None,
         thread_id: str | None = None,
+        max_steps: int | None = None,
     ) -> RunResult:
         """跑一次（协程版）。参数语义与 :meth:`Engine.run` 完全一致。
 
@@ -196,7 +197,12 @@ class AsyncEngine(Engine):
         ``runtime_get()`` 取外部依赖，都不必自己持有。同步版由 ``run`` 建立作用域，
         协程版必须自己建——漏了的表现是「异步宿主里业务事件全丢、runtime 全空」，
         而且不报错。
+
+        ``max_steps`` 是本次运行的步数预算覆盖值，口径与同步版相同：只作用于这一次，
+        不落回 ``self``。
         """
+        if max_steps is not None and max_steps < 1:
+            raise ValueError(f"max_steps 至少为 1，当前为 {max_steps!r}")
         with event_scope(on_event), runtime_scope(runtime):
             return await self._arun(
                 state,
@@ -205,6 +211,7 @@ class AsyncEngine(Engine):
                 run_id=run_id,
                 deadline=deadline,
                 thread_id=thread_id,
+                max_steps=max_steps,
             )
 
     async def _arun(
@@ -216,6 +223,7 @@ class AsyncEngine(Engine):
         run_id: str | None = None,
         deadline: float | None = None,
         thread_id: str | None = None,
+        max_steps: int | None = None,
     ) -> RunResult:
         started = time.perf_counter()
         # 线程号逐次解析（构造期值只是默认），与同步版语义一致。
@@ -225,6 +233,10 @@ class AsyncEngine(Engine):
         if self._control is not None:
             self._control.set_state(resolved_run_id, RunState.RUNNING)
         steps = 0
+        # 步数预算：本次传入的覆盖值优先，否则用构造期默认。
+        # 覆盖值来自宿主（用户可在设置里配自己的上限）；引擎实例是所有会话共享的，
+        # 所以预算不能写到 self 上——那样并发会话盯的会是同一个计数器。
+        budget = max_steps if max_steps is not None else self._max_steps
         trace: list[str] = []
         seen: dict[tuple[str, str], list[str]] = {}
 
@@ -271,9 +283,9 @@ class AsyncEngine(Engine):
                     on_event=on_event,
                     thread_id=resolved_thread_id,
                 )
-            if steps >= self._max_steps:
+            if steps >= budget:
                 raise LoopDetectedError(
-                    frame.node_id, tuple(trace), f"超过步数预算 {self._max_steps}"
+                    frame.node_id, tuple(trace), f"超过步数预算 {budget}"
                 )
             steps += 1
             frame.path.append(frame.node_id)
@@ -435,7 +447,8 @@ class AsyncEngine(Engine):
                     },
                 )
                 delta, errors = await _arun_parallel(
-                    self, items, frame.graph, work, strategy, tuple(trace), on_event
+                    self, items, frame.graph, work, strategy, tuple(trace), on_event,
+                    max_steps=budget,
                 )
                 work.update(delta)
                 branch_errors.extend(errors)
@@ -523,6 +536,8 @@ async def _arun_parallel(
     strategy: str,
     path: tuple[str, ...],
     on_event: EventSink | None = None,
+    *,
+    max_steps: int | None = None,
 ) -> tuple[State, list[BranchError]]:
     """并发跑多个 ``(target, arg)``。
 
@@ -553,7 +568,7 @@ async def _arun_parallel(
                     engine._routers,
                     subgraphs=engine._subgraphs,
                     reducers=engine._reducers,
-                    max_steps=engine._max_steps,
+                    max_steps=max_steps if max_steps is not None else engine._max_steps,
                     loop_window=engine._loop_window,
                 )
                 result = await asyncio.to_thread(sub_engine.run, local)
